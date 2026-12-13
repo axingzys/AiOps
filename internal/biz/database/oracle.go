@@ -30,45 +30,46 @@ func testOracleConnection(ctx context.Context, item *DatabaseInstance, credentia
 	return version, nil
 }
 
-func collectOracleMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
+func collectOracleMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
 	db, err := openOracleDB(item, credential)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	defer db.Close()
 
 	queryCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := db.PingContext(queryCtx); err != nil {
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
 
 	version, err := readOracleVersion(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 
 	schemas, err := collectOracleSchemas(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	tables, err := collectOracleTables(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	columns, err := collectOracleColumns(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	indexes, err := collectOracleIndexes(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	relations, err := collectOracleRelations(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
-	return version, schemas, tables, columns, indexes, relations, nil
+	version = trimVersionText(version)
+	return version, version, schemas, tables, columns, indexes, relations, nil
 }
 
 func executeOracleQuery(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, schemaName, sqlType, sqlText string, limit, timeoutSeconds int) (*DatabaseQueryResultVO, error) {

@@ -344,7 +344,7 @@ watch(() => props.attached, (newVal) => {
     threads.value = []
     rawOutput.value = ''
   }
-})
+}, { immediate: true })
 </script>
 
 <style scoped>

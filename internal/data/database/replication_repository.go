@@ -153,6 +153,48 @@ func (r *replicationCheckRepo) Update(ctx context.Context, item *dbbiz.DatabaseR
 	return r.db.WithContext(ctx).Save(item).Error
 }
 
+// MergeAutomatic only updates the latest unchanged automatic interval. Action
+// and incident snapshots remain immutable; a concurrent writer wins by append.
+func (r *replicationCheckRepo) MergeAutomatic(ctx context.Context, previous, current *dbbiz.DatabaseReplicationCheck) (bool, error) {
+	if previous == nil || current == nil || previous.ID == 0 || current.InstanceID != previous.InstanceID || current.StateChanged || previous.CheckedAt == nil || current.CheckedAt == nil || !current.CheckedAt.After(*previous.CheckedAt) {
+		return false, nil
+	}
+	for _, sample := range []*dbbiz.DatabaseReplicationCheck{previous, current} {
+		if sample.OperatorID != 0 || (sample.TriggerSource != dbbiz.DatabaseReplicationCheckTriggerScheduler && sample.TriggerSource != dbbiz.DatabaseReplicationCheckTriggerTopologyAutoRefresh) {
+			return false, nil
+		}
+	}
+	next := *current
+	next.Model = previous.Model
+	next.FirstCheckedAt = previous.FirstCheckedAt
+	if next.FirstCheckedAt == nil {
+		next.FirstCheckedAt = previous.CheckedAt
+	}
+	next.RepeatCount = max(uint64(1), previous.RepeatCount) + 1
+	next.RetentionClass, next.StateChanged = previous.RetentionClass, previous.StateChanged
+	// Keep first evidence separately. Topology and health readers must always
+	// see the latest raw result, even if the interval started as a transition.
+	next.FirstRawStatusJSON = previous.FirstRawStatusJSON
+	if next.FirstRawStatusJSON == "" {
+		next.FirstRawStatusJSON = previous.RawStatusJSON
+	}
+	result := r.db.WithContext(ctx).Model(&dbbiz.DatabaseReplicationCheck{}).
+		Where("id = ? AND instance_id = ? AND checked_at = ? AND repeat_count = ?", previous.ID, previous.InstanceID, previous.CheckedAt, previous.RepeatCount).
+		Where("id = (SELECT latest_id FROM (SELECT id AS latest_id FROM database_replication_checks WHERE instance_id=? AND deleted_at IS NULL ORDER BY checked_at DESC,id DESC LIMIT 1) AS latest_sample)", previous.InstanceID).
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_incident_guides g WHERE g.preferred_check_id = database_replication_checks.id)").
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_actions a WHERE a.before_check_id = database_replication_checks.id OR a.after_check_id = database_replication_checks.id)").
+		Select("*").Omit("id", "created_at", "deleted_at").Updates(&next)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	next.Merged = true
+	*current = next
+	return true, nil
+}
+
 func (r *replicationCheckRepo) GetByID(ctx context.Context, id uint) (*dbbiz.DatabaseReplicationCheck, error) {
 	var item dbbiz.DatabaseReplicationCheck
 	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
@@ -201,6 +243,70 @@ func (r *replicationCheckRepo) List(ctx context.Context, req *dbbiz.DatabaseRepl
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+func (r *replicationCheckRepo) DeleteExpiredBatch(ctx context.Context, req dbbiz.DatabaseReplicationCheckCleanupRequest) (int64, error) {
+	batchSize := req.BatchSize
+	if batchSize <= 0 {
+		batchSize = 500
+	}
+	if batchSize > 5000 {
+		batchSize = 5000
+	}
+
+	const (
+		checkTable      = "database_replication_checks"
+		checkAlias      = "retention_candidates"
+		candidateTime   = "retention_candidates.checked_at"
+		newerCheckGuard = `EXISTS (
+			SELECT 1 FROM database_replication_checks AS newer_check
+			WHERE newer_check.instance_id = retention_candidates.instance_id
+			  AND newer_check.deleted_at IS NULL
+			  AND (
+				COALESCE(newer_check.checked_at, newer_check.created_at) > COALESCE(retention_candidates.checked_at, retention_candidates.created_at)
+				OR (
+					COALESCE(newer_check.checked_at, newer_check.created_at) = COALESCE(retention_candidates.checked_at, retention_candidates.created_at)
+					AND newer_check.id > retention_candidates.id
+				)
+			  )
+		)`
+	)
+
+	var ids []uint
+	query := r.db.WithContext(ctx).
+		Table(checkTable+" AS "+checkAlias).
+		Select(checkAlias+".id").
+		Where("retention_candidates.deleted_at IS NULL").
+		Where("retention_candidates.retention_class = ?", dbbiz.DatabaseReplicationCheckRetentionRoutine).
+		Where("retention_candidates.checked_at IS NOT NULL").
+		Where(candidateTime+" < ?", req.RoutineBefore).
+		Where(newerCheckGuard).
+		Where("NOT EXISTS (SELECT 1 FROM database_instance_replicas AS protected_relation WHERE protected_relation.last_check_id = retention_candidates.id)").
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_incident_guides AS protected_guide WHERE protected_guide.preferred_check_id = retention_candidates.id)").
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_actions AS protected_action WHERE protected_action.before_check_id = retention_candidates.id OR protected_action.after_check_id = retention_candidates.id)").
+		Order(candidateTime + " ASC, retention_candidates.id ASC").
+		Limit(batchSize)
+	if err := query.Pluck(checkAlias+".id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	// Re-check every mutable eligibility and evidence predicate in the delete
+	// statement. Latest-per-instance protection is established by the candidate
+	// query; a sample can still be reclassified or referenced before deletion.
+	deleteQuery := r.db.WithContext(ctx).Unscoped().
+		Where("id IN ?", ids).
+		Where("database_replication_checks.deleted_at IS NULL").
+		Where("database_replication_checks.retention_class = ?", dbbiz.DatabaseReplicationCheckRetentionRoutine).
+		Where("database_replication_checks.checked_at IS NOT NULL").
+		Where("database_replication_checks.checked_at < ?", req.RoutineBefore).
+		Where("NOT EXISTS (SELECT 1 FROM database_instance_replicas AS protected_relation WHERE protected_relation.last_check_id = database_replication_checks.id)").
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_incident_guides AS protected_guide WHERE protected_guide.preferred_check_id = database_replication_checks.id)").
+		Where("NOT EXISTS (SELECT 1 FROM database_replica_actions AS protected_action WHERE protected_action.before_check_id = database_replication_checks.id OR protected_action.after_check_id = database_replication_checks.id)")
+	result := deleteQuery.Delete(&dbbiz.DatabaseReplicationCheck{})
+	return result.RowsAffected, result.Error
 }
 
 type replicaIncidentGuideRepo struct {

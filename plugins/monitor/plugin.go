@@ -25,7 +25,9 @@ import (
 	"gorm.io/gorm"
 	"time"
 
+	"github.com/ydcloud-dy/opshub/internal/biz/aiops"
 	"github.com/ydcloud-dy/opshub/internal/plugin"
+	aiopsservice "github.com/ydcloud-dy/opshub/internal/service/aiops"
 	"github.com/ydcloud-dy/opshub/plugins/monitor/model"
 	"github.com/ydcloud-dy/opshub/plugins/monitor/server"
 	"github.com/ydcloud-dy/opshub/plugins/monitor/service"
@@ -72,6 +74,15 @@ func (p *Plugin) Enable(db *gorm.DB) error {
 
 	// 自动迁移所有插件相关的表
 	models := []interface{}{
+		&model.ApplicationLogSource{},
+		&model.ApplicationLogTemplate{},
+		&model.ApplicationLogDiscovery{},
+		&model.ApplicationLogBackfill{},
+		&model.ApplicationLogRule{},
+		&model.ApplicationLogRuleEvent{},
+		&model.ApplicationLogCheck{},
+		&model.ApplicationLogIncident{},
+		&model.ApplicationLogNotification{},
 		&model.DomainMonitor{},
 		&model.DomainCheckHistory{},
 		&model.AlertConfig{},
@@ -80,6 +91,31 @@ func (p *Plugin) Enable(db *gorm.DB) error {
 		&model.AlertReceiverChannel{},
 		&model.AlertLog{},
 		&model.HostAlertRule{},
+		&model.HostAlertRuleEvent{},
+		&model.HostAlertPreviewWatch{},
+		&model.AlertIncident{},
+		&model.AlertOccurrence{},
+		&model.HostAlertHistoryState{},
+		&model.HostAlertMonitorSpan{},
+		&model.FileBackupPolicy{},
+		&model.FileBackupRun{},
+		&model.FileBackupAlertState{},
+		&model.AvailabilityGroup{},
+		&model.AvailabilityProbeNode{},
+		&model.AvailabilityStatusPage{},
+		&model.AvailabilityRetention{},
+		&model.AvailabilityMonitor{},
+		&model.AvailabilityCheck{},
+		&model.AvailabilityIncident{},
+		&model.AvailabilityEvent{},
+		&model.AvailabilityNotification{},
+		&model.AvailabilityRollup{},
+		&aiops.SceneSnapshot{},
+		&aiops.DiagnosisRun{},
+		&aiops.CaseMemory{},
+		&aiops.ChatSession{},
+		&aiops.ChatMessage{},
+		&aiops.HostCommandAudit{},
 	}
 
 	// 自动迁移所有插件相关的表
@@ -90,9 +126,34 @@ func (p *Plugin) Enable(db *gorm.DB) error {
 		}
 	}
 
+	if err := service.NewApplicationLogService(db).EnsureTemplates(context.Background()); err != nil {
+		return err
+	}
+	if err := service.InitializeHostAlertHistory(context.Background(), db); err != nil {
+		return err
+	}
+	if err := service.InitializeHostAlertRuleHistory(context.Background(), db); err != nil {
+		return err
+	}
+	if err := service.BackfillHostAlertOccurrences(context.Background(), db); err != nil {
+		return err
+	}
+	if err := service.RepairLegacyHostAlertClosures(context.Background(), db); err != nil {
+		return err
+	}
+
 	// 启动定时检查任务
 	p.ctx, p.cancelCtx = context.WithCancel(context.Background())
+	availabilityService := service.NewAvailabilityService(db)
+	if err := availabilityService.MigrateLegacyDomains(p.ctx); err != nil {
+		p.cancelCtx()
+		return err
+	}
+	go availabilityService.Run(p.ctx)
+	go service.NewApplicationLogService(db).Run(p.ctx)
 	go p.startMonitorScheduler()
+	aiops.RegisterMonitorProvider(service.NewAIOpsMonitorProvider(db))
+	go aiopsservice.RunRetentionWorker(p.ctx, db)
 
 	return nil
 }
@@ -113,6 +174,8 @@ func (p *Plugin) startMonitorScheduler() {
 
 	handler := server.NewHandler(p.db)
 	hostAlertService := service.NewHostAlertService(p.db)
+	fileBackupService := service.NewFileBackupService(p.db)
+	_ = fileBackupService.RecoverStaleRuns(p.ctx)
 
 	for {
 		select {
@@ -121,6 +184,8 @@ func (p *Plugin) startMonitorScheduler() {
 		case <-ticker.C:
 			p.checkDueDomains(handler)
 			hostAlertService.CheckRules(p.ctx)
+			_ = fileBackupService.RunDuePolicies(p.ctx)
+			_ = fileBackupService.EvaluateOverduePolicies(p.ctx)
 		}
 	}
 }
@@ -132,6 +197,7 @@ func (p *Plugin) checkDueDomains(handler *server.Handler) {
 
 	// 查找需要检查的域名：状态为正常或异常，且下次检查时间已过
 	p.db.Where("status IN ? AND next_check <= ?", []string{"normal", "abnormal"}, now).
+		Where("NOT EXISTS (SELECT 1 FROM availability_monitors am WHERE am.legacy_domain_id = domain_monitors.id)").
 		Find(&monitors)
 
 	for _, monitor := range monitors {
@@ -156,45 +222,67 @@ func (p *Plugin) GetMenus() []plugin.MenuConfig {
 			ParentPath: "",
 		},
 		{
-			Name:       "域名监控",
+			Name:       "监控大盘",
+			Path:       "/monitor/overview",
+			Icon:       "DataBoard",
+			Sort:       0,
+			ParentPath: "/monitor",
+		},
+		{
+			Name:       "智能研判",
+			Path:       "/monitor/aiops",
+			Icon:       "MagicStick",
+			Sort:       1,
+			ParentPath: "/monitor",
+		},
+		{
+			Name:       "可用性监控",
 			Path:       "/monitor/domain",
 			Icon:       "Monitor",
-			Sort:       1,
+			Sort:       2,
 			ParentPath: "/monitor",
 		},
 		{
 			Name:       "主机监控",
 			Path:       "/monitor/hosts",
 			Icon:       "Monitor",
-			Sort:       2,
+			Sort:       3,
 			ParentPath: "/monitor",
 		},
 		{
 			Name:       "告警通道",
 			Path:       "/monitor/alert-channels",
 			Icon:       "Bell",
-			Sort:       3,
+			Sort:       4,
 			ParentPath: "/monitor",
 		},
 		{
 			Name:       "告警接收人",
 			Path:       "/monitor/alert-receivers",
 			Icon:       "User",
-			Sort:       4,
+			Sort:       5,
 			ParentPath: "/monitor",
 		},
 		{
 			Name:       "主机告警",
 			Path:       "/monitor/host-alert-rules",
 			Icon:       "Bell",
-			Sort:       5,
+			Sort:       6,
 			ParentPath: "/monitor",
 		},
+		{
+			Name:       "文件备份监控",
+			Path:       "/monitor/file-backups",
+			Icon:       "Files",
+			Sort:       7,
+			ParentPath: "/monitor",
+		},
+		{Name: "日志监控", Path: "/monitor/application-logs", Icon: "Document", Sort: 8, ParentPath: "/monitor"},
 		{
 			Name:       "告警日志",
 			Path:       "/monitor/alert-logs",
 			Icon:       "Document",
-			Sort:       6,
+			Sort:       9,
 			ParentPath: "/monitor",
 		},
 	}

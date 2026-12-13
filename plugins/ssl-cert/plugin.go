@@ -130,8 +130,9 @@ func (p *Plugin) Disable(db *gorm.DB) error {
 func (p *Plugin) RegisterRoutes(router *gin.RouterGroup, db *gorm.DB) {
 	// 创建部署器依赖
 	deployerDeps := &deployer.Dependencies{
-		HostGetter:    NewHostGetter(db),
-		ClusterGetter: NewClusterGetter(db),
+		AuthorizeTarget: newDeploymentAuthorizer(db),
+		HostGetter:      NewHostGetter(db),
+		ClusterGetter:   NewClusterGetter(db),
 	}
 
 	// 创建服务
@@ -142,12 +143,13 @@ func (p *Plugin) RegisterRoutes(router *gin.RouterGroup, db *gorm.DB) {
 
 	// 注册路由
 	sslCertGroup := router.Group("/ssl-cert")
-	server.RegisterRoutes(sslCertGroup, certSvc, dnsSvc, deploySvc, taskSvc)
+	server.RegisterRoutes(sslCertGroup, db, certSvc, dnsSvc, deploySvc, taskSvc)
 }
 
 // GetMenus 获取插件菜单配置
 func (p *Plugin) GetMenus() []plugin.MenuConfig {
 	return []plugin.MenuConfig{
+		{Name: "导出证书私钥", ParentPath: "/ssl-cert/certificates", Permission: "ssl:cert:download-key"},
 		{
 			Name:       "SSL证书",
 			Path:       "/ssl-cert",

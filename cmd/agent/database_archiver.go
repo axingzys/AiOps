@@ -46,6 +46,8 @@ const (
 	defaultDatabaseArchiverLogMaxFiles     = 5
 	defaultDatabaseArchiverUploadRetryBase = 60
 	defaultDatabaseArchiverUploadRetryMax  = 3600
+	defaultDatabaseArchiverFlushCooldown   = 1800
+	defaultDatabaseArchiverFlushLagSeconds = 300
 )
 
 type databaseArchiverConfig struct {
@@ -166,8 +168,22 @@ type databaseArchiverStream struct {
 	ActiveFile        string `json:"activeFile"`
 	LastSourceFile    string `json:"lastSourceFile"`
 	LastSourcePos     int64  `json:"lastSourcePos"`
+	LastEventTime     string `json:"lastEventTime"`
 	ArchiveLagSeconds int    `json:"archiveLagSeconds"`
+	LastArchivedAt    string `json:"lastArchivedAt"`
 	LastArchiveName   string `json:"lastArchiveName"`
+	ConfigJSON        string `json:"configJson"`
+}
+
+type agentLogArchiveStreamConfig struct {
+	AutoFlushBinaryLogs agentAutoFlushBinaryLogsConfig `json:"autoFlushBinaryLogs"`
+}
+
+type agentAutoFlushBinaryLogsConfig struct {
+	Enabled             bool  `json:"enabled"`
+	LagThresholdSeconds int   `json:"lagThresholdSeconds"`
+	CooldownSeconds     int   `json:"cooldownSeconds"`
+	MinActiveBytes      int64 `json:"minActiveBytes"`
 }
 
 type databaseArchiverSource struct {
@@ -1170,6 +1186,75 @@ func (a *agentApp) processDatabaseArchiverStream(ctx context.Context, cfg *resol
 		})
 		return err
 	}
+	autoFlushConfig := normalizeAgentAutoFlushBinaryLogsConfig(parseAgentLogArchiveStreamConfig(item.Stream.ConfigJSON).AutoFlushBinaryLogs, item.Stream.RPOTargetSeconds)
+	if mode == "polling" && !includeCurrent && len(selections) == 0 && shouldAgentAutoFlushBinaryLogs(autoFlushConfig, item.Stream, current, time.Now(), a.databaseArchiverLastAutoFlushAt(item.Stream.ID)) {
+		beforeFile := current.Name
+		beforePos := firstNonZeroInt64Agent(status.Position, current.Size)
+		if err := agentFlushMySQLBinaryLogs(ctx, db); err != nil {
+			_ = a.databaseArchiverPostEvent(ctx, cfg, item, databaseArchiverEventRequest{
+				EventType:         "agent_message",
+				Level:             "warning",
+				Message:           "自动轮转 binlog 失败: " + err.Error(),
+				FileName:          beforeFile,
+				ActiveFile:        beforeFile,
+				ArchiveLagSeconds: agentAutoFlushLagSeconds(item.Stream, time.Now()),
+				PayloadJSON:       databaseArchiverEventPayloadJSON(agentAutoFlushEventPayload(autoFlushConfig, item.Stream, beforeFile, beforePos, "", 0, err)),
+				OccurredAt:        time.Now().Format("2006-01-02 15:04:05"),
+			})
+		} else {
+			flushedAt := time.Now()
+			a.databaseArchiverRememberAutoFlush(item.Stream.ID, flushedAt)
+			logs, err = agentListMySQLBinaryLogs(ctx, db)
+			if err != nil {
+				_ = a.databaseArchiverPostEvent(ctx, cfg, item, databaseArchiverEventRequest{
+					EventType:   "agent_message",
+					Level:       "warning",
+					Message:     "自动轮转 binlog 成功，但重新读取 binlog 列表失败: " + err.Error(),
+					FileName:    beforeFile,
+					ActiveFile:  beforeFile,
+					PayloadJSON: databaseArchiverEventPayloadJSON(agentAutoFlushEventPayload(autoFlushConfig, item.Stream, beforeFile, beforePos, "", 0, err)),
+					OccurredAt:  flushedAt.Format("2006-01-02 15:04:05"),
+				})
+			} else {
+				status, _ = agentReadMySQLBinaryLogStatus(ctx, db)
+				current = currentAgentBinaryLog(logs)
+				eventActive = activeFileForMode(mode, current.Name)
+				eventPayload["sourceFile"] = firstNonEmptyString(status.File, current.Name)
+				eventPayload["sourcePos"] = firstNonZeroInt64Agent(status.Position, current.Size)
+				afterFile := firstNonEmptyString(status.File, current.Name)
+				afterPos := firstNonZeroInt64Agent(status.Position, current.Size)
+				_ = a.databaseArchiverPostEvent(ctx, cfg, item, databaseArchiverEventRequest{
+					EventType:  "agent_message",
+					Level:      "info",
+					Message:    "自动轮转 binlog 已执行，等待归档刚完成的活跃文件",
+					FileName:   beforeFile,
+					ActiveFile: afterFile,
+					PayloadJSON: databaseArchiverEventPayloadJSON(agentAutoFlushEventPayload(
+						autoFlushConfig,
+						item.Stream,
+						beforeFile,
+						beforePos,
+						afterFile,
+						afterPos,
+						nil,
+					)),
+					OccurredAt: flushedAt.Format("2006-01-02 15:04:05"),
+				})
+				selections, err = selectAgentBinlogsForArchive(logs, lastArchived, cfg.MaxFilesPerLoop, includeCurrent)
+				if err != nil {
+					_ = a.databaseArchiverCheckpoint(ctx, cfg, item, databaseArchiverCheckpointRequest{
+						DaemonStatus:        "degraded",
+						LastSourceFile:      firstNonEmptyString(status.File, current.Name),
+						LastSourcePos:       firstNonZeroInt64Agent(status.Position, current.Size),
+						LastError:           err.Error(),
+						ConsecutiveFailures: 1,
+						LeaseTTLSeconds:     cfg.LeaseTTLSeconds,
+					})
+					return err
+				}
+			}
+		}
+	}
 	tool, err := resolveMySQLBinlogTool(cfg.MySQLBinlogPath)
 	if err != nil {
 		_ = a.databaseArchiverCheckpoint(ctx, cfg, item, databaseArchiverCheckpointRequest{
@@ -1533,6 +1618,141 @@ func currentAgentBinaryLog(logs []agentMySQLBinaryLog) agentMySQLBinaryLog {
 		return agentMySQLBinaryLog{}
 	}
 	return logs[len(logs)-1]
+}
+
+func parseAgentLogArchiveStreamConfig(raw string) agentLogArchiveStreamConfig {
+	var cfg agentLogArchiveStreamConfig
+	if strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	_ = json.Unmarshal([]byte(raw), &cfg)
+	return cfg
+}
+
+func normalizeAgentAutoFlushBinaryLogsConfig(cfg agentAutoFlushBinaryLogsConfig, rpoTargetSeconds int) agentAutoFlushBinaryLogsConfig {
+	if !cfg.Enabled {
+		return agentAutoFlushBinaryLogsConfig{}
+	}
+	if cfg.LagThresholdSeconds <= 0 {
+		cfg.LagThresholdSeconds = rpoTargetSeconds
+	}
+	if cfg.LagThresholdSeconds <= 0 {
+		cfg.LagThresholdSeconds = defaultDatabaseArchiverFlushLagSeconds
+	}
+	if cfg.LagThresholdSeconds < 30 {
+		cfg.LagThresholdSeconds = 30
+	}
+	if cfg.LagThresholdSeconds > 86400 {
+		cfg.LagThresholdSeconds = 86400
+	}
+	if cfg.CooldownSeconds <= 0 {
+		cfg.CooldownSeconds = defaultDatabaseArchiverFlushCooldown
+	}
+	if cfg.CooldownSeconds < 60 {
+		cfg.CooldownSeconds = 60
+	}
+	if cfg.CooldownSeconds > 86400 {
+		cfg.CooldownSeconds = 86400
+	}
+	if cfg.MinActiveBytes < 0 {
+		cfg.MinActiveBytes = 0
+	}
+	return cfg
+}
+
+func shouldAgentAutoFlushBinaryLogs(cfg agentAutoFlushBinaryLogsConfig, stream databaseArchiverStream, current agentMySQLBinaryLog, now time.Time, lastFlushAt time.Time) bool {
+	if !cfg.Enabled || stream.ID == 0 || current.Name == "" {
+		return false
+	}
+	if strings.TrimSpace(stream.LastArchiveName) == strings.TrimSpace(current.Name) {
+		return false
+	}
+	if cfg.MinActiveBytes > 0 && current.Size < cfg.MinActiveBytes {
+		return false
+	}
+	if !lastFlushAt.IsZero() && now.Sub(lastFlushAt) < time.Duration(cfg.CooldownSeconds)*time.Second {
+		return false
+	}
+	return agentAutoFlushLagSeconds(stream, now) >= cfg.LagThresholdSeconds
+}
+
+func agentAutoFlushLagSeconds(stream databaseArchiverStream, now time.Time) int {
+	last := parseAgentLocalTime(firstNonEmptyString(stream.LastEventTime, stream.LastArchivedAt))
+	if last.IsZero() {
+		return 0
+	}
+	if now.Before(last) {
+		return 0
+	}
+	return int(now.Sub(last).Seconds())
+}
+
+func parseAgentLocalTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05Z07:00"} {
+		if parsed, err := time.ParseInLocation(layout, value, time.Local); err == nil {
+			return parsed
+		}
+	}
+	return time.Time{}
+}
+
+func agentFlushMySQLBinaryLogs(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return errors.New("数据库连接为空")
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(queryCtx, "FLUSH BINARY LOGS"); err != nil {
+		return fmt.Errorf("执行 FLUSH BINARY LOGS 失败: %w", err)
+	}
+	return nil
+}
+
+func agentAutoFlushEventPayload(cfg agentAutoFlushBinaryLogsConfig, stream databaseArchiverStream, beforeFile string, beforePos int64, afterFile string, afterPos int64, err error) map[string]any {
+	payload := map[string]any{
+		"autoFlushBinaryLogs": true,
+		"streamId":            stream.ID,
+		"beforeFile":          beforeFile,
+		"beforePos":           beforePos,
+		"afterFile":           afterFile,
+		"afterPos":            afterPos,
+		"lagSeconds":          agentAutoFlushLagSeconds(stream, time.Now()),
+		"lagThresholdSeconds": cfg.LagThresholdSeconds,
+		"cooldownSeconds":     cfg.CooldownSeconds,
+		"minActiveBytes":      cfg.MinActiveBytes,
+	}
+	if err != nil {
+		payload["error"] = err.Error()
+	}
+	return payload
+}
+
+func (a *agentApp) databaseArchiverLastAutoFlushAt(streamID uint) time.Time {
+	if a == nil || streamID == 0 {
+		return time.Time{}
+	}
+	a.databaseArchiverAutoFlushMu.Lock()
+	defer a.databaseArchiverAutoFlushMu.Unlock()
+	if a.databaseArchiverAutoFlushAt == nil {
+		return time.Time{}
+	}
+	return a.databaseArchiverAutoFlushAt[streamID]
+}
+
+func (a *agentApp) databaseArchiverRememberAutoFlush(streamID uint, flushedAt time.Time) {
+	if a == nil || streamID == 0 {
+		return
+	}
+	a.databaseArchiverAutoFlushMu.Lock()
+	defer a.databaseArchiverAutoFlushMu.Unlock()
+	if a.databaseArchiverAutoFlushAt == nil {
+		a.databaseArchiverAutoFlushAt = map[uint]time.Time{}
+	}
+	a.databaseArchiverAutoFlushAt[streamID] = flushedAt
 }
 
 func selectAgentBinlogsForArchive(logs []agentMySQLBinaryLog, lastArchived string, maxFiles int, includeCurrent bool) ([]agentBinlogArchiveSelection, error) {

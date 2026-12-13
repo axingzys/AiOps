@@ -1,70 +1,69 @@
 <template>
   <div class="host-alert-rules-container">
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Bell /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">主机告警</h2>
-          <p class="page-subtitle">为 Agent 主机配置阈值告警和离线告警，支持 Linux / Windows</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button type="primary" @click="handleAdd">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          新增规则
-        </el-button>
-        <el-button @click="loadData">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-      </div>
-    </div>
+    <AssetPageHeader title="主机告警" description="为 Agent 主机配置窗口阈值、恢复闭环和 Prometheus 指标告警，支持 Linux / Windows">
+      <template #icon><el-icon><Bell /></el-icon></template>
+      <template #actions>
+        <el-button :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
+        <el-button class="asset-primary-action" :icon="Plus" @click="handleAdd">新增规则</el-button>
+      </template>
+    </AssetPageHeader>
 
-    <div class="stats-cards">
+    <div class="monitor-summary">
       <div class="stat-card">
-        <div class="stat-icon stat-icon-primary"><el-icon><Histogram /></el-icon></div>
+        <div class="stat-icon stat-icon-primary" aria-hidden="true"><el-icon><Histogram /></el-icon></div>
         <div class="stat-content">
           <div class="stat-label">规则总数</div>
           <div class="stat-value">{{ stats.total }}</div>
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-icon stat-icon-success"><el-icon><CircleCheck /></el-icon></div>
+        <div class="stat-icon stat-icon-success" aria-hidden="true"><el-icon><CircleCheck /></el-icon></div>
         <div class="stat-content">
           <div class="stat-label">已启用</div>
           <div class="stat-value">{{ stats.enabled }}</div>
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-icon stat-icon-muted"><el-icon><SwitchButton /></el-icon></div>
+        <div class="stat-icon stat-icon-muted" aria-hidden="true"><el-icon><SwitchButton /></el-icon></div>
         <div class="stat-content">
           <div class="stat-label">已停用</div>
           <div class="stat-value">{{ stats.disabled }}</div>
         </div>
       </div>
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-danger" aria-hidden="true"><el-icon><Bell /></el-icon></div>
+        <div class="stat-content">
+          <div class="stat-label">当前告警</div>
+          <div class="stat-value">{{ stats.firing }}</div>
+        </div>
+      </div>
     </div>
 
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         v-loading="loading"
         :data="tableData"
-        class="modern-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table"
       >
         <el-table-column label="规则名称" prop="name" min-width="180" />
 
         <el-table-column label="作用主机" min-width="180">
           <template #default="{ row }">
-            <span>{{ getHostName(row.hostId) }}</span>
+            <span>{{ getRuleHostScopeText(row) }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="告警指标" width="150">
+        <el-table-column label="告警指标" width="180">
           <template #default="{ row }">
-            <el-tag>{{ getMetricText(row.metric) }}</el-tag>
+            <div class="metric-tag-cell">
+              <el-tag>{{ getMetricText(row.metric) }}</el-tag>
+              <small v-if="row.dimensionKey && row.dimensionValue">{{ row.dimensionKey }}={{ row.dimensionValue }}</small>
+            </div>
           </template>
+        </el-table-column>
+
+        <el-table-column label="数据源" width="120">
+          <template #default="{ row }">{{ getDatasourceText(row.datasource) }}</template>
         </el-table-column>
 
         <el-table-column label="告警通道" min-width="180">
@@ -77,8 +76,18 @@
           <template #default="{ row }">{{ formatThreshold(row.metric, row.threshold) }}</template>
         </el-table-column>
 
-        <el-table-column label="告警间隔" width="130">
-          <template #default="{ row }">{{ row.alertInterval || 0 }} 秒</template>
+        <el-table-column label="触发条件" width="140">
+          <template #default="{ row }">{{ row.triggerCount || 1 }}/{{ row.triggerTotal || 1 }} 次命中</template>
+        </el-table-column>
+
+        <el-table-column label="恢复条件" width="160">
+          <template #default="{ row }">
+            {{ formatRecover(row.metric, row.recoverThreshold) }} / {{ row.recoverCount || 1 }} 次
+          </template>
+        </el-table-column>
+
+        <el-table-column label="重复通知间隔" width="140">
+          <template #default="{ row }">{{ row.repeatInterval || row.alertInterval || 0 }} 秒</template>
         </el-table-column>
 
         <el-table-column label="级别" width="100" align="center">
@@ -93,6 +102,7 @@
           <template #default="{ row }">
             <el-switch
               :model-value="row.enabled"
+              :aria-label="`启用规则 ${row.name}`"
               inline-prompt
               active-text="开"
               inactive-text="关"
@@ -101,149 +111,170 @@
           </template>
         </el-table-column>
 
+        <el-table-column label="本次启用时间" width="180"><template #default="{ row }">{{ row.enabledAt ? formatReportTime(row.enabledAt) : '未记录' }}</template></el-table-column>
         <el-table-column label="更新时间" prop="updatedAt" width="180" />
 
-        <el-table-column label="操作" width="140" fixed="right" align="center">
+        <el-table-column label="操作" width="180" fixed="right" align="center">
           <template #default="{ row }">
-            <el-button link type="primary" @click="handleEdit(row)">
+            <el-button link type="primary" :aria-label="`编辑规则 ${row.name}`" @click="handleEdit(row)">
               <el-icon><Edit /></el-icon>
             </el-button>
-            <el-button link type="danger" @click="handleDelete(row)">
+            <el-button link type="danger" :aria-label="`删除规则 ${row.name}`" @click="handleDelete(row)">
               <el-icon><Delete /></el-icon>
             </el-button>
+            <el-button link type="primary" @click="openRuleHistory(row)">记录</el-button>
           </template>
         </el-table-column>
       </el-table>
     </div>
 
-    <el-dialog
-      v-model="dialogVisible"
-      :title="dialogTitle"
-      width="640px"
-      destroy-on-close
-      @closed="handleDialogClosed"
-    >
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="110px">
-        <el-form-item label="规则名称" prop="name">
-          <el-input v-model="form.name" placeholder="请输入规则名称" />
-        </el-form-item>
+    <el-drawer v-model="ruleHistoryVisible" title="规则记录" size="min(960px, 96vw)">
+      <div v-loading="ruleHistoryLoading">
+        <h3>{{ ruleHistoryTarget?.name }}</h3>
+        <el-tag :type="ruleHistoryTarget?.enabled ? 'success' : 'info'">{{ ruleHistoryTarget?.enabled ? '已启用' : '已停用' }}</el-tag>
+        <p>本次启用时间　{{ ruleHistoryTarget?.enabledAt ? formatReportTime(ruleHistoryTarget.enabledAt) : '未记录' }}</p>
+        <el-alert v-if="ruleHistoryError" :title="ruleHistoryError" type="error" :closable="false" />
+        <el-table :data="ruleHistory" empty-text="暂无规则记录">
+          <el-table-column label="时间" min-width="180"><template #default="{ row }">{{ formatReportTime(row.occurredAt) }}</template></el-table-column>
+          <el-table-column label="操作" min-width="125"><template #default="{ row }">{{ inspectionRuleAction(row) }}</template></el-table-column>
+          <el-table-column label="版本" width="75"><template #default="{ row }">{{ row.revision || '—' }}</template></el-table-column>
+          <el-table-column prop="target" label="监控对象" min-width="150" />
+          <el-table-column prop="condition" label="告警条件" min-width="250" />
+          <el-table-column label="启用状态" min-width="105"><template #default="{ row }">{{ row.enabled ? '已启用' : '已停用' }}</template></el-table-column>
+        </el-table>
+      </div>
+    </el-drawer>
 
-        <el-form-item label="作用主机">
-          <div class="host-scope-field">
-            <el-radio-group v-model="hostScope">
-              <el-radio label="all">全部 Agent 主机</el-radio>
-              <el-radio label="single">指定主机</el-radio>
-            </el-radio-group>
-            <div v-if="hostScope === 'single'" class="host-picker-panel">
-              <el-input
-                v-model="hostKeyword"
-                clearable
-                placeholder="搜索主机名 / IP"
-              />
-              <div class="host-picker-scroll">
-                <el-radio-group v-model="form.hostId" class="host-picker-group">
-                  <el-radio
-                    v-for="item in filteredHostOptions"
-                    :key="item.id"
-                    :value="item.id"
-                    class="host-picker-option"
-                  >
-                    <div class="host-picker-option-main">
-                      <div class="host-picker-option-head">
-                        <span class="host-picker-option-name">{{ item.name }}</span>
-                        <el-tag
-                          size="small"
-                          effect="plain"
-                          :type="item.osType === 'windows' ? 'primary' : 'success'"
-                        >
-                          {{ item.osType === 'windows' ? 'Windows' : 'Linux' }}
-                        </el-tag>
-                      </div>
-                      <span class="host-picker-option-meta">{{ item.primaryPrivateIp || item.ip }}</span>
-                    </div>
-                  </el-radio>
-                </el-radio-group>
-                <el-empty
-                  v-if="!filteredHostOptions.length"
-                  description="暂无匹配主机"
-                  :image-size="40"
-                />
-              </div>
-            </div>
-          </div>
-        </el-form-item>
-
-        <el-form-item label="告警通道">
-          <el-select
-            v-model="form.channelIds"
-            multiple
-            collapse-tags
-            collapse-tags-tooltip
-            placeholder="留空表示全部已启用通道"
-            style="width: 100%;"
-          >
-            <el-option
-              v-for="item in channelOptions"
-              :key="item.id"
-              :label="item.name"
-              :value="item.id"
-              :disabled="!item.enabled"
-            />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item label="告警指标" prop="metric">
-          <el-select v-model="form.metric" placeholder="请选择告警指标" style="width: 100%;">
-            <el-option label="CPU 使用率" value="cpu_usage" />
-            <el-option label="内存使用率" value="memory_usage" />
-            <el-option label="磁盘使用率" value="disk_usage" />
-            <el-option label="Agent 离线" value="agent_offline" />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item :label="form.metric === 'agent_offline' ? '超时阈值' : '告警阈值'" prop="threshold">
-          <el-input-number
-            v-model="form.threshold"
-            :min="1"
-            :max="999999"
-            :precision="form.metric === 'agent_offline' ? 0 : 2"
-            style="width: 180px;"
-          />
-          <span class="form-hint">{{ form.metric === 'agent_offline' ? '秒' : '%' }}</span>
-        </el-form-item>
-
-        <el-form-item label="告警间隔" prop="alertInterval">
-          <el-input-number v-model="form.alertInterval" :min="60" :max="86400" :precision="0" style="width: 180px;" />
-          <span class="form-hint">秒</span>
-        </el-form-item>
-
-        <el-form-item label="严重级别" prop="severity">
-          <el-radio-group v-model="form.severity">
-            <el-radio label="warning">告警</el-radio>
-            <el-radio label="critical">严重</el-radio>
+    <div class="asset-table-panel incident-wrapper">
+      <div class="incident-header">
+        <div>
+          <div class="incident-title">告警事件</div>
+          <div class="incident-subtitle">{{ incidentHostID ? `${getHostName(incidentHostID)} 的告警事件` : '查看当前告警与历史恢复记录' }}</div>
+        </div>
+        <div class="incident-actions">
+          <el-button v-if="incidentHostID" size="small" @click="clearIncidentHost">查看全部主机</el-button>
+          <el-radio-group v-model="incidentStatus" size="small" @change="loadIncidents">
+            <el-radio-button label="firing">当前告警</el-radio-button>
+            <el-radio-button label="resolved">历史恢复</el-radio-button>
           </el-radio-group>
-        </el-form-item>
+          <el-button size="small" aria-label="刷新告警事件" @click="loadIncidents">
+            <el-icon><Refresh /></el-icon>
+          </el-button>
+        </div>
+      </div>
+      <el-table
+        v-loading="incidentLoading"
+        :data="incidentData"
+        class="asset-list-table"
+      >
+        <el-table-column label="主机" min-width="180">
+          <template #default="{ row }">
+            <div class="incident-host">
+              <span>{{ row.resourceName || '-' }}</span>
+              <small>{{ row.resourceTarget || '-' }}</small>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="指标" width="170">
+          <template #default="{ row }">
+            <div class="metric-tag-cell">
+              <span>{{ getMetricText(row.metric) }}</span>
+              <small v-if="row.dimensionKey && row.dimensionValue">{{ row.dimensionKey }}={{ row.dimensionValue }}</small>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag :type="row.status === 'firing' ? 'danger' : 'success'">
+              {{ row.status === 'firing' ? '告警中' : '已恢复' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="确认" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.acknowledgedAt" type="info">已确认</el-tag>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="级别" width="90" align="center">
+          <template #default="{ row }">
+            <el-tag :type="row.severity === 'critical' ? 'danger' : 'warning'">
+              {{ row.severity === 'critical' ? '严重' : '告警' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="当前值" width="120">
+          <template #default="{ row }">{{ formatThreshold(row.metric, row.currentValue) }}</template>
+        </el-table-column>
+        <el-table-column label="触发/恢复" width="150">
+          <template #default="{ row }">
+            {{ formatThreshold(row.metric, row.thresholdValue) }} / {{ formatRecover(row.metric, row.recoverThresholdValue) }}
+          </template>
+        </el-table-column>
+        <el-table-column label="计数" width="130">
+          <template #default="{ row }">
+            {{ row.consecutiveTriggerCount || 0 }} / {{ row.consecutiveRecoverCount || 0 }}
+          </template>
+        </el-table-column>
+        <el-table-column label="开始时间" prop="startsAt" width="180" />
+        <el-table-column label="恢复时间" prop="resolvedAt" width="180" />
+        <el-table-column label="摘要" prop="summary" min-width="260" show-overflow-tooltip />
+        <el-table-column label="操作" width="175" fixed="right" align="center">
+          <template #default="{ row }">
+            <div style="display: inline-flex; align-items: center; gap: 6px;">
+              <AIOpsTriggerButton
+                v-if="row.hostId"
+                mode="table"
+                label="研判"
+                :highlight="row.status === 'firing'"
+                :target="{
+                  scenario: 'host_incident',
+                  hostId: Number(row.hostId),
+                  incidentId: Number(row.id),
+                }"
+              />
+              <el-button
+                v-if="row.status === 'firing' && !row.acknowledgedAt"
+                link
+                type="primary"
+                @click="handleAckIncident(row)"
+              >
+                确认
+              </el-button>
+              <el-button
+                v-else-if="row.status === 'firing'"
+                link
+                type="warning"
+                @click="handleUnackIncident(row)"
+              >
+                取消确认
+              </el-button>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
 
-        <el-form-item label="是否启用">
-          <el-switch v-model="form.enabled" />
-        </el-form-item>
-
-        <el-form-item label="描述">
-          <el-input v-model="form.description" type="textarea" :rows="3" placeholder="可选说明" />
-        </el-form-item>
-      </el-form>
-
-      <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="handleSubmit">保存</el-button>
-      </template>
-    </el-dialog>
+    <HostAlertRuleEditor
+      v-model="dialogVisible"
+      :rule="editingRule"
+      :hosts="hostOptions"
+      :channels="channelOptions"
+      :templates="templateOptions"
+      :options-loading="loading"
+      :templates-error="templatesError"
+      @retry-templates="loadTemplates"
+      @saved="loadData"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from '@/views/asset/components/AssetPageHeader.vue'
+import AIOpsTriggerButton from '@/components/aiops/AIOpsTriggerButton.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Bell,
   CircleCheck,
@@ -255,34 +286,75 @@ import {
   SwitchButton
 } from '@element-plus/icons-vue'
 import {
-  createHostAlertRule,
+  acknowledgeHostAlertIncident,
   deleteHostAlertRule,
+  getHostAlertIncidents,
+  getHostAlertRuleTemplates,
+  getHostAlertRuleHistory,
   getHostAlertRules,
   getHostAlertRuleStats,
   listAssignableMonitorHosts,
+  unacknowledgeHostAlertIncident,
   updateHostAlertRule,
   type AssignableMonitorHost,
-  type HostAlertRule
+  type HostAlertIncident,
+  type HostAlertRule,
+  type HostAlertRuleTemplate
 } from '@/api/monitor-host'
 import { getAlertChannels, type AlertChannel } from '@/api/alert-config'
+import HostAlertRuleEditor from './HostAlertRuleEditor.vue'
+import { formatRecover, formatThreshold, getDatasourceText, getMetricText } from './hostAlertRuleMetrics'
+import { formatReportTime } from '@/views/asset/host-inspection/reportPresentation'
+import { inspectionRuleAction, type InspectionRuleEvent } from '@/api/inspectionRule'
 
 const loading = ref(false)
+const incidentLoading = ref(false)
 const dialogVisible = ref(false)
-const dialogTitle = ref('新增规则')
-const submitting = ref(false)
-const formRef = ref<FormInstance>()
-const hostScope = ref<'all' | 'single'>('all')
-const hostKeyword = ref('')
+const editingRule = ref<HostAlertRule | null>(null)
+const route = useRoute()
+const router = useRouter()
+const incidentStatus = ref<'firing' | 'resolved'>(route.query.status === 'resolved' ? 'resolved' : 'firing')
+const incidentHostID = computed(() => {
+  const raw = route.query.hostId
+  const id = Number(Array.isArray(raw) ? raw[0] : raw)
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined
+})
+const templatesError = ref(false)
 
 const stats = reactive({
   total: 0,
   enabled: 0,
-  disabled: 0
+  disabled: 0,
+  firing: 0
 })
 
 const tableData = ref<HostAlertRule[]>([])
+const incidentData = ref<HostAlertIncident[]>([])
 const hostOptions = ref<AssignableMonitorHost[]>([])
 const channelOptions = ref<AlertChannel[]>([])
+const templateOptions = ref<HostAlertRuleTemplate[]>([])
+const ruleHistoryVisible = ref(false)
+const ruleHistoryLoading = ref(false)
+const ruleHistoryError = ref('')
+const ruleHistoryTarget = ref<HostAlertRule | null>(null)
+const ruleHistory = ref<InspectionRuleEvent[]>([])
+let ruleHistoryGeneration = 0
+const openRuleHistory = async (rule: HostAlertRule) => {
+  const generation = ++ruleHistoryGeneration
+  ruleHistoryTarget.value = rule
+  ruleHistory.value = []
+  ruleHistoryError.value = ''
+  ruleHistoryVisible.value = true
+  ruleHistoryLoading.value = true
+  try {
+    const result = await getHostAlertRuleHistory(rule.id!)
+    if (generation === ruleHistoryGeneration) ruleHistory.value = result || []
+  } catch {
+    if (generation === ruleHistoryGeneration) ruleHistoryError.value = '加载规则记录失败'
+  } finally {
+    if (generation === ruleHistoryGeneration) ruleHistoryLoading.value = false
+  }
+}
 
 const normalizeAssignableHosts = (hosts: AssignableMonitorHost[] = []) => {
   return hosts
@@ -296,54 +368,39 @@ const normalizeAssignableHosts = (hosts: AssignableMonitorHost[] = []) => {
     .filter(item => item.id > 0)
 }
 
-const filteredHostOptions = computed(() => {
-  const keyword = hostKeyword.value.trim().toLowerCase()
-  if (!keyword) {
-    return hostOptions.value
-  }
-  return hostOptions.value.filter((item) => {
-    return [item.name, item.ip, item.primaryPrivateIp]
-      .filter(Boolean)
-      .some(value => String(value).toLowerCase().includes(keyword))
+const normalizeHostIds = (hostIds?: Array<number | string | null | undefined>) => {
+  const seen = new Set<number>()
+  const result: number[] = []
+  ;(hostIds || []).forEach((value) => {
+    const id = Number(value || 0)
+    if (!id || seen.has(id)) return
+    seen.add(id)
+    result.push(id)
   })
-})
-
-const createDefaultForm = () => ({
-  id: undefined as number | undefined,
-  name: '',
-  hostId: 0,
-  channelIds: [] as number[],
-  metric: 'cpu_usage' as HostAlertRule['metric'],
-  threshold: 80,
-  alertInterval: 600,
-  severity: 'warning' as HostAlertRule['severity'],
-  enabled: true,
-  description: ''
-})
-
-const form = reactive(createDefaultForm())
-
-const rules: FormRules = {
-  name: [{ required: true, message: '请输入规则名称', trigger: 'blur' }],
-  metric: [{ required: true, message: '请选择告警指标', trigger: 'change' }],
-  threshold: [{ required: true, message: '请输入阈值', trigger: 'blur' }],
-  alertInterval: [{ required: true, message: '请输入告警间隔', trigger: 'blur' }]
+  return result
 }
 
-const getMetricText = (metric: string) => {
-  const metricMap: Record<string, string> = {
-    cpu_usage: 'CPU 使用率',
-    memory_usage: '内存使用率',
-    disk_usage: '磁盘使用率',
-    agent_offline: 'Agent 离线'
-  }
-  return metricMap[metric] || metric
+const ruleHostIds = (rule: HostAlertRule) => {
+  const ids = normalizeHostIds(rule.hostIds || [])
+  if (ids.length) return ids
+  return rule.hostId ? [Number(rule.hostId)] : []
 }
 
 const getHostName = (hostId?: number | null) => {
   if (!hostId) return '全部 Agent 主机'
   const host = hostOptions.value.find(item => item.id === hostId)
   return host ? `${host.name} (${host.primaryPrivateIp || host.ip})` : `主机 #${hostId}`
+}
+
+const getRuleHostScopeText = (rule: HostAlertRule) => {
+  const ids = ruleHostIds(rule)
+  if (!ids.length) return '全部 Agent 主机'
+  if (ids.length === 1) return getHostName(ids[0])
+  const names = ids
+    .slice(0, 2)
+    .map(id => getHostName(id))
+  if (ids.length === 2) return names.join('、')
+  return `${names.join('、')} 等 ${ids.length} 台`
 }
 
 const getChannelNames = (channelIds?: number[]) => {
@@ -355,12 +412,6 @@ const getChannelNames = (channelIds?: number[]) => {
     .map(channelId => channelOptions.value.find(item => item.id === channelId)?.name)
     .filter(Boolean)
   return names.length ? names.join('、') : '已选通道'
-}
-
-const formatThreshold = (metric: string, threshold?: number) => {
-  if (threshold === undefined || threshold === null) return '-'
-  if (metric === 'agent_offline') return `${threshold} 秒`
-  return `${Number(threshold).toFixed(2)}%`
 }
 
 const loadData = async () => {
@@ -375,7 +426,8 @@ const loadData = async () => {
     tableData.value = rulesData || []
     hostOptions.value = normalizeAssignableHosts(hostsData || [])
     channelOptions.value = channelsData || []
-    Object.assign(stats, statsData || { total: 0, enabled: 0, disabled: 0 })
+    Object.assign(stats, statsData || { total: 0, enabled: 0, disabled: 0, firing: 0 })
+    loadIncidents()
   } catch (error: any) {
     ElMessage.error('加载主机告警规则失败')
   } finally {
@@ -383,30 +435,39 @@ const loadData = async () => {
   }
 }
 
+const loadTemplates = async () => {
+  templatesError.value = false
+  try {
+    templateOptions.value = await getHostAlertRuleTemplates() || []
+  } catch (error: any) {
+    templatesError.value = true
+  }
+}
+
+const loadIncidents = async () => {
+  incidentLoading.value = true
+  try {
+    const data = await getHostAlertIncidents({
+      status: incidentStatus.value,
+      hostId: incidentHostID.value,
+      page: 1,
+      pageSize: 20
+    })
+    incidentData.value = data?.list || []
+  } catch (error: any) {
+    ElMessage.error('加载告警事件失败')
+  } finally {
+    incidentLoading.value = false
+  }
+}
+
 const handleAdd = () => {
-  dialogTitle.value = '新增主机告警规则'
-  Object.assign(form, createDefaultForm())
-  hostScope.value = 'all'
-  hostKeyword.value = ''
+  editingRule.value = null
   dialogVisible.value = true
 }
 
 const handleEdit = (row: HostAlertRule) => {
-  dialogTitle.value = '编辑主机告警规则'
-  Object.assign(form, {
-    id: row.id,
-    name: row.name,
-    hostId: row.hostId || 0,
-    channelIds: row.channelIds || [],
-    metric: row.metric,
-    threshold: row.threshold,
-    alertInterval: row.alertInterval,
-    severity: row.severity,
-    enabled: row.enabled,
-    description: row.description || ''
-  })
-  hostScope.value = row.hostId ? 'single' : 'all'
-  hostKeyword.value = ''
+  editingRule.value = row
   dialogVisible.value = true
 }
 
@@ -436,257 +497,98 @@ const handleDelete = async (row: HostAlertRule) => {
   }
 }
 
-const handleSubmit = async () => {
-  if (!formRef.value) return
-  await formRef.value.validate(async (valid) => {
-    if (!valid) return
-    submitting.value = true
-    try {
-      if (hostScope.value === 'single' && !form.hostId) {
-        ElMessage.error('请选择主机')
-        return
-      }
-      const payload: HostAlertRule = {
-        name: form.name,
-        hostId: hostScope.value === 'single' ? (form.hostId || null) : null,
-        channelIds: form.channelIds || [],
-        metric: form.metric,
-        threshold: form.threshold,
-        alertInterval: form.alertInterval,
-        severity: form.severity,
-        enabled: form.enabled,
-        description: form.description
-      }
-      if (form.id) {
-        await updateHostAlertRule(form.id, payload)
-        ElMessage.success('更新成功')
-      } else {
-        await createHostAlertRule(payload)
-        ElMessage.success('创建成功')
-      }
-      dialogVisible.value = false
-      loadData()
-    } catch (error: any) {
-      ElMessage.error(error?.response?.data?.message || '保存失败')
-    } finally {
-      submitting.value = false
+const handleAckIncident = async (row: HostAlertIncident) => {
+  try {
+    const { value } = await ElMessageBox.prompt('确认后将停止该事件的重复通知，恢复通知不受影响。', '确认告警', {
+      inputPlaceholder: '确认说明（可选）',
+      confirmButtonText: '确认',
+      cancelButtonText: '取消'
+    })
+    await acknowledgeHostAlertIncident(row.id, { operator: 'manual', note: value || '' })
+    ElMessage.success('已确认')
+    loadIncidents()
+  } catch (error: any) {
+    if (error !== 'cancel') {
+      ElMessage.error('确认失败')
     }
-  })
-}
-
-const handleDialogClosed = () => {
-  formRef.value?.clearValidate()
-  Object.assign(form, createDefaultForm())
-  hostScope.value = 'all'
-  hostKeyword.value = ''
-}
-
-watch(hostScope, (value) => {
-  if (value === 'all') {
-    form.hostId = 0
   }
+}
+
+const handleUnackIncident = async (row: HostAlertIncident) => {
+  try {
+    await unacknowledgeHostAlertIncident(row.id)
+    ElMessage.success('已取消确认')
+    loadIncidents()
+  } catch (error: any) {
+    ElMessage.error('取消确认失败')
+  }
+}
+
+const clearIncidentHost = () => router.replace({
+  query: { ...route.query, hostId: undefined, status: incidentStatus.value }
+})
+
+watch(() => [route.query.hostId, route.query.status], () => {
+  incidentStatus.value = route.query.status === 'resolved' ? 'resolved' : 'firing'
+  loadIncidents()
 })
 
 onMounted(() => {
+  loadTemplates()
   loadData()
 })
 </script>
 
 <style scoped>
-.host-alert-rules-container {
-  padding: 0;
-  background-color: transparent;
-}
+.incident-wrapper { margin-top: 12px; }
 
-.page-header {
+.incident-header {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
   align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid #f0f0f0;
 }
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
+.incident-title {
+  font-size: 15px;
   font-weight: 600;
-  color: #303133;
+  color: #111827;
 }
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
+.incident-subtitle {
+  margin-top: 2px;
+  font-size: 12px;
   color: #909399;
 }
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-.stats-cards {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.host-scope-field {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: 100%;
-}
-
-.host-picker-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: 100%;
-}
-
-.host-picker-scroll {
-  max-height: 220px;
-  overflow-y: auto;
-  padding: 10px 12px;
-  border: 1px solid #dcdfe6;
-  border-radius: 8px;
-  background: #fff;
-}
-
-.host-picker-group {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: 100%;
-}
-
-.host-picker-option {
-  margin-right: 0;
-  width: 100%;
-}
-
-.host-picker-option-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  line-height: 1.4;
-}
-
-.host-picker-option-head {
+.incident-actions {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.host-picker-option-name {
-  color: #111827;
-  font-weight: 600;
-}
-
-.host-picker-option-meta {
-  color: #6b7280;
-  font-size: 12px;
-}
-
-.stat-card {
-  background: #fff;
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+.incident-host {
   display: flex;
-  align-items: center;
-  gap: 16px;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.stat-icon {
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 24px;
-  flex-shrink: 0;
-}
-
-.stat-icon-primary {
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-icon-success {
-  background: linear-gradient(135deg, #4caf50 0%, #45a049 100%);
-  color: #fff;
-}
-
-.stat-icon-muted {
-  background: linear-gradient(135deg, #909399 0%, #6b7280 100%);
-  color: #fff;
-}
-
-.stat-label {
-  font-size: 14px;
+.incident-host small {
   color: #909399;
-  margin-bottom: 4px;
 }
 
-.stat-value {
-  font-size: 28px;
-  font-weight: 600;
-  color: #303133;
+.metric-tag-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.3;
 }
 
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.form-hint {
-  margin-left: 10px;
+.metric-tag-cell small {
   color: #909399;
   font-size: 12px;
 }
 
-@media (max-width: 1100px) {
-  .stats-cards {
-    grid-template-columns: 1fr;
-  }
-
-  .page-header {
-    flex-direction: column;
-    gap: 12px;
-  }
-}
 </style>

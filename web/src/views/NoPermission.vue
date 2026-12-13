@@ -13,7 +13,7 @@
       <!-- 标题和描述 -->
       <h1 class="title">暂无访问权限</h1>
       <p class="description">
-        您的账号尚未被分配任何菜单权限，请联系系统管理员为您分配相应的角色和权限。
+        {{ pageDenied ? '当前账号缺少访问此页面所需的权限。' : '当前账号暂无菜单权限，请联系管理员分配权限。' }}
       </p>
 
       <!-- 用户信息卡片 -->
@@ -49,7 +49,7 @@
         </el-button>
         <el-button size="large" @click="handleRefresh" class="refresh-btn">
           <el-icon><Refresh /></el-icon>
-          <span>刷新页面</span>
+          <span>{{ pageDenied ? '返回首页' : '刷新页面' }}</span>
         </el-button>
       </div>
     </div>
@@ -65,7 +65,8 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { clearMFAFlag } from '@/router'
 import { useUserStore } from '@/stores/user'
 import {
   Lock,
@@ -77,7 +78,9 @@ import {
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
+const route = useRoute()
 const userStore = useUserStore()
+const pageDenied = computed(() => route.name === 'AccessDenied')
 
 // 头像URL
 const avatarUrl = computed(() => {
@@ -96,12 +99,17 @@ const userRoleName = computed(() => {
 
 // 退出登录
 const handleLogout = () => {
+  clearMFAFlag()
   userStore.logout()
   router.push('/login')
 }
 
 // 刷新页面
 const handleRefresh = () => {
+  if (pageDenied.value) {
+    void router.replace({ name: 'Dashboard' })
+    return
+  }
   window.location.reload()
 }
 </script>

@@ -114,13 +114,13 @@ func (s *ReplicationCheckScheduler) loop(ctx context.Context, done chan struct{}
 	}
 	s.runOnce(ctx)
 
-	ticker := time.NewTicker(s.interval)
-	defer ticker.Stop()
+	checkTicker := time.NewTicker(s.interval)
+	defer checkTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-checkTicker.C:
 			s.runOnce(ctx)
 		}
 	}
@@ -141,7 +141,7 @@ func (s *ReplicationCheckScheduler) runOnce(ctx context.Context) {
 	if result == nil {
 		return
 	}
-	appLogger.Info(
+	appLogger.Debug(
 		"数据库副本状态自动采集完成",
 		zap.Int("success", result.Success),
 		zap.Int("failed", result.Failed),
@@ -152,7 +152,7 @@ func (s *ReplicationCheckScheduler) runOnce(ctx context.Context) {
 func scheduledReplicationCheckOperator() QueryOperator {
 	return QueryOperator{
 		ID:       0,
-		Username: "system-replication-scheduler",
+		Username: DatabaseReplicationCheckSchedulerOperatorName,
 		ClientIP: "system",
 	}
 }

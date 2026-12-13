@@ -122,11 +122,16 @@ spec:
               {{- else }}
               value: {{ .Values.externalRedis.db | quote }}
               {{- end }}
+            - name: OPSHUB_CREDENTIAL_KEYRING_FILE
+              value: /run/secrets/opshub/credential-keyring.json
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
           volumeMounts:
             - name: geoip-data
               mountPath: /app/data
+            - name: credential-keyring
+              mountPath: /run/secrets/opshub
+              readOnly: true
             {{- if .Values.backend.terminalRecordings.persistence.enabled }}
             - name: terminal-recordings
               mountPath: /app/data/terminal-recordings
@@ -164,6 +169,12 @@ spec:
       volumes:
         - name: geoip-data
           emptyDir: {}
+        - name: credential-keyring
+          secret:
+            secretName: {{ default (printf "%s-credential-keyring" (include "opshub.fullname" .)) .Values.credentialEncryption.existingSecret }}
+            items:
+              - key: {{ required "credentialEncryption.secretKey must not be empty" .Values.credentialEncryption.secretKey | quote }}
+                path: credential-keyring.json
         {{- if .Values.backend.terminalRecordings.persistence.enabled }}
         - name: terminal-recordings
           persistentVolumeClaim:

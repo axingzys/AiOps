@@ -1,5 +1,26 @@
 import request from '@/utils/request'
 
+export interface TerminalConnectionTicket {
+  ticket: string
+  expiresAt: string
+  expiresIn: number
+  path: string
+  subprotocol: string
+}
+
+/**
+ * 申请仅能用于指定主机一次 WebSocket 握手的短期凭据。
+ * 长期登录 token 只通过 Authorization header 发送，不再放入 WebSocket URL。
+ */
+export const createTerminalConnectionTicket = (hostId: number) => {
+  return request.post<any, TerminalConnectionTicket>(`/api/v1/asset/terminal/${hostId}/ticket`)
+}
+
+export const terminalWebSocketProtocols = (ticket: TerminalConnectionTicket) => [
+  ticket.subprotocol,
+  `opshub-ticket.${ticket.ticket}`
+]
+
 // 终端审计API
 
 /**
@@ -36,11 +57,4 @@ export const downloadTerminalSession = (id: number) => {
  */
 export const getTerminalSessionEvents = (id: number) => {
   return request.get(`/api/v1/terminal-sessions/${id}/events`)
-}
-
-/**
- * 删除终端会话
- */
-export const deleteTerminalSession = (id: number) => {
-  return request.delete(`/api/v1/terminal-sessions/${id}`)
 }

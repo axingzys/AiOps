@@ -14,8 +14,7 @@ BACKEND_CONTAINER="opshub-backend"
 FRONTEND_CONTAINER="opshub-frontend"
 MYSQL_CONTAINER="opshub-mysql"
 REDIS_CONTAINER="opshub-redis"
-GUACD_CONTAINER="opshub-guacd"
-GUACAMOLE_CONTAINER="opshub-guacamole"
+DESKTOP_GATEWAY_CONTAINER="opshub-desktop-gateway"
 PROMETHEUS_CONTAINER="opshub-prometheus"
 OUTPUT_FILE=""
 
@@ -39,8 +38,7 @@ Options:
   --frontend-container  Frontend container name, default: opshub-frontend
   --mysql-container     MySQL container name, default: opshub-mysql
   --redis-container     Redis container name, default: opshub-redis
-  --guacd-container     Guacd container name, default: opshub-guacd
-  --guacamole-container Guacamole container name, default: opshub-guacamole
+  --desktop-gateway-container Gateway container name, default: opshub-desktop-gateway
   --prometheus-container Prometheus container name, default: opshub-prometheus
   -h, --help            Show this help message
 
@@ -82,14 +80,9 @@ while [[ $# -gt 0 ]]; do
       REDIS_CONTAINER="$2"
       shift 2
       ;;
-    --guacd-container)
-      [[ $# -ge 2 ]] || die "--guacd-container requires a value"
-      GUACD_CONTAINER="$2"
-      shift 2
-      ;;
-    --guacamole-container)
-      [[ $# -ge 2 ]] || die "--guacamole-container requires a value"
-      GUACAMOLE_CONTAINER="$2"
+    --desktop-gateway-container)
+      [[ $# -ge 2 ]] || die "--desktop-gateway-container requires a value"
+      DESKTOP_GATEWAY_CONTAINER="$2"
       shift 2
       ;;
     --prometheus-container)
@@ -215,9 +208,44 @@ require_running_container "${FRONTEND_CONTAINER}"
 require_running_container "${MYSQL_CONTAINER}"
 require_running_container "${REDIS_CONTAINER}"
 
+# Inspect only this non-secret setting; never dump the backend's environment.
+WITH_CAPABILITY_READONLY=0
+CAPABILITY_READONLY_LOKI_CLUSTER_IDS=""
+readonly_registry=$(docker exec "${BACKEND_CONTAINER}" sh -c 'printf "%s" "${OPSHUB_CAPABILITY_READONLY_EXECUTOR_CONFIG:-}"')
+if [[ -n "${readonly_registry}" ]] && docker exec "${BACKEND_CONTAINER}" test -f "${readonly_registry}"; then
+  WITH_CAPABILITY_READONLY=1
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to preserve logging cluster coverage in the migration manifest"
+  # Emit numeric IDs only. Credential files and registry contents are not bundled.
+  CAPABILITY_READONLY_LOKI_CLUSTER_IDS=$(docker exec "${BACKEND_CONTAINER}" cat "${readonly_registry}" | python3 -c '
+import json, sys
+try:
+    registry = json.load(sys.stdin)
+    if registry.get("schemaVersion") != "capability-readonly-executors/v1":
+        raise ValueError()
+    entries = registry["executors"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError()
+    ids = set()
+    for entry in entries:
+        value = entry["clusterId"]
+        if type(value) is not int or not 0 < value < 2**64:
+            raise ValueError()
+        if entry.get("lokiServices"):
+            ids.add(value)
+    print(",".join(str(value) for value in sorted(ids)))
+except (ValueError, KeyError, TypeError, AttributeError):
+    sys.exit("Cannot read logging cluster IDs from the configured registry; migration aborted.")
+') || die "cannot preserve required logging cluster IDs"
+  log "read-only executors are configured; restore their credential directory separately on the target before installation"
+fi
+
 WITH_DESKTOP=0
-if container_running "${GUACD_CONTAINER}" && container_running "${GUACAMOLE_CONTAINER}"; then
+if container_running "${DESKTOP_GATEWAY_CONTAINER}"; then
   WITH_DESKTOP=1
+fi
+source_desktop_provider=$(docker exec "${BACKEND_CONTAINER}" sh -c 'printf "%s" "${OPSHUB_DESKTOP_PROVIDER:-}"')
+if [[ "${source_desktop_provider}" == guacamole ]]; then
+  die "upgrade the source backend/frontend to IronRDP before exporting with this migration template; keep the old release for Guacamole migrations"
 fi
 
 WITH_MONITORING=0
@@ -230,13 +258,11 @@ FRONTEND_IMAGE=$(container_image "${FRONTEND_CONTAINER}")
 MYSQL_IMAGE=$(container_image "${MYSQL_CONTAINER}")
 REDIS_IMAGE=$(container_image "${REDIS_CONTAINER}")
 
-GUACD_IMAGE=""
-GUACAMOLE_IMAGE=""
+DESKTOP_GATEWAY_IMAGE=""
 PROMETHEUS_IMAGE=""
 
 if [[ "${WITH_DESKTOP}" -eq 1 ]]; then
-  GUACD_IMAGE=$(container_image "${GUACD_CONTAINER}")
-  GUACAMOLE_IMAGE=$(container_image "${GUACAMOLE_CONTAINER}")
+  DESKTOP_GATEWAY_IMAGE=$(container_image "${DESKTOP_GATEWAY_CONTAINER}")
 fi
 
 if [[ "${WITH_MONITORING}" -eq 1 ]]; then
@@ -274,8 +300,13 @@ cp "${COMPOSE_FILE}" "${compose_bundle_dir}/docker-compose.yml"
 cp "${ENV_TEMPLATE_FILE}" "${compose_bundle_dir}/.env.example"
 cp "${SCRIPT_DIR}/README.md" "${compose_bundle_dir}/README.md"
 cp "${SCRIPT_DIR}/install-migration-bundle.sh" "${compose_bundle_dir}/install-migration-bundle.sh"
+cp "${SCRIPT_DIR}/ensure-credential-keyring.sh" "${compose_bundle_dir}/ensure-credential-keyring.sh"
+cp "${SCRIPT_DIR}/ensure-desktop-gateway.sh" "${compose_bundle_dir}/ensure-desktop-gateway.sh"
+cp "${SCRIPT_DIR}/check-capability-readonly.sh" "${compose_bundle_dir}/check-capability-readonly.sh"
+cp "${SCRIPT_DIR}/configure-logging-readonly.py" "${compose_bundle_dir}/configure-logging-readonly.py"
+cp "${SCRIPT_DIR}/configure-tempo-readonly.py" "${compose_bundle_dir}/configure-tempo-readonly.py"
 
-if [[ -f "${SOURCE_NGINX_FILE}" ]]; then
+if [[ -f "${SOURCE_NGINX_FILE}" ]] && ! grep -q "location /guacamole/" "${SOURCE_NGINX_FILE}"; then
   cp "${SOURCE_NGINX_FILE}" "${compose_bundle_dir}/nginx.conf"
 else
   cp "${SCRIPT_DIR}/nginx.conf" "${compose_bundle_dir}/nginx.conf"
@@ -297,12 +328,10 @@ upsert_env "${bundle_env_file}" "IMAGE_TAG" "${BACKEND_TAG}"
 upsert_env "${bundle_env_file}" "MYSQL_IMAGE" "${MYSQL_IMAGE}"
 upsert_env "${bundle_env_file}" "REDIS_IMAGE" "${REDIS_IMAGE}"
 
-if [[ -n "${GUACD_IMAGE}" ]]; then
-  upsert_env "${bundle_env_file}" "GUACD_IMAGE" "${GUACD_IMAGE}"
+if [[ -n "${DESKTOP_GATEWAY_IMAGE}" ]]; then
+  upsert_env "${bundle_env_file}" "DESKTOP_GATEWAY_IMAGE" "${DESKTOP_GATEWAY_IMAGE}"
 fi
-if [[ -n "${GUACAMOLE_IMAGE}" ]]; then
-  upsert_env "${bundle_env_file}" "GUACAMOLE_IMAGE" "${GUACAMOLE_IMAGE}"
-fi
+upsert_env "${bundle_env_file}" "OPSHUB_DESKTOP_ENABLED" "$([[ "${WITH_DESKTOP}" == 1 ]] && printf true || printf false)"
 if [[ -n "${PROMETHEUS_IMAGE}" ]]; then
   upsert_env "${bundle_env_file}" "PROMETHEUS_IMAGE" "${PROMETHEUS_IMAGE}"
 fi
@@ -310,6 +339,8 @@ fi
 cat > "${manifest_file}" <<EOF
 WITH_DESKTOP=${WITH_DESKTOP}
 WITH_MONITORING=${WITH_MONITORING}
+WITH_CAPABILITY_READONLY=${WITH_CAPABILITY_READONLY}
+CAPABILITY_READONLY_LOKI_CLUSTER_IDS=${CAPABILITY_READONLY_LOKI_CLUSTER_IDS}
 IMAGE_ARCHIVE=../../dist/opshub-migration-images.tar
 MYSQL_DUMP=./sql/runtime.sql.gz
 BUNDLE_CREATED_AT=$(date -Iseconds)
@@ -334,7 +365,7 @@ images=(
 )
 
 if [[ "${WITH_DESKTOP}" -eq 1 ]]; then
-  images+=("${GUACD_IMAGE}" "${GUACAMOLE_IMAGE}")
+  images+=("${DESKTOP_GATEWAY_IMAGE}")
 fi
 
 if [[ "${WITH_MONITORING}" -eq 1 ]]; then
@@ -362,7 +393,7 @@ log "migration bundle created"
 log "archive: ${OUTPUT_FILE}"
 log "core images: ${BACKEND_IMAGE} ${FRONTEND_IMAGE} ${MYSQL_IMAGE} ${REDIS_IMAGE}"
 if [[ "${WITH_DESKTOP}" -eq 1 ]]; then
-  log "desktop images: ${GUACD_IMAGE} ${GUACAMOLE_IMAGE}"
+  log "desktop image: ${DESKTOP_GATEWAY_IMAGE}"
 fi
 if [[ "${WITH_MONITORING}" -eq 1 ]]; then
   log "monitoring image: ${PROMETHEUS_IMAGE}"

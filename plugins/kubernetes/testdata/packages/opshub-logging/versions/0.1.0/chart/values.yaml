@@ -1,0 +1,203 @@
+# Deliberately not installable without an explicit reviewed profile.
+opshub:
+  profile: unset
+  clusterName: ""
+  retentionPeriod: 168h
+  objectStorage:
+    provider: filesystem
+    existingSecretName: ""
+  canary:
+    enabled: true
+    marker: opshub-logging-canary-v1
+    intervalSeconds: 10
+    image:
+      repository: docker.io/library/busybox
+      digest: sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+
+loki:
+  enabled: true
+  fullnameOverride: opshub-logging-loki
+  deploymentMode: Monolithic
+  minio:
+    enabled: false
+  rollout_operator:
+    enabled: false
+  gateway:
+    enabled: false
+  lokiCanary:
+    enabled: false
+  sidecar:
+    rules:
+      enabled: false
+  test:
+    enabled: false
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
+  loki:
+    auth_enabled: false
+    analytics:
+      reporting_enabled: false
+    commonConfig:
+      replication_factor: 1
+    limits_config:
+      allow_structured_metadata: true
+      retention_period: 168h
+      volume_enabled: true
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: loki_index_
+            period: 24h
+    storage:
+      type: filesystem
+      filesystem:
+        chunks_directory: /var/loki/chunks
+        rules_directory: /var/loki/rules
+    image:
+      tag: null
+      digest: sha256:d70e4659623f3e109af669cae76fe2a5dd5be54e2298fe8aed380d982fbc2500
+  singleBinary:
+    replicas: 1
+    extraArgs: []
+    extraEnvFrom: []
+    persistence:
+      enabled: true
+      accessModes:
+        - ReadWriteOnce
+      size: 2Gi
+      enableStatefulSetAutoDeletePVC: false
+      whenDeleted: Retain
+      whenScaled: Retain
+  backend: { replicas: 0 }
+  read: { replicas: 0 }
+  write: { replicas: 0 }
+  ingester: { replicas: 0 }
+  querier: { replicas: 0 }
+  queryFrontend: { replicas: 0 }
+  queryScheduler: { replicas: 0 }
+  distributor: { replicas: 0 }
+  compactor: { replicas: 0 }
+  indexGateway: { replicas: 0 }
+  bloomPlanner: { replicas: 0 }
+  bloomBuilder: { replicas: 0 }
+  bloomGateway: { replicas: 0 }
+
+alloy:
+  enabled: true
+  fullnameOverride: opshub-logging-alloy
+  crds:
+    create: false
+  image:
+    tag: null
+    digest: sha256:b8ec653c44235fbe910879145dac3597d66b0aaecf60bcbbe82580767771a839
+  controller:
+    type: daemonset
+    hostNetwork: false
+    hostPID: false
+    volumes:
+      extra:
+        - name: alloy-storage
+          emptyDir: {}
+  configReloader:
+    enabled: false
+  alloy:
+    enableReporting: false
+    mounts:
+      varlog: false
+      dockercontainers: false
+      extra:
+        - name: alloy-storage
+          mountPath: /tmp/alloy
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      seccompProfile:
+        type: RuntimeDefault
+    configMap:
+      create: true
+      content: |
+        logging {
+          level  = "info"
+          format = "logfmt"
+        }
+
+        discovery.kubernetes "pods" {
+          role = "pod"
+          selectors {
+            role  = "pod"
+            field = "spec.nodeName=" + coalesce(sys.env("HOSTNAME"), constants.hostname)
+          }
+        }
+
+        discovery.relabel "pod_logs" {
+          targets = discovery.kubernetes.pods.targets
+          rule {
+            source_labels = ["__meta_kubernetes_namespace"]
+            action        = "replace"
+            target_label  = "namespace"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_name"]
+            action        = "replace"
+            target_label  = "pod"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_container_name"]
+            action        = "replace"
+            target_label  = "container"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_label_opshub_io_log_canary"]
+            action        = "replace"
+            target_label  = "opshub_canary"
+          }
+        }
+
+        loki.source.kubernetes "pod_logs" {
+          targets    = discovery.relabel.pod_logs.output
+          forward_to = [loki.process.pod_logs.receiver]
+        }
+
+        loki.process "pod_logs" {
+          stage.static_labels {
+            values = { cluster = "opshub-kind" }
+          }
+          forward_to = [loki.write.local.receiver]
+        }
+
+        loki.write "local" {
+          endpoint {
+            url = "http://opshub-logging-loki:3100/loki/api/v1/push"
+          }
+        }
+  rbac:
+    create: true
+    rules:
+      - apiGroups: [""]
+        resources: ["pods"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: [""]
+        resources: ["pods/log"]
+        verbs: ["get"]
+    # The upstream template emits an invalid list item for an explicitly empty
+    # clusterRules array when rules is non-empty. Repeat the already-required
+    # pod discovery read rule so the rendered ClusterRole stays valid without
+    # broadening access to nodes, secrets, metrics, or non-resource URLs.
+    clusterRules:
+      - apiGroups: [""]
+        resources: ["pods"]
+        verbs: ["get", "list", "watch"]
+  serviceAccount:
+    create: true
+    automountServiceAccountToken: true

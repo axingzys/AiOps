@@ -13,6 +13,7 @@ export interface MFASetupResponse {
   secret: string
   qrCodeUrl: string
   manualCode: string
+  enrollmentId: string
 }
 
 // MFA登录请求
@@ -34,13 +35,13 @@ export const getMFAStatus = () => {
 }
 
 // 设置MFA（获取二维码和密钥）
-export const setupMFA = () => {
-  return request.post<MFASetupResponse>('/api/v1/mfa/setup')
+export const setupMFA = (currentCode?: string) => {
+  return request.post<MFASetupResponse>('/api/v1/mfa/setup', { currentCode })
 }
 
 // 启用MFA
-export const enableMFA = (code: string) => {
-  return request.post('/api/v1/mfa/enable', { code })
+export const enableMFA = (enrollmentId: string, code: string) => {
+  return request.post<{ backupCodes: string[] }>('/api/v1/mfa/enable', { enrollmentId, code })
 }
 
 // 禁用MFA
@@ -57,3 +58,9 @@ export const regenerateBackupCodes = (code: string) => {
 export const mfaLogin = (data: MFALoginRequest) => {
   return request.post<MFALoginResponse>('/api/v1/public/auth/mfa/login', data)
 }
+
+export const startForcedMFASetup = (mfaSetupToken: string) =>
+  request.post<MFASetupResponse>('/api/v1/public/auth/mfa/setup', { mfaSetupToken })
+
+export const completeForcedMFASetup = (mfaSetupToken: string, enrollmentId: string, code: string) =>
+  request.post<MFALoginResponse & { backupCodes: string[] }>('/api/v1/public/auth/mfa/setup/enable', { mfaSetupToken, enrollmentId, code })

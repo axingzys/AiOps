@@ -1,0 +1,12 @@
+apiVersion: capability.opshub.io/v1
+values:
+  opshub:
+    profile: production
+    clusterName: production-cluster
+    retentionPeriod: 720h
+    objectStorage:
+      provider: s3
+    canary:
+      intervalSeconds: 15
+secretRefs:
+  objectStorage: opshub-secret://tenants/demo-tenant/secrets/opshub-logging-s3?version=1

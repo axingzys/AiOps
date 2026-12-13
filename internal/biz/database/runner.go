@@ -174,6 +174,17 @@ func (uc *UseCase) ListRunnerHosts(ctx context.Context, req *DatabaseRunnerHostL
 	return list, total, nil
 }
 
+func (uc *UseCase) GetRunnerHost(ctx context.Context, id uint) (*DatabaseRunnerHostVO, error) {
+	if uc.runnerHostRepo == nil {
+		return nil, fmt.Errorf("Runner 主机仓库未配置")
+	}
+	item, err := uc.runnerHostRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("Runner 主机不存在")
+	}
+	return toRunnerHostVO(item), nil
+}
+
 func (uc *UseCase) DeleteRunnerHost(ctx context.Context, id uint) error {
 	if uc.runnerHostRepo == nil {
 		return fmt.Errorf("Runner 主机仓库未配置")
@@ -263,9 +274,10 @@ func (uc *UseCase) buildRunnerHostFromRequest(ctx context.Context, item *Databas
 			return nil, fmt.Errorf("SSH Runner 必须选择连接凭据")
 		}
 	}
-	if req.CredentialID > 0 && uc.credentialIDExists != nil {
-		if err := uc.credentialIDExists(ctx, req.CredentialID); err != nil {
-			return nil, fmt.Errorf("Runner 连接凭据不存在")
+	unchangedBinding := item != nil && item.CredentialID == req.CredentialID && normalizeRunnerType(item.RunnerType) == runnerType
+	if req.CredentialID > 0 && !unchangedBinding {
+		if err := uc.validateCredentialForBinding(ctx, req.CredentialID, "linux", "runner.execution", "ssh"); err != nil {
+			return nil, fmt.Errorf("Runner 连接凭据不可用: %w", err)
 		}
 	}
 	if err := validateBackupStorageConfigSafe(req.ConfigJSON); err != nil {
@@ -743,6 +755,8 @@ func RunnerJobTypeText(value string) string {
 		return "pg_basebackup 恢复"
 	case DatabaseRunnerJobTypeMySQLSyntheticFull:
 		return "MySQL/MariaDB 合成全量"
+	case DatabaseRunnerJobTypePostgresSourceAccess:
+		return "PostgreSQL 源库访问配置"
 	default:
 		return "Runner 探测"
 	}

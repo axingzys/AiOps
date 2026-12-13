@@ -175,6 +175,16 @@ func (uc *UseCase) GenerateRunnerToolInstallScript(ctx context.Context, runnerHo
 	if err != nil {
 		return nil, fmt.Errorf("请先对 Runner 主机执行工具巡检，再生成安装脚本")
 	}
+	profiles := normalizeRunnerToolProfiles(nil)
+	if req != nil {
+		profiles = normalizeRunnerToolProfiles(req.Profiles)
+	}
+	if len(profiles) == 0 {
+		profiles = defaultRunnerToolProfiles()
+	}
+	if err := validateRunnerToolProfilesTargetVersions(profiles, runnerToolTargetDBVersions(req)); err != nil {
+		return nil, err
+	}
 	return buildRunnerToolInstallScript(host, profile, req), nil
 }
 
@@ -345,6 +355,9 @@ func buildRunnerToolCapabilitySummary(tools map[string]RunnerToolInfo) RunnerToo
 	check("mariadb_physical_backup", "mariabackup", "mariadb-backup")
 	check("mysql_binlog_archive", "mysqlbinlog", "mariadb-binlog")
 	check("postgres_barman", "barman")
+	if tool, ok := tools["pg_receivewal"]; !ok || !tool.Installed {
+		missing = append(missing, "postgres_barman_wal_streaming")
+	}
 	check("postgres_pg_basebackup", "pg_basebackup")
 	check("postgres_pg_combinebackup", "pg_combinebackup")
 	check("isolated_restore_container", "docker")
@@ -499,7 +512,7 @@ func buildRunnerToolInstallScript(host *DatabaseRunnerHost, profile *DatabaseRun
 	}
 	profiles := normalizeRunnerToolProfiles(req.Profiles)
 	if len(profiles) == 0 {
-		profiles = []string{"mysql_80_physical", "mysql_binlog_archiver", "postgres_barman", "postgres_native_pg_basebackup", "restore_runner"}
+		profiles = defaultRunnerToolProfiles()
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.InstallMode))
 	if mode == "" {
@@ -609,8 +622,8 @@ func appendAptRunnerToolScript(lines *[]string, profiles []string, warnings, uns
 		case "mysql_80_physical":
 			*lines = append(*lines, "$SUDO percona-release setup pxb-80 || true", "$SUDO apt-get update", "$SUDO apt-get install -y percona-xtrabackup-80 mysql-client")
 		case "mysql_84_physical":
-			*warnings = append(*warnings, "请确认 Percona 仓库中 MySQL 8.4 对应 XtraBackup 包名；不同发行版可能为 percona-xtrabackup-84 或 percona-xtrabackup")
-			*lines = append(*lines, "$SUDO percona-release setup pxb-84 || true", "$SUDO apt-get update", "$SUDO apt-get install -y percona-xtrabackup-84 mysql-client || $SUDO apt-get install -y percona-xtrabackup mysql-client")
+			*warnings = append(*warnings, "MySQL 8.4 物理备份将优先启用 Percona pxb-84-lts 仓库并安装 percona-xtrabackup-84")
+			*lines = append(*lines, "$SUDO percona-release enable pxb-84-lts || $SUDO percona-release setup pxb-84 || true", "$SUDO apt-get update", "$SUDO apt-get install -y percona-xtrabackup-84 mysql-client || $SUDO apt-get install -y percona-xtrabackup mysql-client")
 		case "mysql_binlog_archiver":
 			*lines = append(*lines, "$SUDO apt-get install -y mysql-client || $SUDO apt-get install -y default-mysql-client")
 		case "mariadb_physical":
@@ -620,7 +633,7 @@ func appendAptRunnerToolScript(lines *[]string, profiles []string, warnings, uns
 		case "postgres_native_pg_basebackup":
 			*lines = append(*lines, "$SUDO apt-get install -y postgresql-client")
 		case "restore_runner":
-			*lines = append(*lines, "$SUDO apt-get install -y docker.io tar gzip zstd rsync")
+			*lines = append(*lines, "if command -v docker >/dev/null 2>&1; then $SUDO apt-get install -y tar gzip zstd rsync; else $SUDO apt-get install -y docker.io tar gzip zstd rsync; fi")
 		default:
 			*unsupported = append(*unsupported, profile)
 		}
@@ -647,8 +660,8 @@ func appendYumRunnerToolScript(lines *[]string, profiles []string, warnings, uns
 		case "mysql_80_physical":
 			*lines = append(*lines, "$SUDO percona-release setup pxb-80 || true", pm+" install -y percona-xtrabackup-80 mysql")
 		case "mysql_84_physical":
-			*warnings = append(*warnings, "请确认 Percona 仓库中 MySQL 8.4 对应 XtraBackup 包名；不同 RHEL 系发行版可能存在差异")
-			*lines = append(*lines, "$SUDO percona-release setup pxb-84 || true", pm+" install -y percona-xtrabackup-84 mysql || "+pm+" install -y percona-xtrabackup mysql")
+			*warnings = append(*warnings, "MySQL 8.4 物理备份将优先启用 Percona pxb-84-lts 仓库并安装 percona-xtrabackup-84")
+			*lines = append(*lines, "$SUDO percona-release enable pxb-84-lts || $SUDO percona-release setup pxb-84 || true", pm+" install -y percona-xtrabackup-84 mysql || "+pm+" install -y percona-xtrabackup mysql")
 		case "mysql_binlog_archiver":
 			*lines = append(*lines, pm+" install -y mysql")
 		case "mariadb_physical":
@@ -658,7 +671,7 @@ func appendYumRunnerToolScript(lines *[]string, profiles []string, warnings, uns
 		case "postgres_native_pg_basebackup":
 			*lines = append(*lines, pm+" install -y postgresql")
 		case "restore_runner":
-			*lines = append(*lines, pm+" install -y docker tar gzip zstd rsync")
+			*lines = append(*lines, "if command -v docker >/dev/null 2>&1; then "+pm+" install -y tar gzip zstd rsync; else "+pm+" install -y docker tar gzip zstd rsync; fi")
 		default:
 			*unsupported = append(*unsupported, profile)
 		}
@@ -730,6 +743,92 @@ func normalizeRunnerToolProfiles(values []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func defaultRunnerToolProfiles() []string {
+	return []string{"mysql_80_physical", "mysql_binlog_archiver", "postgres_barman", "postgres_native_pg_basebackup", "restore_runner"}
+}
+
+func runnerToolTargetDBVersions(req *DatabaseRunnerToolInstallScriptRequest) map[string]string {
+	if req == nil {
+		return nil
+	}
+	return req.TargetDBVersions
+}
+
+func validateRunnerToolProfilesTargetVersions(profiles []string, targetDBVersions map[string]string) error {
+	mysqlVersion := targetDBVersion(targetDBVersions, "mysql")
+	expected := runnerToolMySQLPhysicalProfileForVersion(mysqlVersion)
+	if expected == "" {
+		return nil
+	}
+	selected := selectedRunnerToolMySQLPhysicalProfiles(profiles)
+	if len(selected) == 0 {
+		return nil
+	}
+	if len(selected) == 1 && selected[0] == expected {
+		return nil
+	}
+	return fmt.Errorf("MySQL %s 需要选择工具 Profile「%s」，当前选择为「%s」；请不要混用 XtraBackup 版本",
+		mysqlVersion,
+		runnerToolProfileLabel(expected),
+		strings.Join(runnerToolProfileLabels(selected), "、"),
+	)
+}
+
+func targetDBVersion(values map[string]string, key string) string {
+	for currentKey, value := range values {
+		if strings.EqualFold(strings.TrimSpace(currentKey), key) {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func runnerToolMySQLPhysicalProfileForVersion(version string) string {
+	major, minor := parseMajorMinorVersion(version)
+	if major == 5 {
+		return "mysql_57_physical"
+	}
+	if major == 8 && minor >= 4 {
+		return "mysql_84_physical"
+	}
+	if major == 8 {
+		return "mysql_80_physical"
+	}
+	return ""
+}
+
+func selectedRunnerToolMySQLPhysicalProfiles(profiles []string) []string {
+	out := make([]string, 0, 3)
+	for _, profile := range normalizeRunnerToolProfiles(profiles) {
+		switch profile {
+		case "mysql_57_physical", "mysql_80_physical", "mysql_84_physical":
+			out = append(out, profile)
+		}
+	}
+	return out
+}
+
+func runnerToolProfileLabels(profiles []string) []string {
+	out := make([]string, 0, len(profiles))
+	for _, profile := range profiles {
+		out = append(out, runnerToolProfileLabel(profile))
+	}
+	return out
+}
+
+func runnerToolProfileLabel(profile string) string {
+	switch profile {
+	case "mysql_57_physical":
+		return "MySQL 5.7 遗留物理备份（XtraBackup 2.4）"
+	case "mysql_80_physical":
+		return "MySQL 8.0 物理备份（XtraBackup 8.0）"
+	case "mysql_84_physical":
+		return "MySQL 8.4 物理备份（XtraBackup 8.4）"
+	default:
+		return profile
+	}
 }
 
 func hasAnyProfile(values []string, wanted ...string) bool {

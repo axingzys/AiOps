@@ -45,8 +45,8 @@ func (uc *UserUseCase) Create(ctx context.Context, user *SysUser) error {
 	return uc.userRepo.Create(ctx, user)
 }
 
-func (uc *UserUseCase) Update(ctx context.Context, user *SysUser) error {
-	return uc.userRepo.Update(ctx, user)
+func (uc *UserUseCase) Update(ctx context.Context, id uint, changes UserUpdate) error {
+	return uc.userRepo.Update(ctx, id, changes)
 }
 
 func (uc *UserUseCase) Delete(ctx context.Context, id uint) error {
@@ -65,12 +65,116 @@ func (uc *UserUseCase) List(ctx context.Context, page, pageSize int, keyword str
 	return uc.userRepo.List(ctx, page, pageSize, keyword, departmentID)
 }
 
+func (uc *UserUseCase) ListGovernance(ctx context.Context, filter UserListFilter) ([]*SysUser, int64, *UserGovernanceFacets, map[uint]bool, error) {
+	if filter.Page <= 0 {
+		filter.Page = 1
+	}
+	if filter.PageSize <= 0 {
+		filter.PageSize = 10
+	}
+	if filter.PageSize > 200 {
+		filter.PageSize = 200
+	}
+	if govRepo, ok := uc.userRepo.(UserGovernanceRepo); ok {
+		return govRepo.ListGovernance(ctx, filter)
+	}
+	users, total, err := uc.userRepo.List(ctx, filter.Page, filter.PageSize, filter.Keyword, filter.DepartmentID)
+	if err != nil {
+		return nil, 0, nil, nil, err
+	}
+	return users, total, &UserGovernanceFacets{Total: total}, map[uint]bool{}, nil
+}
+
+func (uc *UserUseCase) GetMFAEnabled(ctx context.Context, userID uint) bool {
+	if userID == 0 {
+		return false
+	}
+	if govRepo, ok := uc.userRepo.(UserGovernanceRepo); ok {
+		m, err := govRepo.GetMFAEnabledMap(ctx, []uint{userID})
+		if err == nil {
+			return m[userID]
+		}
+	}
+	return false
+}
+
+func (uc *UserUseCase) BatchAssignDepartment(ctx context.Context, userIDs []uint, departmentID uint) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	if govRepo, ok := uc.userRepo.(UserGovernanceRepo); ok {
+		return govRepo.BatchAssignDepartment(ctx, userIDs, departmentID)
+	}
+	for _, uid := range userIDs {
+		dept := departmentID
+		if err := uc.userRepo.Update(ctx, uid, UserUpdate{DepartmentID: &dept}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (uc *UserUseCase) BatchAssignRoles(ctx context.Context, userIDs []uint, roleIDs []uint, mode string) error {
+	for _, uid := range userIDs {
+		if uid == 0 {
+			continue
+		}
+		targetRoleIDs := roleIDs
+		if mode == "append" {
+			user, err := uc.userRepo.GetByID(ctx, uid)
+			if err != nil {
+				return err
+			}
+			merged := make([]uint, 0, len(user.Roles)+len(roleIDs))
+			seen := make(map[uint]struct{}, len(user.Roles)+len(roleIDs))
+			for _, existing := range user.Roles {
+				if _, ok := seen[existing.ID]; !ok {
+					seen[existing.ID] = struct{}{}
+					merged = append(merged, existing.ID)
+				}
+			}
+			for _, rid := range roleIDs {
+				if _, ok := seen[rid]; !ok {
+					seen[rid] = struct{}{}
+					merged = append(merged, rid)
+				}
+			}
+			targetRoleIDs = merged
+		}
+		if err := uc.userRepo.AssignRoles(ctx, uid, targetRoleIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (uc *UserUseCase) BatchUpdateStatus(ctx context.Context, userIDs []uint, status int) error {
+	for _, uid := range userIDs {
+		if uid == 0 {
+			continue
+		}
+		next := status
+		if err := uc.userRepo.Update(ctx, uid, UserUpdate{Status: &next}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (uc *UserUseCase) AssignRoles(ctx context.Context, userID uint, roleIDs []uint) error {
 	return uc.userRepo.AssignRoles(ctx, userID, roleIDs)
 }
 
 func (uc *UserUseCase) AssignPositions(ctx context.Context, userID uint, positionIDs []uint) error {
 	return uc.userRepo.AssignPositions(ctx, userID, positionIDs)
+}
+
+func (uc *UserUseCase) RevokeSessions(ctx context.Context, userID uint) error {
+	return uc.userRepo.RevokeSessions(ctx, userID)
+}
+
+func (uc *UserUseCase) UpdateLastLogin(ctx context.Context, id uint) error {
+	return uc.userRepo.UpdateLastLogin(ctx, id)
 }
 
 func (uc *UserUseCase) ValidatePassword(ctx context.Context, username, password string) (*SysUser, error) {
@@ -103,7 +207,7 @@ func (uc *UserUseCase) UpdatePassword(ctx context.Context, userID uint, oldPassw
 		return err
 	}
 
-	return uc.userRepo.UpdatePassword(ctx, userID, string(hashedPassword))
+	return uc.userRepo.UpdatePassword(ctx, userID, string(hashedPassword), &user.Password)
 }
 
 func (uc *UserUseCase) ResetPassword(ctx context.Context, userID uint, newPassword string) error {
@@ -117,7 +221,7 @@ func (uc *UserUseCase) ResetPassword(ctx context.Context, userID uint, newPasswo
 		return err
 	}
 
-	return uc.userRepo.UpdatePassword(ctx, userID, string(hashedPassword))
+	return uc.userRepo.UpdatePassword(ctx, userID, string(hashedPassword), nil)
 }
 
 type RoleUseCase struct {
@@ -134,8 +238,8 @@ func (uc *RoleUseCase) Create(ctx context.Context, role *SysRole) error {
 	return uc.roleRepo.Create(ctx, role)
 }
 
-func (uc *RoleUseCase) Update(ctx context.Context, role *SysRole) error {
-	return uc.roleRepo.Update(ctx, role)
+func (uc *RoleUseCase) Update(ctx context.Context, role *SysRole, status *int) error {
+	return uc.roleRepo.Update(ctx, role, status)
 }
 
 func (uc *RoleUseCase) Delete(ctx context.Context, id uint) error {
@@ -160,6 +264,18 @@ func (uc *RoleUseCase) AssignMenus(ctx context.Context, roleID uint, menuIDs []u
 
 func (uc *RoleUseCase) GetByUserID(ctx context.Context, userID uint) ([]*SysRole, error) {
 	return uc.roleRepo.GetByUserID(ctx, userID)
+}
+
+func (uc *RoleUseCase) GetUsers(ctx context.Context, roleID uint, page, pageSize int, keyword string) ([]*SysUser, int64, error) {
+	return uc.roleRepo.GetUsers(ctx, roleID, page, pageSize, keyword)
+}
+
+func (uc *RoleUseCase) AssignUsers(ctx context.Context, roleID uint, userIDs []uint) error {
+	return uc.roleRepo.AssignUsers(ctx, roleID, userIDs)
+}
+
+func (uc *RoleUseCase) RemoveUser(ctx context.Context, roleID, userID uint) error {
+	return uc.roleRepo.RemoveUser(ctx, roleID, userID)
 }
 
 type DepartmentUseCase struct {
@@ -232,8 +348,9 @@ func (uc *DepartmentUseCase) ToInfoVO(dept *SysDepartment) *DepartmentInfoVO {
 		DeptName:   dept.Name,
 		Code:       dept.Code,
 		DeptStatus: dept.Status,
-		CreateTime: dept.CreatedAt.Format("2006-01-02 15:04:05"),
-		UserCount:  dept.UserCount,
+		CreateTime:      dept.CreatedAt.Format("2006-01-02 15:04:05"),
+		UserCount:       dept.UserCount,
+		DirectUserCount: dept.DirectUserCount,
 	}
 	if len(dept.Children) > 0 {
 		for _, child := range dept.Children {
@@ -362,8 +479,8 @@ func (uc *AssetPermissionUseCase) GetDetailByID(ctx context.Context, id uint) (*
 }
 
 // UpdateAssetPermission 更新权限配置（支持修改角色、分组、主机、权限）
-func (uc *AssetPermissionUseCase) UpdateAssetPermission(ctx context.Context, id uint, roleID, assetGroupID uint, hostIDs []uint, permissions uint) error {
-	return uc.assetPermissionRepo.UpdateAssetPermission(ctx, id, roleID, assetGroupID, hostIDs, permissions)
+func (uc *AssetPermissionUseCase) UpdateAssetPermission(ctx context.Context, id uint, roleID, assetGroupID uint, hostIDs []uint, permissions uint, includeChildren *bool) error {
+	return uc.assetPermissionRepo.UpdateAssetPermission(ctx, id, roleID, assetGroupID, hostIDs, permissions, includeChildren)
 }
 
 // GetByRoleID 获取角色的所有资产权限
@@ -381,6 +498,22 @@ func (uc *AssetPermissionUseCase) List(ctx context.Context, page, pageSize int, 
 	return uc.assetPermissionRepo.List(ctx, page, pageSize, roleID, assetGroupID)
 }
 
+func (uc *AssetPermissionUseCase) CanChangeGroupParent(ctx context.Context, userID, groupID, newParentID uint) (bool, error) {
+	return uc.assetPermissionRepo.CanChangeGroupParent(ctx, userID, groupID, newParentID)
+}
+
+func (uc *AssetPermissionUseCase) CanMoveHostToGroup(ctx context.Context, userID, hostID, targetGroupID uint) (bool, error) {
+	return uc.assetPermissionRepo.CanMoveHostToGroup(ctx, userID, hostID, targetGroupID)
+}
+
+func (uc *AssetPermissionUseCase) IsAdmin(ctx context.Context, userID uint) (bool, error) {
+	return uc.assetPermissionRepo.IsAdmin(ctx, userID)
+}
+
+func (uc *AssetPermissionUseCase) PreviewGroupHosts(ctx context.Context, groupID uint, includeChildren bool, hostIDs []uint, page, pageSize int) ([]AssetPermissionPreviewHost, int64, error) {
+	return uc.assetPermissionRepo.PreviewGroupHosts(ctx, groupID, includeChildren, hostIDs, page, pageSize)
+}
+
 // CheckHostPermission 检查用户是否有访问指定主机的权限
 func (uc *AssetPermissionUseCase) CheckHostPermission(ctx context.Context, userID, hostID uint) (bool, error) {
 	return uc.assetPermissionRepo.CheckHostPermission(ctx, userID, hostID)
@@ -391,9 +524,14 @@ func (uc *AssetPermissionUseCase) GetUserAccessibleHostIDs(ctx context.Context, 
 	return uc.assetPermissionRepo.GetUserAccessibleHostIDs(ctx, userID)
 }
 
+// GetUserAccessibleHostIDsWithPermission 获取用户拥有指定操作权限的主机ID列表
+func (uc *AssetPermissionUseCase) GetUserAccessibleHostIDsWithPermission(ctx context.Context, userID, permission uint) ([]uint, error) {
+	return uc.assetPermissionRepo.GetUserAccessibleHostIDsWithPermission(ctx, userID, permission)
+}
+
 // CreateBatchWithPermissions 批量创建资产权限（支持指定操作权限）
-func (uc *AssetPermissionUseCase) CreateBatchWithPermissions(ctx context.Context, roleID, assetGroupID uint, hostIDs []uint, permissions uint) error {
-	return uc.assetPermissionRepo.CreateBatchWithPermissions(ctx, roleID, assetGroupID, hostIDs, permissions)
+func (uc *AssetPermissionUseCase) CreateBatchWithPermissions(ctx context.Context, roleID, assetGroupID uint, hostIDs []uint, permissions uint, includeChildren bool) error {
+	return uc.assetPermissionRepo.CreateBatchWithPermissions(ctx, roleID, assetGroupID, hostIDs, permissions, includeChildren)
 }
 
 // CheckHostOperationPermission 检查用户是否有对指定主机的特定操作权限
@@ -404,4 +542,8 @@ func (uc *AssetPermissionUseCase) CheckHostOperationPermission(ctx context.Conte
 // GetUserHostPermissions 获取用户对指定主机的所有操作权限
 func (uc *AssetPermissionUseCase) GetUserHostPermissions(ctx context.Context, userID, hostID uint) (uint, error) {
 	return uc.assetPermissionRepo.GetUserHostPermissions(ctx, userID, hostID)
+}
+
+func (uc *AssetPermissionUseCase) GetUserHostPermissionMasks(ctx context.Context, userID uint, hostIDs []uint) (map[uint]uint, error) {
+	return uc.assetPermissionRepo.GetUserHostPermissionMasks(ctx, userID, hostIDs)
 }

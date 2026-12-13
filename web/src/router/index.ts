@@ -1,9 +1,13 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { pluginManager } from '@/plugins/manager'
+import { usePermissionStore } from '@/stores/permission'
+import { canEnterRoute, withPluginRoutePermissions } from './permission'
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+ {path:'/status-domain',component:()=>import('@/views/monitor/PublicStatus.vue'),meta:{public:true}},
+  {path: '/status/:slug',name:'PublicAvailabilityStatus',component:()=>import('@/views/monitor/PublicStatus.vue'),meta:{title:'服务状态',public:true}},
     {
       path: '/login',
       name: 'Login',
@@ -15,6 +19,12 @@ const router = createRouter({
       name: 'MFAVerify',
       component: () => import('@/views/auth/MFAVerify.vue'),
       meta: { title: 'MFA验证', public: true }
+    },
+    {
+      path: '/mfa/setup',
+      name: 'MFASetup',
+      component: () => import('@/views/auth/MFASetup.vue'),
+      meta: { title: '绑定两步验证', public: true }
     },
     {
       path: '/',
@@ -29,40 +39,46 @@ const router = createRouter({
           meta: { title: '首页' }
         },
         {
+          path: 'access-denied',
+          name: 'AccessDenied',
+          component: () => import('@/views/NoPermission.vue'),
+          meta: { title: '访问受限' }
+        },
+        {
           path: 'users',
           name: 'Users',
           component: () => import('@/views/system/Users.vue'),
-          meta: { title: '用户管理' }
+          meta: { title: '用户管理', permissionCodes: ['users'] }
         },
         {
           path: 'roles',
           name: 'Roles',
           component: () => import('@/views/system/Roles.vue'),
-          meta: { title: '角色管理' }
+          meta: { title: '角色管理', permissionCodes: ['roles'] }
         },
         {
           path: 'menus',
           name: 'Menus',
           component: () => import('@/views/system/Menus.vue'),
-          meta: { title: '菜单管理' }
+          meta: { title: '菜单管理', permissionCodes: ['menus'] }
         },
         {
           path: 'dept-info',
           name: 'DeptInfo',
           component: () => import('@/views/system/DeptInfo.vue'),
-          meta: { title: '部门信息' }
+          meta: { title: '部门信息', permissionCodes: ['dept-info'] }
         },
         {
           path: 'position-info',
           name: 'PositionInfo',
           component: () => import('@/views/system/PositionInfo.vue'),
-          meta: { title: '岗位信息' }
+          meta: { title: '岗位信息', permissionCodes: ['position-info'] }
         },
         {
           path: 'system-config',
           name: 'SystemConfig',
           component: () => import('@/views/system/SystemConfig.vue'),
-          meta: { title: '系统配置' }
+          meta: { title: '系统配置', permissionCodes: ['system-config'] }
         },
         {
           path: 'mfa-settings',
@@ -74,79 +90,141 @@ const router = createRouter({
           path: 'audit/operation-logs',
           name: 'OperationLogs',
           component: () => import('@/views/audit/OperationLogs.vue'),
-          meta: { title: '操作日志' }
+          meta: { title: '操作日志', permissionCodes: ['operation-logs'] }
         },
         {
           path: 'audit/login-logs',
           name: 'LoginLogs',
           component: () => import('@/views/audit/LoginLogs.vue'),
-          meta: { title: '登录日志' }
+          meta: { title: '登录日志', permissionCodes: ['login-logs'] }
         },
         {
           path: 'audit/data-logs',
           name: 'DataLogs',
           component: () => import('@/views/audit/DataLogs.vue'),
-          meta: { title: '数据日志' }
+          meta: { title: '数据日志', anyPermissionCode: ['data-logs', 'platform:administer'] }
+        },
+        {
+          path: 'audit/database-operations',
+          name: 'AuditDatabaseOperations',
+          component: () => import('@/views/audit/DatabaseOperations.vue'),
+          meta: { title: '数据库操作', permissionCodes: ['database:audit:view'] }
+        },
+        {
+          path: 'monitor/databases',
+          name: 'MonitorDatabases',
+          component: () => import('@/views/monitor/DatabaseMonitoring.vue'),
+          meta: { title: '中间件监控', permissionCodes: ['database:instance:view', 'database:diagnosis:view'] }
+        },
+        {
+          path: 'monitor/network-devices',
+          name: 'MonitorNetworkDevices',
+          component: () => import('@/views/monitor/NetworkDeviceMonitoring.vue'),
+          meta: { title: '网络设备监控', permissionCodes: ['network_device_monitoring'] }
         },
         {
           path: 'asset/hosts',
           name: 'AssetHosts',
           component: () => import('@/views/asset/Hosts.vue'),
-          meta: { title: '主机管理' }
+          meta: { title: '主机管理', permissionCodes: ['host-management'] }
+        },
+        {
+          path: 'asset/hosts/:id',
+          name: 'AssetHostDetail',
+          component: () => import('@/views/asset/HostDetail.vue'),
+          meta: { title: '主机采集详情', activeMenu: '/asset/hosts', permissionCodes: ['host-management'] }
+        },
+        {
+          path: 'asset/network-devices',
+          name: 'AssetNetworkDevices',
+          component: () => import('@/views/asset/NetworkDevices.vue'),
+          meta: { title: '网络设备', permissionCodes: ['asset_network_devices'] }
+        },
+        {
+          path: 'asset/network-devices/:id',
+          name: 'AssetNetworkDeviceDetail',
+          component: () => import('@/views/asset/network-device/NetworkDeviceWorkbench.vue'),
+          meta: {
+            title: '网络设备详情',
+            activeMenu: '/asset/network-devices',
+            anyPermissionCode: ['asset_network_devices', 'network_device_monitoring']
+          }
+        },
+        {
+          path: 'asset/network-devices/:id/configuration',
+          name: 'AssetNetworkDeviceConfiguration',
+          redirect: to => ({
+            name: 'AssetNetworkDeviceDetail',
+            params: { id: to.params.id },
+            query: { ...to.query, tab: 'config' }
+          }),
+          meta: { title: '防火墙配置', activeMenu: '/asset/network-devices', permissionCodes: ['asset_network_devices', 'asset:network-device:manage'] }
+        },
+        {
+          path: 'asset/host-inspections',
+          name: 'AssetHostInspections',
+          component: () => import('@/views/asset/host-inspection/ReportList.vue'),
+          meta: { title: '主机巡检', permissionCodes: ['asset_host_inspections'] }
+        },
+        {
+          path: 'asset/host-inspections/tasks/:kind(report|batch)/:id',
+          name: 'AssetHostInspectionTask',
+          component: () => import('@/views/asset/host-inspection/TaskDetail.vue'),
+          meta: { title: '巡检任务详情', activeMenu: '/asset/host-inspections', permissionCodes: ['asset_host_inspections'] }
         },
         {
           path: 'asset/connections',
           name: 'AssetConnections',
           component: () => import('@/views/asset/ConnectionWorkspace.vue'),
-          meta: { title: '连接工作台' }
+          meta: { title: '连接工作台', permissionCodes: ['host-management'] }
         },
         {
           path: 'asset/credentials',
           name: 'AssetCredentials',
           component: () => import('@/views/asset/Credentials.vue'),
-          meta: { title: '凭据管理' }
+          meta: { title: '凭据中心', permissionCodes: ['credential:view'] }
         },
         {
           path: 'asset/cloud-accounts',
           name: 'AssetCloudAccounts',
           component: () => import('@/views/asset/CloudAccounts.vue'),
-          meta: { title: '云账号管理' }
+          meta: { title: '云账号管理', permissionCodes: ['cloud-accounts'] }
+        },
+        {
+          path: 'asset/cloud-billing',
+          name: 'AssetCloudBilling',
+          component: () => import('@/views/asset/CloudBilling.vue'),
+          meta: { title: '云费用管理', permissionCodes: ['asset:billing:view'] }
         },
         {
           path: 'asset/virtualization',
           name: 'AssetVirtualization',
           component: () => import('@/views/asset/VirtualizationPlatforms.vue'),
-          meta: { title: '虚拟化平台' }
+          meta: { title: '虚拟化平台', permissionCodes: ['platform:administer'] }
         },
         {
           path: 'asset/databases',
           name: 'AssetDatabases',
           component: () => import('@/views/asset/DatabaseManagement.vue'),
-          meta: { title: '数据库管理' }
-        },
-        {
-          path: 'asset/message-queues',
-          name: 'AssetMessageQueues',
-          component: () => import('@/views/asset/MessageQueueManagement.vue'),
-          meta: { title: '消息队列管理' }
+          meta: { title: '数据库管理', permissionCodes: ['database:instance:view'] }
         },
         {
           path: 'asset/terminal-audit',
           name: 'AssetTerminalAudit',
           component: () => import('@/views/asset/TerminalAudit.vue'),
-          meta: { title: '会话审计' }
+          meta: { title: '会话审计', permissionCodes: ['asset_terminal_audit'] }
         },
         {
           path: 'asset/groups',
           name: 'AssetGroups',
-          component: () => import('@/views/asset/Groups.vue'),
-          meta: { title: '业务分组' }
+          redirect: { path: '/asset/hosts' },
+          meta: { title: '资产分组管理', anyPermissionCode: ['host-management', 'business-group'] }
         },
         {
           path: 'asset/permissions',
           name: 'AssetPermissions',
-          component: () => import('@/views/asset/AssetPermission.vue'),
-          meta: { title: '权限配置' }
+          redirect: { path: '/roles', query: { view: 'resources', domain: 'hosts' } },
+          meta: { title: '权限配置', anyPermissionCode: ['roles', 'asset_permission'] }
         },
         {
           path: 'profile',
@@ -158,37 +236,37 @@ const router = createRouter({
           path: 'terminal',
           name: 'Terminal',
           component: () => import('@/views/asset/Terminal.vue'),
-          meta: { title: 'Web终端', hideSidebar: true }
+          meta: { title: 'Web终端', hideSidebar: true, fitViewport: true }
         },
         {
           path: 'desktop',
           name: 'Desktop',
           component: () => import('@/views/asset/Desktop.vue'),
-          meta: { title: '远程桌面', hideSidebar: true }
+          meta: { title: '远程桌面', hideSidebar: true, fitViewport: true }
         },
         {
           path: 'plugin/list',
           name: 'PluginList',
           component: () => import('@/views/plugin/PluginList.vue'),
-          meta: { title: '插件列表' }
+          meta: { title: '插件列表', permissionCodes: ['plugin-list'] }
         },
         {
           path: 'plugin/install',
           name: 'PluginInstall',
           component: () => import('@/views/plugin/PluginInstall.vue'),
-          meta: { title: '插件安装' }
+          meta: { title: '插件安装', permissionCodes: ['platform:administer'] }
         },
         {
           path: 'plugin/agents',
           name: 'PluginAgents',
-          component: () => import('@/views/asset/Agents.vue'),
-          meta: { title: 'Agent管理' }
+          redirect: { name: 'AssetAgents' },
+          meta: { title: 'Agent管理', permissionCodes: ['asset-agents'] }
         },
         {
           path: 'asset/agents',
           name: 'AssetAgents',
-          redirect: '/plugin/agents',
-          meta: { title: 'Agent管理', activeMenu: '/plugin/agents' }
+          component: () => import('@/views/asset/Agents.vue'),
+          meta: { title: 'Agent管理', permissionCodes: ['asset-agents'] }
         },
         // 身份认证模块（暂不开放，如需启用请取消注释）
         // {
@@ -243,19 +321,20 @@ export function registerPluginRoutes() {
 
       // 添加插件的子路由到 Layout
       routes.forEach(route => {
-        router.addRoute('Layout', route as RouteRecordRaw)
+        router.addRoute('Layout', withPluginRoutePermissions(route) as RouteRecordRaw)
       })
     }
   }
 }
 
-// MFA检查缓存
-let mfaCheckCache: { enforced: boolean; enabled: boolean; timestamp: number } | null = null
+// MFA检查缓存（绑定当前会话token，切换账号自动失效）
+let mfaCheckCache: { token: string; enforced: boolean; enabled: boolean; timestamp: number } | null = null
 const MFA_CACHE_DURATION = 5 * 60 * 1000 // 5分钟缓存
 
 // 更新MFA缓存状态（供外部调用）
 export function updateMFACache(enabled: boolean, enforced: boolean = false) {
   mfaCheckCache = {
+    token: localStorage.getItem('token') || '',
     enforced,
     enabled,
     timestamp: Date.now()
@@ -275,8 +354,13 @@ export function clearMFAFlag() {
 }
 
 // 路由守卫
+let statusDomainChecked=false
 router.beforeEach(async (to, _from, next) => {
   const token = localStorage.getItem('token')
+  if(!statusDomainChecked && ['/','/dashboard','/login'].includes(to.path) && !/^localhost$|^[0-9.:]+$/.test(location.hostname)){
+    statusDomainChecked=true
+    try{const r=await fetch('/api/v1/public/availability/status-domain',{credentials:'omit',signal:AbortSignal.timeout(3000)});if(r.ok&&(await r.json()).code===0){next('/status-domain');return}}catch{}
+  }
 
   // 公开路由（登录页、OAuth回调等）
   if (to.path === '/login' || to.meta.public) {
@@ -294,6 +378,14 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
+  if (to.name === 'AssetDatabases') {
+    const tab = Array.isArray(to.query.tab) ? to.query.tab[0] : to.query.tab
+    if (tab === 'diagnosis' || tab === 'audit') {
+      next({ name: tab === 'diagnosis' ? 'MonitorDatabases' : 'AuditDatabaseOperations', query: to.query, replace: true })
+      return
+    }
+  }
+
   // 检查MFA强制设置
   if (to.path !== '/mfa-settings') {
     // 先做同步检查：如果localStorage中有强制MFA标记，立即拦截
@@ -304,9 +396,9 @@ router.beforeEach(async (to, _from, next) => {
     }
 
     try {
-      // 检查缓存是否有效
+      // 检查缓存是否有效且属于当前会话token
       const now = Date.now()
-      if (mfaCheckCache && (now - mfaCheckCache.timestamp) < MFA_CACHE_DURATION) {
+      if (mfaCheckCache && mfaCheckCache.token === token && (now - mfaCheckCache.timestamp) < MFA_CACHE_DURATION) {
         // 使用缓存数据
         if (mfaCheckCache.enforced && !mfaCheckCache.enabled) {
           localStorage.setItem('mfa_setup_required', 'true')
@@ -315,16 +407,17 @@ router.beforeEach(async (to, _from, next) => {
         }
       } else {
         // 缓存过期或不存在，重新获取
-        const { getSecurityConfig } = await import('@/api/system')
+        const { getMFAPolicy } = await import('@/api/system')
         const { getMFAStatus } = await import('@/api/mfa')
 
         const [securityConfig, mfaStatus] = await Promise.all([
-          getSecurityConfig(),
+          getMFAPolicy(),
           getMFAStatus()
         ])
 
         // 更新缓存
         mfaCheckCache = {
+          token,
           enforced: securityConfig.mfaEnforced,
           enabled: mfaStatus.isEnabled,
           timestamp: now
@@ -346,7 +439,27 @@ router.beforeEach(async (to, _from, next) => {
     }
   }
 
+  const permissions = usePermissionStore()
+  await permissions.load()
+  const currentToken = localStorage.getItem('token')
+  if (currentToken !== token) {
+    next(currentToken ? { path: to.path, query: to.query, hash: to.hash, replace: true } : '/login')
+    return
+  }
+  if (!canEnterRoute(to.meta, permissions)) {
+    next({ name: 'AccessDenied', replace: true })
+    return
+  }
   next()
 })
+
+export async function refreshRouteAccess() {
+  if (!localStorage.getItem('token')) return
+  const permissions = usePermissionStore()
+  const route = router.currentRoute.value
+  if (await permissions.load() && route === router.currentRoute.value && !canEnterRoute(route.meta, permissions)) {
+    await router.replace({ name: 'AccessDenied' })
+  }
+}
 
 export default router

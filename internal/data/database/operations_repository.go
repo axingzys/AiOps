@@ -21,13 +21,18 @@ func (r *capacitySnapshotRepo) CreateBatch(ctx context.Context, items []*dbbiz.D
 	if len(items) == 0 {
 		return nil
 	}
-	return r.db.WithContext(ctx).CreateInBatches(items, 500).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := checkMetadataLease(ctx, tx); err != nil {
+			return err
+		}
+		return tx.CreateInBatches(items, 500).Error
+	})
 }
 
 func (r *capacitySnapshotRepo) ListInstanceTrend(ctx context.Context, instanceID uint, since time.Time) ([]*dbbiz.DatabaseCapacitySnapshot, error) {
 	var items []*dbbiz.DatabaseCapacitySnapshot
 	query := r.db.WithContext(ctx).
-		Where("instance_id = ? AND object_type = ?", instanceID, dbbiz.DatabaseCapacityObjectInstance).
+		Scopes(capacityDatabaseScope(ctx, instanceID)).Where("instance_id = ? AND object_type = ?", instanceID, dbbiz.DatabaseCapacityObjectInstance).
 		Order("collected_at ASC, id ASC")
 	if !since.IsZero() {
 		query = query.Where("collected_at >= ?", since)
@@ -41,9 +46,12 @@ func (r *capacitySnapshotRepo) ListInstanceTrend(ctx context.Context, instanceID
 func (r *capacitySnapshotRepo) LatestInstance(ctx context.Context, instanceID uint) (*dbbiz.DatabaseCapacitySnapshot, error) {
 	var item dbbiz.DatabaseCapacitySnapshot
 	err := r.db.WithContext(ctx).
-		Where("instance_id = ? AND object_type = ?", instanceID, dbbiz.DatabaseCapacityObjectInstance).
+		Scopes(capacityDatabaseScope(ctx, instanceID)).Where("instance_id = ? AND object_type = ?", instanceID, dbbiz.DatabaseCapacityObjectInstance).
 		Order("collected_at DESC, id DESC").
 		First(&item).Error
+	if err == gorm.ErrRecordNotFound {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +72,7 @@ func (r *capacitySnapshotRepo) LatestTopObjects(ctx context.Context, instanceID 
 	}
 
 	if err := r.db.WithContext(ctx).
-		Where("instance_id = ? AND object_type = ?", instanceID, objectType).
+		Scopes(capacityDatabaseScope(ctx, instanceID)).Where("instance_id = ? AND object_type = ?", instanceID, objectType).
 		Order("collected_at DESC, id DESC").
 		First(&latest).Error; err != nil {
 		return nil, err
@@ -72,7 +80,7 @@ func (r *capacitySnapshotRepo) LatestTopObjects(ctx context.Context, instanceID 
 
 	var items []*dbbiz.DatabaseCapacitySnapshot
 	if err := r.db.WithContext(ctx).
-		Where("instance_id = ? AND object_type = ? AND collected_at = ?", instanceID, objectType, latest.CollectedAt).
+		Scopes(capacityDatabaseScope(ctx, instanceID)).Where("instance_id = ? AND object_type = ? AND collected_at = ?", instanceID, objectType, latest.CollectedAt).
 		Order("total_size_bytes DESC, row_count DESC, id ASC").
 		Limit(limit).
 		Find(&items).Error; err != nil {

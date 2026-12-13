@@ -1,5 +1,23 @@
 import request from '@/utils/request'
 
+export interface DatabaseCapability {
+  supported: boolean
+  reason?: string
+}
+
+export interface DatabaseSupportedCapabilities {
+  connectionTest: DatabaseCapability
+  metadata: DatabaseCapability
+  query: DatabaseCapability
+  diagnosis: DatabaseCapability
+  topology: DatabaseCapability
+  backup: DatabaseCapability
+  restore: DatabaseCapability
+  capacity: DatabaseCapability
+  inspection: DatabaseCapability
+  replicationHealth: DatabaseCapability
+}
+
 export interface DatabaseSupportedType {
   type: string
   name: string
@@ -8,10 +26,222 @@ export interface DatabaseSupportedType {
   queryEnabled: boolean
   testEnabled: boolean
   topologyEnabled?: boolean
+  capabilities?: DatabaseSupportedCapabilities
   phase: string
 }
 
+export type DatabaseOverviewStatus = 'success' | 'info' | 'warning' | 'danger'
+
+export interface DatabaseOverviewMetric {
+  key: string
+  label: string
+  value: number
+  valueText?: string
+  status: DatabaseOverviewStatus
+  description?: string
+  link?: string
+}
+
+export interface DatabaseOverviewTodoItem {
+  key: string
+  severity: string
+  severityText: string
+  title: string
+  description: string
+  instanceId?: number
+  instanceName?: string
+  link?: string
+}
+
+export interface DatabaseOverviewAvailability {
+  instances: boolean
+  permissions: boolean
+  sqlRisk: boolean
+  backup: boolean
+  inspection: boolean
+  capacity: boolean
+}
+
+export interface DatabaseOverviewResult {
+  generatedAt: string
+  environment?: string
+  permissionMode: string
+  permissionModeText: string
+  permissionRulesEnabled: boolean
+  permissionModeEnforced: boolean
+  sectionAccess?: DatabaseOverviewAvailability
+  available: DatabaseOverviewAvailability
+  unavailableReasons?: Record<string, string>
+  instanceSummary: DatabaseOverviewMetric[]
+  permissionSummary: DatabaseOverviewMetric[]
+  sqlRiskSummary: DatabaseOverviewMetric[]
+  backupSummary: DatabaseOverviewMetric[]
+  inspectionSummary: DatabaseOverviewMetric[]
+  capacitySummary: DatabaseOverviewMetric[]
+  todoItems: DatabaseOverviewTodoItem[]
+}
+
+export interface DatabaseWorkbenchInstance {
+  id: number
+  name: string
+  dbType: string
+  dbTypeText: string
+  engine: string
+  version: string
+  host: string
+  port: number
+  endpoint: string
+  defaultDatabase: string
+  tlsEnabled: boolean
+  status: string
+  statusText: string
+  environment: string
+  businessSystem: string
+  owner: string
+  tags: string
+  remark: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface DatabaseWorkbenchFreshnessItem {
+  status: string
+  statusText: string
+  observedAt?: string
+  ageSeconds: number
+}
+
+export interface DatabaseWorkbenchPermissionCapabilities {
+  view: boolean
+  query: boolean
+  export: boolean
+  write: boolean
+  backup: boolean
+  restore: boolean
+  diagnosis: boolean
+  topology: boolean
+  manage: boolean
+  queryUnlimited: boolean
+  writeExplain: boolean
+  ddl: boolean
+}
+
+export interface DatabaseWorkbenchSectionAccess {
+  backup: boolean
+  restore: boolean
+  audit: boolean
+  inspection: boolean
+  capacity: boolean
+  topology: boolean
+}
+
+export interface DatabaseWorkbenchBackupRecordSummary {
+  id: number
+  status: string
+  statusText: string
+  backupType: string
+  backupTypeText: string
+  backupMethod: string
+  backupMethodText: string
+  fileSize: number
+  fileSizeText: string
+  verifyStatus: string
+  verifyStatusText: string
+  restoreTestStatus: string
+  restoreTestedAt?: string
+  startedAt?: string
+  finishedAt?: string
+  createdAt: string
+}
+
+export interface DatabaseWorkbenchBackupSummary {
+  taskCount: number
+  enabledTaskCount: number
+  latestRecord?: DatabaseWorkbenchBackupRecordSummary
+}
+
+export interface DatabaseWorkbenchRestoreSummary {
+  id: number
+  backupRecordId: number
+  status: string
+  statusText: string
+  restoreMode: string
+  restoreModeText: string
+  startedAt?: string
+  finishedAt?: string
+  createdAt: string
+}
+
+export interface DatabaseWorkbenchInspectionSummary {
+  id: number
+  status: string
+  statusText: string
+  healthScore: number
+  riskLevel: string
+  riskText: string
+  summary: string
+  generatedAt?: string
+  createdAt: string
+}
+
+export interface DatabaseWorkbenchCapacitySummary {
+  totalSizeBytes: number
+  totalSizeText: string
+  schemaCount: number
+  tableCount: number
+  rowCount: number
+  collectedAt: string
+}
+
+export interface DatabaseWorkbenchTopologySummary {
+  supported: boolean
+  requiresLiveCollection: boolean
+  relationshipCount: number
+  role: string
+  roleText: string
+  healthStatus: string
+  healthStatusText: string
+  secondsBehindSource: number
+  checkedAt?: string
+  message: string
+}
+
+export interface DatabaseWorkbenchRecentOperation {
+  id: number
+  action: string
+  actionText: string
+  status: string
+  statusText: string
+  riskLevel: string
+  riskText: string
+  operatorId: number
+  operatorName: string
+  durationMs: number
+  createdAt: string
+  errorMessage?: string
+}
+
+export interface DatabaseInstanceWorkbenchResult {
+  generatedAt: string
+  instance: DatabaseWorkbenchInstance
+  freshness: Record<'connectionTest' | 'metadataSync' | 'capacity' | 'replication', DatabaseWorkbenchFreshnessItem>
+  effectivePermissions: number
+  permissionCapabilities: DatabaseWorkbenchPermissionCapabilities
+  capabilities: DatabaseSupportedCapabilities
+  sectionAccess: DatabaseWorkbenchSectionAccess
+  unavailableReasons?: Record<string, string>
+  backupSummary?: DatabaseWorkbenchBackupSummary
+  restoreSummary?: DatabaseWorkbenchRestoreSummary
+  inspectionSummary?: DatabaseWorkbenchInspectionSummary
+  capacitySummary?: DatabaseWorkbenchCapacitySummary
+  topologySummary?: DatabaseWorkbenchTopologySummary
+  recentOperations?: DatabaseWorkbenchRecentOperation[]
+}
+
 export interface DatabaseInstancePayload {
+  showAllDatabases?: boolean
+  showTemplateDatabases?: boolean
+  showUnavailableDatabases?: boolean
   name: string
   dbType: string
   host: string
@@ -33,6 +263,7 @@ export interface DatabaseInstanceResult extends DatabaseInstancePayload {
   dbTypeText: string
   engine: string
   version: string
+  versionDetail?: string
   endpoint: string
   status: 'enabled' | 'disabled'
   statusText: string
@@ -60,12 +291,15 @@ export const DATABASE_PERMISSION = {
 } as const
 
 export interface DatabaseInstancePermissionPayload {
+  databaseScope?: 'default' | 'selected' | 'all'
+  databaseNames?: string[]
   roleId: number
   instanceId: number
   permissions: number
 }
 
 export interface DatabaseQueryPayload {
+  databaseName?: string
   schemaName?: string
   sqlText: string
   limit?: number
@@ -78,6 +312,7 @@ export interface DatabaseQueryFormatPayload {
 }
 
 export interface DatabaseWriteValidatePayload {
+  databaseName?: string
   schemaName?: string
   sqlText: string
 }
@@ -87,6 +322,7 @@ export interface DatabaseWriteValidateResult {
   instanceName: string
   dbType: string
   dbTypeText: string
+  databaseName?: string
   schemaName: string
   sqlType: string
   riskLevel: string
@@ -103,6 +339,7 @@ export interface DatabaseDDLValidateResult {
   instanceName: string
   dbType: string
   dbTypeText: string
+  databaseName?: string
   schemaName: string
   sqlType: string
   riskLevel: string
@@ -115,6 +352,7 @@ export interface DatabaseDDLValidateResult {
 }
 
 export interface DatabaseWriteExecutePayload {
+  databaseName?: string
   schemaName?: string
   sqlText: string
   reason?: string
@@ -129,6 +367,7 @@ export interface DatabaseWriteExecuteResult {
   instanceName: string
   dbType: string
   dbTypeText: string
+  databaseName?: string
   schemaName: string
   sqlType: string
   riskLevel: string
@@ -538,6 +777,33 @@ export interface DatabaseProtectionActionResult {
   blocking: boolean
 }
 
+export interface DatabaseProtectionChainSummaryResult {
+  strategy: string
+  strategyText: string
+  backupLabel: string
+  logLabel: string
+  showIncremental: boolean
+  showSynthetic: boolean
+  latestBaseAt: string
+  latestIncrementalAt: string
+  latestSyntheticAt: string
+  latestLogAt: string
+  latestLogName: string
+  backupResourceType: string
+  backupResourceId: number
+  logResourceType: string
+  logResourceId: number
+  backupChainStatus: string
+  backupChainStatusText: string
+  logChainStatus: string
+  logChainStatusText: string
+  timelineId?: string
+  walGapCount?: number
+  barmanServerName?: string
+  barmanStatus?: string
+  barmanStatusText?: string
+}
+
 export interface DatabaseProtectionProfileResult {
   profileId: string
   instanceId: number
@@ -586,6 +852,14 @@ export interface DatabaseProtectionProfileResult {
   lastRestoreDrillAt: string
   restoreDrillStatus: string
   restoreDrillStatusText: string
+  runtimeStatus?: string
+  runtimeStatusText?: string
+  runtimeManifestStatus?: string
+  runtimeManifestAt?: string
+  runtimeMatchStatus?: string
+  runtimeMatchStatusText?: string
+  runtimeRecommendedImage?: string
+  runtimeRiskMessages?: string[]
   runnerStatus: string
   runnerStatusText: string
   storageStatus: string
@@ -594,8 +868,6 @@ export interface DatabaseProtectionProfileResult {
   backupChainStatusText: string
   logChainStatus: string
   logChainStatusText: string
-  replicaProtectionStatus: string
-  replicaProtectionText: string
   pgSystemIdentifier?: string
   timelineId?: string
   walStart?: string
@@ -611,7 +883,7 @@ export interface DatabaseProtectionProfileResult {
   barmanServer?: DatabaseBarmanServerResult
   runnerHost?: DatabaseRunnerHostResult
   storageProfile?: DatabaseStorageProfileResult
-  replicaProtection?: DatabaseReplicaProtectionResult
+  chainSummary?: DatabaseProtectionChainSummaryResult
   recommendedActions: DatabaseProtectionActionResult[]
   validatedAt: string
 }
@@ -667,6 +939,15 @@ export interface DatabaseProtectionWizardActionResult {
   blocking: boolean
 }
 
+export interface DatabaseProtectionReadinessCheckResult {
+  id: string
+  label: string
+  status: 'passed' | 'warning' | 'failed' | 'pending' | string
+  message: string
+  action: string
+  blocking: boolean
+}
+
 export interface DatabaseMySQLPITRWizardResult {
   templateKey: string
   templateName: string
@@ -687,11 +968,74 @@ export interface DatabaseMySQLPITRWizardResult {
   blockingReasons: string[]
   warnings: string[]
   messages: string[]
+  readinessChecks: DatabaseProtectionReadinessCheckResult[]
   actions: DatabaseProtectionWizardActionResult[]
   logArchiveStream?: DatabaseLogArchiveStreamResult
   backupPolicy?: DatabaseBackupPolicyResult
   initialFullRun?: DatabaseBackupPolicyRunResult
   profile?: DatabaseProtectionProfileResult
+}
+
+export interface DatabaseProtectionBootstrapPayload extends DatabaseMySQLPITRWizardPayload {
+  runFullNow?: boolean
+  generateRestorePlan?: boolean
+  restoreTargetValue?: string
+  waitTimeoutSeconds?: number
+  reuseBarmanServerId?: number
+  name?: string
+  barmanServerName?: string
+  barmanHome?: string
+  configPath?: string
+  retentionPolicy?: string
+  backupMethod?: string
+  streamingArchiverEnabled?: boolean
+  archiverEnabled?: boolean
+  slotName?: string
+  configJson?: string
+}
+
+export interface DatabaseProtectionBootstrapStepResult {
+  step: string
+  label: string
+  status: string
+  message: string
+  resourceType?: string
+  resourceId?: number
+  startedAt?: string
+  finishedAt?: string
+}
+
+export interface DatabaseProtectionBootstrapPreviewResult {
+  engine: string
+  wizard?: DatabaseMySQLPITRWizardResult
+  postgresWizard?: DatabasePostgresBarmanPITRWizardResult
+  steps: DatabaseProtectionBootstrapStepResult[]
+  canRun: boolean
+}
+
+export interface DatabaseProtectionBootstrapJobResult {
+  id: number
+  instanceId: number
+  sourceInstanceId: number
+  runnerHostId: number
+  policyId: number
+  logArchiveStreamId: number
+  fullRunnerJobId: number
+  catchUpRunnerJobId: number
+  restorePlanId: number
+  status: string
+  statusText: string
+  currentStep: string
+  steps: DatabaseProtectionBootstrapStepResult[]
+  resultJson: string
+  errorMessage: string
+  operatorId: number
+  operatorName: string
+  startedAt: string
+  finishedAt: string
+  durationMs: number
+  createdAt: string
+  updatedAt: string
 }
 
 export interface DatabasePostgresBarmanPITRWizardPayload {
@@ -712,6 +1056,7 @@ export interface DatabasePostgresBarmanPITRWizardPayload {
   syncCatalogNow?: boolean
   syncWalNow?: boolean
   runInitialBackupNow?: boolean
+  repairMode?: boolean
 }
 
 export interface DatabasePostgresBarmanPITRWizardResult {
@@ -729,6 +1074,7 @@ export interface DatabasePostgresBarmanPITRWizardResult {
   blockingReasons: string[]
   warnings: string[]
   messages: string[]
+  readinessChecks: DatabaseProtectionReadinessCheckResult[]
   actions: DatabaseProtectionWizardActionResult[]
   barmanServer?: DatabaseBarmanServerResult
   logArchiveStream?: DatabaseLogArchiveStreamResult
@@ -737,6 +1083,44 @@ export interface DatabasePostgresBarmanPITRWizardResult {
   walSyncJob?: DatabaseRunnerJobResult
   initialBackupJob?: DatabaseRunnerJobResult
   profile?: DatabaseProtectionProfileResult
+}
+
+export interface DatabasePostgresSourceAccessPayload {
+  instanceId: number
+  runnerHostId: number
+  sourceRunnerHostId?: number
+  mode?: 'semi_auto' | 'full_auto'
+  backupUsername?: string
+  runnerCidr?: string
+  authMethod?: string
+  confirmed?: boolean
+}
+
+export interface DatabasePostgresSourceAccessResult {
+  mode: string
+  instanceId: number
+  instanceName: string
+  runnerHostId: number
+  runnerHostName: string
+  sourceRunnerHostId: number
+  sourceRunnerHostName: string
+  backupUsername: string
+  runnerCidr: string
+  authMethod: string
+  hbaFile: string
+  configFile: string
+  dataDirectory: string
+  passwordEncryption: string
+  ssl: string
+  managedBlock: string
+  sql: string
+  applyScript: string
+  rollbackScript: string
+  canApply: boolean
+  blockingReasons: string[]
+  warnings: string[]
+  readinessChecks: DatabaseProtectionReadinessCheckResult[]
+  runnerJob?: DatabaseRunnerJobResult
 }
 
 export interface DatabaseProtectionRiskResult {
@@ -775,6 +1159,8 @@ export interface DatabaseProtectionRestoreDrillPayload {
   restoreTargetInclusive?: boolean
   runnerHostId?: number
   containerImage?: string
+  runtimeProfileId?: number
+  runtimeConfig?: DatabaseRestoreRuntimeConfig
   listenPort?: number
   expiresInHours?: number
   validationSql?: string[]
@@ -1151,9 +1537,155 @@ export interface DatabaseRestoreValidationAssertionPayload {
   expectedScalar?: string
 }
 
+export interface DatabaseRestoreRuntimeVolumeMount {
+  sourcePath: string
+  containerPath: string
+  readOnly?: boolean
+  requiredOnHost?: boolean
+}
+
+export interface DatabaseRestoreRuntimeReadinessProbe {
+  type?: string
+  database?: string
+  username?: string
+  timeoutSeconds?: number
+}
+
+export interface DatabaseRestoreRuntimeConfig {
+  containerImage?: string
+  dataDirMountPath?: string
+  listenContainerPort?: number
+  env?: Record<string, string>
+  commandArgs?: string[]
+  volumeMounts?: DatabaseRestoreRuntimeVolumeMount[]
+  readinessProbe?: DatabaseRestoreRuntimeReadinessProbe
+}
+
+export interface DatabaseRuntimeExtensionResult {
+  name: string
+  version?: string
+  schema?: string
+}
+
+export interface DatabaseRuntimeManifestPayload {
+  engine: string
+  version: string
+  versionMajor?: number
+  serverVersionNum?: number
+  sourceContainerImage?: string
+  recommendedImage?: string
+  recommendedCommandArgs?: string[]
+  dataDirectory?: string
+  configFile?: string
+  hbaFile?: string
+  sharedPreloadLibraries?: string[]
+  timeZone?: string
+  encoding?: string
+  locale?: string
+  walSegmentSize?: number
+  postgresqlSettings?: Record<string, string>
+  installedExtensions?: DatabaseRuntimeExtensionResult[]
+  availableExtensions?: string[]
+  mysqlVariables?: Record<string, string>
+  mysqlPlugins?: string[]
+  runtimeNotes?: string[]
+}
+
+export interface DatabaseInstanceRuntimeManifestResult {
+  id: number
+  instanceId: number
+  engine: string
+  version: string
+  versionMajor: number
+  manifest: DatabaseRuntimeManifestPayload
+  status: string
+  lastProbeAt: string
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface DatabaseRestoreRuntimeCapability {
+  engine: string
+  containerImage: string
+  version?: string
+  versionMajor?: number
+  serverVersionNum?: number
+  dataDirMountPath?: string
+  listenContainerPort?: number
+  commandArgs?: string[]
+  availableExtensions?: string[]
+  sharedPreloadLibraries?: string[]
+  mysqlPlugins?: string[]
+}
+
+export interface DatabaseRestoreRuntimeMatchCheck {
+  id: string
+  label: string
+  status: 'passed' | 'warning' | 'failed' | string
+  message: string
+  blocking: boolean
+}
+
+export interface DatabaseRestoreRuntimeMatchResult {
+  status: 'passed' | 'warning' | 'failed' | string
+  engine: string
+  containerImage: string
+  recommendedImage?: string
+  recommendedCommandArgs?: string[]
+  checks: DatabaseRestoreRuntimeMatchCheck[]
+}
+
+export interface DatabaseRestoreRuntimeProfilePayload {
+  name: string
+  engine: string
+  versionConstraint?: string
+  containerImage: string
+  dataDirMountPath?: string
+  listenContainerPort?: number
+  env?: Record<string, string>
+  commandArgs?: string[]
+  volumeMounts?: DatabaseRestoreRuntimeVolumeMount[]
+  readinessProbe?: DatabaseRestoreRuntimeReadinessProbe
+  scopeInstanceId?: number
+  runnerHostId?: number
+  enabled?: boolean
+  status?: string
+}
+
+export interface DatabaseRestoreRuntimeProfileResult extends DatabaseRestoreRuntimeProfilePayload {
+  id: number
+  dataDirMountPath: string
+  listenContainerPort: number
+  capability: DatabaseRestoreRuntimeCapability
+  enabled: boolean
+  status: string
+  lastProbeAt: string
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface DatabaseRestoreRuntimeMatchPreviewPayload {
+  instanceId: number
+  runnerHostId?: number
+  runtimeProfileId?: number
+  runtimeConfig?: DatabaseRestoreRuntimeConfig
+  containerImage?: string
+}
+
+export interface DatabaseRestoreRuntimeMatchPreviewResult {
+  manifest?: DatabaseInstanceRuntimeManifestResult
+  runtimeConfig: DatabaseRestoreRuntimeConfig
+  capability: DatabaseRestoreRuntimeCapability
+  match: DatabaseRestoreRuntimeMatchResult
+}
+
 export interface DatabaseRestorePlanRunPayload {
   runnerHostId: number
   containerImage?: string
+  runtimeProfileId?: number
+  runtimeConfig?: DatabaseRestoreRuntimeConfig
   listenPort?: number
   expiresInHours?: number
   validationSql?: string[]
@@ -1544,6 +2076,9 @@ export interface DatabaseReplicationCheckResult {
   riskFlagsJson: string
   rawStatusJson: string
   checkedAt: string
+  firstCheckedAt?: string
+  firstRawStatusJson?: string
+  repeatCount?: number
   errorMessage: string
   triggerSource: string
   triggerSourceText: string
@@ -1587,132 +2122,6 @@ export interface DatabaseReplicationStatusResult {
   checks: DatabaseReplicationCheckResult[]
   lastCheck?: DatabaseReplicationCheckResult
   message: string
-}
-
-export interface DatabaseReplicaProtectionResult {
-  primaryInstanceId: number
-  primaryInstanceName: string
-  primaryEndpoint: string
-  engine: string
-  engineText: string
-  hasReplica: boolean
-  hasDelayedReplica: boolean
-  delayedReplicaCount: number
-  preferredReplicaId: number
-  preferredReplicaInstanceId: number
-  preferredReplicaInstanceName: string
-  preferredReplicaEndpoint: string
-  preferredReplicaStatus: string
-  preferredReplicaStatusText: string
-  configuredDelaySeconds: number
-  remainingDelaySeconds: number
-  remainingDelayEstimated: boolean
-  applyLagSeconds: number
-  applyTime: string
-  lastCheckId: number
-  lastCheckedAt: string
-  protectionStatus: string
-  protectionStatusText: string
-  riskLevel: string
-  riskLevelText: string
-  riskMessages: string[]
-  riskFlagsJson: string
-  lagWarningSeconds: number
-  lagCriticalSeconds: number
-  remainingDelayWarningSeconds: number
-  relayLogBacklogWarningBytes: number
-  walBacklogWarningBytes: number
-}
-
-export interface DatabaseReplicaIncidentGuidePayload {
-  instanceId: number
-  incidentTime?: string
-  incidentType: string
-  affectedSummary: string
-  incidentReason: string
-  expectedRecoveryMethod?: string
-  confirmNoAutoPause: boolean
-}
-
-export interface DatabaseReplicaIncidentGuideResult {
-  id: number
-  instanceId: number
-  instanceName: string
-  instanceEndpoint: string
-  engine: string
-  engineText: string
-  incidentTime: string
-  incidentType: string
-  incidentTypeText: string
-  affectedSummary: string
-  incidentReason: string
-  expectedRecoveryMethod: string
-  expectedRecoveryMethodText: string
-  preferredReplicaId: number
-  preferredReplicaInstanceId: number
-  preferredReplicaName: string
-  preferredReplicaEndpoint: string
-  preferredCheckId: number
-  canIntercept: boolean
-  remainingDelaySeconds: number
-  guideMarkdown: string
-  guideJson: string
-  status: string
-  statusText: string
-  operatorId: number
-  operatorName: string
-  clientIp: string
-  createdAt: string
-  updatedAt: string
-}
-
-export interface DatabaseReplicaActionPayload {
-  incidentGuideId?: number
-  incidentNo: string
-  reason: string
-  confirmImpact: string
-  confirmed: boolean
-  maxCheckAgeSeconds?: number
-}
-
-export interface DatabaseReplicaActionResult {
-  id: number
-  replicaId: number
-  primaryInstanceId: number
-  primaryInstanceName: string
-  primaryEndpoint: string
-  replicaInstanceId: number
-  replicaInstanceName: string
-  replicaEndpoint: string
-  incidentGuideId: number
-  incidentNo: string
-  action: string
-  actionText: string
-  engine: string
-  engineText: string
-  allowedCommand: string
-  commandTemplate: string
-  reason: string
-  confirmImpact: string
-  confirmed: boolean
-  beforeCheckId: number
-  afterCheckId: number
-  beforeStatusJson: string
-  afterStatusJson: string
-  stdout: string
-  stderr: string
-  exitCode: number
-  status: string
-  statusText: string
-  errorMessage: string
-  operatorId: number
-  operatorName: string
-  clientIp: string
-  startedAt: string
-  finishedAt: string
-  durationMs: number
-  createdAt: string
-  updatedAt: string
 }
 
 export interface DatabaseBackupRunResult {
@@ -1763,6 +2172,9 @@ export interface DatabaseRestoreJobResult {
   preparedDatadir: string
   containerName: string
   containerImage: string
+  runtimeProfileId: number
+  runtimeConfigJson: string
+  runtimeMatchJson: string
   listenHost: string
   listenPort: number
   stepJson: string
@@ -1795,6 +2207,7 @@ export interface DatabaseCapacityPoint {
 
 export interface DatabaseCapacityObject {
   objectType: string
+  databaseName?: string
   schemaName: string
   tableName: string
   tableCount: number
@@ -1807,6 +2220,7 @@ export interface DatabaseCapacityObject {
 }
 
 export interface DatabaseCapacityTrendResult {
+  databaseName?: string
   instanceId: number
   instanceName: string
   dbType: string
@@ -1826,6 +2240,8 @@ export interface DatabaseCapacityTrendResult {
 }
 
 export interface DatabaseCapacityCollectResult {
+	statisticsNote?: string
+  databaseName?: string
   instanceId: number
   instanceName: string
   snapshotsCount: number
@@ -1890,6 +2306,7 @@ export interface DatabaseInspectionReportResult {
 
 export interface DatabaseDiagnosisListParams {
   limit?: number
+  databaseName?: string
 }
 
 export interface DatabaseTopologyCard {
@@ -1967,6 +2384,7 @@ export interface DatabaseTopologyResult {
 export interface DatabaseTableRelationResult {
   id: number
   instanceId: number
+  databaseName?: string
   schemaName: string
   tableName: string
   columnName: string
@@ -1996,6 +2414,7 @@ export interface DatabaseTableRelationResult {
 
 export interface DatabaseTableRelationNode {
   id: string
+  databaseName?: string
   schemaName: string
   tableName: string
   label: string
@@ -2033,12 +2452,16 @@ export interface DatabaseTableRelationGraphResult {
 }
 
 export interface DatabaseTableDDLPayload {
+  databaseName?: string
   schemaName?: string
   tableName: string
 }
 
 export const getDatabaseSupportedTypes = () =>
   request.get('/api/v1/databases/supported-types')
+
+export const getDatabaseOverview = (params?: { environment?: string }) =>
+  request.get<DatabaseOverviewResult>('/api/v1/databases/overview', { params })
 
 export const getDatabaseUIPermissions = () =>
   request.get('/api/v1/databases/ui-permissions')
@@ -2056,6 +2479,24 @@ export const upsertDatabaseInstancePermission = (data: DatabaseInstancePermissio
 
 export const deleteDatabaseInstancePermission = (id: number) =>
   request.delete(`/api/v1/databases/instance-permissions/${id}`)
+
+export interface DatabasePermissionPreview {
+  currentMode: string
+  candidateMode: 'whitelist'
+  instanceStatus: string
+  writeEnabled: boolean
+  ddlEnabled: boolean
+  rows: Array<{
+    databaseName: string
+    currentOperations: string[]
+    whitelistOperations: string[]
+    addedOperations: string[]
+    removedOperations: string[]
+  }>
+}
+
+export const getDatabasePermissionPreview = (params: { userId: number; instanceId: number }) =>
+  request.get<DatabasePermissionPreview>('/api/v1/databases/permission-preview', { params })
 
 export const listDatabaseInstances = (params: {
   page?: number
@@ -2081,6 +2522,7 @@ export const listDatabaseQueryAudits = (params: {
 
 export const listDatabaseQueryHistory = (params?: {
   instanceId?: number
+  databaseName?: string
   schemaName?: string
   keyword?: string
   limit?: number
@@ -2200,14 +2642,66 @@ export const previewDatabaseMySQLPITRWizard = (data: DatabaseMySQLPITRWizardPayl
 export const applyDatabaseMySQLPITRWizard = (data: DatabaseMySQLPITRWizardPayload) =>
   request.post('/api/v1/databases/protection-wizards/mysql-pitr/apply', data)
 
+export const previewDatabaseProtectionBootstrap = (data: DatabaseProtectionBootstrapPayload) =>
+  request.post('/api/v1/databases/protection-bootstrap/pitr/preview', data)
+
+export const runDatabaseProtectionBootstrap = (data: DatabaseProtectionBootstrapPayload) =>
+  request.post('/api/v1/databases/protection-bootstrap/pitr/run', data)
+
+export const getDatabaseProtectionBootstrapJob = (id: number) =>
+  request.get(`/api/v1/databases/protection-bootstrap/jobs/${id}`)
+
+export const listDatabaseProtectionBootstrapJobs = (params?: {
+  page?: number
+  pageSize?: number
+  instanceId?: number
+  sourceInstanceId?: number
+  runnerHostId?: number
+  status?: string
+}) => request.get('/api/v1/databases/protection-bootstrap/jobs', { params })
+
 export const previewDatabasePostgresBarmanPITRWizard = (data: DatabasePostgresBarmanPITRWizardPayload) =>
   request.post('/api/v1/databases/protection-wizards/postgresql-barman/preview', data)
 
 export const applyDatabasePostgresBarmanPITRWizard = (data: DatabasePostgresBarmanPITRWizardPayload) =>
   request.post('/api/v1/databases/protection-wizards/postgresql-barman/apply', data)
 
+export const previewDatabasePostgresSourceAccess = (data: DatabasePostgresSourceAccessPayload) =>
+  request.post('/api/v1/databases/protection-wizards/postgresql-source-access/preview', data)
+
+export const applyDatabasePostgresSourceAccess = (data: DatabasePostgresSourceAccessPayload) =>
+  request.post('/api/v1/databases/protection-wizards/postgresql-source-access/apply', data)
+
 export const runDatabaseProtectionRestoreDrill = (id: string, data: DatabaseProtectionRestoreDrillPayload) =>
   request.post(`/api/v1/databases/protection-profiles/${id}/run-restore-drill`, data)
+
+export const probeDatabaseInstanceRuntimeManifest = (id: number) =>
+  request.post(`/api/v1/databases/instances/${id}/runtime-manifest/probe`)
+
+export const listDatabaseRestoreRuntimeProfiles = (params?: {
+  page?: number
+  pageSize?: number
+  keyword?: string
+  engine?: string
+  scopeInstanceId?: number
+  runnerHostId?: number
+  enabled?: string
+}) => request.get('/api/v1/databases/restore-runtime-profiles', { params })
+
+export const createDatabaseRestoreRuntimeProfile = (data: DatabaseRestoreRuntimeProfilePayload) =>
+  request.post('/api/v1/databases/restore-runtime-profiles', data)
+
+export const updateDatabaseRestoreRuntimeProfile = (id: number, data: DatabaseRestoreRuntimeProfilePayload) =>
+  request.put(`/api/v1/databases/restore-runtime-profiles/${id}`, data)
+
+export const deleteDatabaseRestoreRuntimeProfile = (id: number) =>
+  request.delete(`/api/v1/databases/restore-runtime-profiles/${id}`)
+
+export const probeDatabaseRestoreRuntimeProfile = (id: number, data?: { runnerHostId?: number }) =>
+  request.post(`/api/v1/databases/restore-runtime-profiles/${id}/probe`, data || {})
+
+export const previewDatabaseRestoreRuntimeMatch = (data: DatabaseRestoreRuntimeMatchPreviewPayload) =>
+  request.post('/api/v1/databases/restore-runtime/match-preview', data)
 
 export const createDatabaseBackupPolicy = (data: DatabaseBackupPolicyPayload) =>
   request.post('/api/v1/databases/backup-policies', data)
@@ -2523,61 +3017,14 @@ export const listDatabaseReplicationChecks = (params?: {
   healthStatus?: string
 }) => request.get('/api/v1/databases/replication-checks', { params })
 
-export const listDatabaseReplicaProtections = (params?: {
-  page?: number
-  pageSize?: number
-  instanceId?: number
-  engine?: string
-  riskLevel?: string
-  protectionStatus?: string
-  lagWarningSeconds?: number
-  lagCriticalSeconds?: number
-  remainingDelayWarningSeconds?: number
-  relayLogBacklogWarningBytes?: number
-  walBacklogWarningBytes?: number
-}) => request.get('/api/v1/databases/replica-protections', { params })
-
-export const createDatabaseReplicaIncidentGuide = (data: DatabaseReplicaIncidentGuidePayload) =>
-  request.post('/api/v1/databases/replica-incident-guides', data)
-
-export const listDatabaseReplicaIncidentGuides = (params?: {
-  page?: number
-  pageSize?: number
-  instanceId?: number
-  incidentType?: string
-  status?: string
-  canIntercept?: string
-}) => request.get('/api/v1/databases/replica-incident-guides', { params })
-
-export const getDatabaseReplicaIncidentGuide = (id: number) =>
-  request.get(`/api/v1/databases/replica-incident-guides/${id}`)
-
-export const deleteDatabaseReplicaIncidentGuide = (id: number) =>
-  request.delete(`/api/v1/databases/replica-incident-guides/${id}`)
-
-export const listDatabaseReplicaActions = (params?: {
-  page?: number
-  pageSize?: number
-  replicaId?: number
-  instanceId?: number
-  action?: string
-  status?: string
-}) => request.get('/api/v1/databases/replica-actions', { params })
-
-export const deleteDatabaseReplicaAction = (id: number) =>
-  request.delete(`/api/v1/databases/replica-actions/${id}`)
-
-export const pauseDatabaseReplicaApply = (id: number, data: DatabaseReplicaActionPayload) =>
-  request.post(`/api/v1/databases/replicas/${id}/pause-apply`, data)
-
-export const resumeDatabaseReplicaApply = (id: number, data: DatabaseReplicaActionPayload) =>
-  request.post(`/api/v1/databases/replicas/${id}/resume-apply`, data)
-
 export const createDatabaseInstance = (data: DatabaseInstancePayload) =>
   request.post('/api/v1/databases/instances', data)
 
 export const getDatabaseInstance = (id: number) =>
   request.get(`/api/v1/databases/instances/${id}`)
+
+export const getDatabaseInstanceWorkbench = (id: number) =>
+  request.get<DatabaseInstanceWorkbenchResult>(`/api/v1/databases/instances/${id}/workbench`)
 
 export const updateDatabaseInstance = (id: number, data: DatabaseInstancePayload) =>
   request.put(`/api/v1/databases/instances/${id}`, data)
@@ -2591,25 +3038,26 @@ export const enableDatabaseInstance = (id: number) =>
 export const disableDatabaseInstance = (id: number) =>
   request.post(`/api/v1/databases/instances/${id}/disable`)
 
-export const testDatabaseInstance = (id: number) =>
-  request.post(`/api/v1/databases/instances/${id}/test`)
+export const testDatabaseInstance = (id: number, databaseName?: string) =>
+  request.post(`/api/v1/databases/instances/${id}/test`, undefined, { params: { databaseName } })
 
-export const syncDatabaseMetadata = (id: number) =>
-  request.post(`/api/v1/databases/instances/${id}/sync-metadata`)
+export const syncDatabaseMetadata = (id: number, databaseName?: string) =>
+  request.post(`/api/v1/databases/instances/${id}/sync-metadata`, undefined, { params: { databaseName } })
 
-export const listDatabaseSchemas = (id: number) =>
-  request.get(`/api/v1/databases/instances/${id}/schemas`)
+export const listDatabaseSchemas = (id: number, databaseName?: string) =>
+  request.get(`/api/v1/databases/instances/${id}/schemas`, { params: { databaseName } })
 
-export const listDatabaseTables = (id: number, params?: { schemaName?: string }) =>
+export const listDatabaseTables = (id: number, params?: { databaseName?: string; schemaName?: string }) =>
   request.get(`/api/v1/databases/instances/${id}/tables`, { params })
 
-export const listDatabaseColumns = (id: number, params: { schemaName?: string; tableName: string }) =>
+export const listDatabaseColumns = (id: number, params: { databaseName?: string; schemaName?: string; tableName: string }) =>
   request.get(`/api/v1/databases/instances/${id}/columns`, { params })
 
-export const listDatabaseIndexes = (id: number, params: { schemaName?: string; tableName: string }) =>
+export const listDatabaseIndexes = (id: number, params: { databaseName?: string; schemaName?: string; tableName: string }) =>
   request.get(`/api/v1/databases/instances/${id}/indexes`, { params })
 
 export const listDatabaseTableRelations = (id: number, params?: {
+  databaseName?: string
   schemaName?: string
   tableName?: string
   direction?: string
@@ -2654,11 +3102,11 @@ export const checkDatabaseReplication = (id: number) =>
 export const checkDatabaseReplicationBatch = (data: DatabaseReplicationCheckBatchPayload) =>
   request.post('/api/v1/databases/replication-checks/batch', data)
 
-export const getDatabaseCapacityTrend = (id: number, params?: { range?: string; topLimit?: number }) =>
+export const getDatabaseCapacityTrend = (id: number, params?: { range?: string; topLimit?: number; databaseName?: string }) =>
   request.get(`/api/v1/databases/instances/${id}/capacity-trend`, { params })
 
-export const collectDatabaseCapacitySnapshot = (id: number) =>
-  request.post(`/api/v1/databases/instances/${id}/capacity-snapshots`)
+export const collectDatabaseCapacitySnapshot = (id: number, databaseName?: string) =>
+  request.post(`/api/v1/databases/instances/${id}/capacity-snapshots`, undefined, { params: { databaseName } })
 
 export const formatDatabaseQuery = (id: number, data: DatabaseQueryFormatPayload) =>
   request.post(`/api/v1/databases/instances/${id}/query/format`, data)
@@ -2688,3 +3136,45 @@ export const exportDatabaseQueryResult = (id: number, data: DatabaseQueryPayload
   request.post(`/api/v1/databases/instances/${id}/query/export`, data, {
     responseType: 'blob'
   })
+
+export interface DatabaseCatalogResult {
+  instanceId: number
+  databaseName: string
+  owner?: string
+  encoding?: string
+  collation?: string
+  isTemplate: boolean
+  allowsConnections: boolean
+  hasConnectPrivilege: boolean
+  isInitial: boolean
+  lastSyncAt?: string
+  lastSeenAt?: string
+  syncStatus: string
+  syncError?: string
+  permissions: number
+}
+
+export const listInstanceDatabases = (id: number) =>
+  request.get<never, DatabaseCatalogResult[]>(`/api/v1/databases/instances/${id}/databases`)
+
+export const refreshInstanceDatabases = (id: number) =>
+  request.post<never, DatabaseCatalogResult[]>(`/api/v1/databases/instances/${id}/databases/refresh`)
+
+export interface PostgreSQLInventoryRow {
+  databaseName: string
+  owner: string
+  isInitial: boolean
+  isTemplate: boolean
+  allowsConnections: boolean
+  hasConnectPrivilege: boolean
+  sizeBytes?: number
+  connections?: number
+}
+
+export interface PostgreSQLInventoryResult {
+  observedAt: string
+  databases: PostgreSQLInventoryRow[]
+}
+
+export const getPostgreSQLDatabaseInventory = (id: number) =>
+  request.get<never, PostgreSQLInventoryResult>(`/api/v1/databases/instances/${id}/database-inventory`)

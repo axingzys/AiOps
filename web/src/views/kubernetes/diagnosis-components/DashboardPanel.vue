@@ -377,7 +377,7 @@ watch(() => props.attached, (newVal) => {
     dashboardData.runtime = []
     dashboardData.rawOutput = ''
   }
-})
+}, { immediate: true })
 </script>
 
 <style scoped>
@@ -396,6 +396,19 @@ watch(() => props.attached, (newVal) => {
   margin-bottom: 16px;
 }
 
+.toolbar :deep(.el-button--primary) {
+  background: #000000;
+  border-color: #000000;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.toolbar :deep(.el-button--primary:hover) {
+  background: #333333;
+  border-color: #333333;
+  color: #ffffff;
+}
+
 .dashboard-content {
   display: flex;
   flex-direction: column;
@@ -404,15 +417,15 @@ watch(() => props.attached, (newVal) => {
 
 .section {
   background: #fff;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
   overflow: hidden;
 }
 
 .section-header {
   padding: 12px 16px;
-  background: #fafafa;
-  border-bottom: 1px solid #ebeef5;
+  background: #f5f7fa;
+  border-bottom: 1px solid #e4e7ed;
 }
 
 .section-header h3 {
@@ -454,9 +467,9 @@ watch(() => props.attached, (newVal) => {
 
 .memory-card {
   padding: 12px 16px;
-  background: #f8f9fa;
+  background: #f5f7fa;
   border-radius: 6px;
-  border: 1px solid #e9ecef;
+  border: 1px solid #dcdfe6;
 }
 
 .memory-card-header {
@@ -469,7 +482,7 @@ watch(() => props.attached, (newVal) => {
 .memory-type {
   font-size: 13px;
   font-weight: 600;
-  color: #495057;
+  color: #111827;
 }
 
 .memory-usage {
@@ -482,11 +495,11 @@ watch(() => props.attached, (newVal) => {
   gap: 16px;
   margin-top: 8px;
   font-size: 12px;
-  color: #6c757d;
+  color: #606266;
 }
 
 .memory-detail strong {
-  color: #495057;
+  color: #111827;
 }
 
 /* GC 信息 */
@@ -508,15 +521,16 @@ watch(() => props.attached, (newVal) => {
   min-width: 180px;
   max-width: 250px;
   padding: 12px 16px;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  background: #f5f7fa;
+  border: 1px solid #dcdfe6;
   border-radius: 6px;
-  color: #fff;
+  color: #111827;
 }
 
 .gc-name {
   font-size: 12px;
   font-weight: 500;
-  opacity: 0.9;
+  color: #111827;
   margin-bottom: 8px;
 }
 
@@ -532,12 +546,13 @@ watch(() => props.attached, (newVal) => {
 
 .gc-label {
   font-size: 11px;
-  opacity: 0.8;
+  color: #606266;
 }
 
 .gc-value {
   font-size: 16px;
   font-weight: 700;
+  color: #111827;
 }
 
 /* 运行时网格 */
@@ -551,18 +566,19 @@ watch(() => props.attached, (newVal) => {
   display: flex;
   justify-content: space-between;
   padding: 8px 12px;
-  background: #f8f9fa;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
   border-radius: 4px;
   font-size: 13px;
 }
 
 .runtime-name {
-  color: #6c757d;
+  color: #606266;
   font-weight: 500;
 }
 
 .runtime-value {
-  color: #212529;
+  color: #111827;
   font-weight: 600;
 }
 
@@ -573,15 +589,16 @@ watch(() => props.attached, (newVal) => {
 
 .output-content {
   padding: 12px;
-  background: #1e1e1e;
+  background: #ffffff;
+  border: 1px solid #dcdfe6;
   max-height: 300px;
   overflow: auto;
-  border-radius: 4px;
+  border-radius: 6px;
 }
 
 .output-content pre {
   margin: 0;
-  color: #d4d4d4;
+  color: #111827;
   font-family: 'Consolas', 'Monaco', monospace;
   font-size: 11px;
   line-height: 1.4;

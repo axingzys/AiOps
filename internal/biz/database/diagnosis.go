@@ -73,26 +73,20 @@ type DatabaseSlowQueryListVO struct {
 	Items        []*DatabaseSlowQueryVO `json:"items"`
 }
 
-func (uc *UseCase) GetDiagnosisMetrics(ctx context.Context, instanceID uint, operator QueryOperator) (*DatabaseMetricsVO, error) {
+func (uc *UseCase) GetDiagnosisMetrics(ctx context.Context, instanceID uint) (*DatabaseMetricsVO, error) {
 	item, err := uc.getDiagnosableInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	audit := uc.startDiagnosisAudit(ctx, item, DatabaseAuditActionDiagnosisMetrics, 0, operator)
 	credential, err := uc.resolveDiagnosableCredential(ctx, item)
 	if err != nil {
-		uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusFailed, 0, 0, err.Error())
 		return nil, err
 	}
 
-	start := time.Now()
 	cards, err := collectDatabaseMetrics(ctx, item, credential)
-	duration := time.Since(start).Milliseconds()
 	if err != nil {
-		uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusFailed, 0, duration, err.Error())
 		return nil, err
 	}
-	uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusSuccess, len(cards), duration, "")
 	return &DatabaseMetricsVO{
 		InstanceID:   item.ID,
 		InstanceName: item.Name,
@@ -174,7 +168,8 @@ func (uc *UseCase) getDiagnosableInstance(ctx context.Context, instanceID uint) 
 	if strings.TrimSpace(item.Status) != DatabaseInstanceStatusEnabled {
 		return nil, fmt.Errorf("数据库实例已禁用")
 	}
-	return item, nil
+	_, item, err = uc.resolveDatabaseInstance(ctx, item)
+	return item, err
 }
 
 func (uc *UseCase) resolveDiagnosableCredential(ctx context.Context, item *DatabaseInstance) (*ConnectionCredential, error) {
@@ -195,6 +190,7 @@ func (uc *UseCase) startDiagnosisAudit(ctx context.Context, item *DatabaseInstan
 	auditSQLText := buildDiagnosisAuditSQL(action, limit)
 	audit := &DatabaseQueryAudit{
 		InstanceID:     item.ID,
+		DatabaseName:   item.ConnectionDatabase,
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
 		AuditAction:    normalizeAuditAction(action),
@@ -219,6 +215,8 @@ func collectDatabaseMetrics(ctx context.Context, item *DatabaseInstance, credent
 		return collectPostgreSQLMetrics(ctx, item, credential)
 	case DBTypeRedis:
 		return collectRedisMetrics(ctx, item, credential)
+	case DBTypeElasticsearch, DBTypeOpenSearch:
+		return collectSearchDiagnosisMetrics(ctx, item, credential)
 	default:
 		return nil, fmt.Errorf("%s 诊断能力将在二期后续批次接入", DBTypeText(item.DBType))
 	}
@@ -232,6 +230,8 @@ func collectDatabaseSessions(ctx context.Context, item *DatabaseInstance, creden
 		return collectPostgreSQLSessions(ctx, item, credential, limit)
 	case DBTypeRedis:
 		return collectRedisSessions(ctx, item, credential, limit)
+	case DBTypeElasticsearch, DBTypeOpenSearch:
+		return collectSearchActiveTasks(ctx, item, credential, limit)
 	default:
 		return nil, fmt.Errorf("%s 会话诊断将在二期后续批次接入", DBTypeText(item.DBType))
 	}
@@ -245,9 +245,135 @@ func collectDatabaseSlowQueries(ctx context.Context, item *DatabaseInstance, cre
 		return collectPostgreSQLSlowQueries(ctx, item, credential, limit)
 	case DBTypeRedis:
 		return collectRedisSlowQueries(ctx, item, credential, limit)
+	case DBTypeElasticsearch, DBTypeOpenSearch:
+		return []*DatabaseSlowQueryVO{}, "搜索引擎慢查询由索引级 index.search.slowlog.threshold 输出至节点日志，可在「集群分片与索引」页签查看热点索引与分片分布", nil
 	default:
 		return nil, "", fmt.Errorf("%s 慢 SQL 诊断将在二期后续批次接入", DBTypeText(item.DBType))
 	}
+}
+
+func collectSearchDiagnosisMetrics(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) ([]*DatabaseMetricCardVO, error) {
+	var root map[string]any
+	if err := searchGetJSON(ctx, item, credential, "/", &root); err != nil {
+		return nil, err
+	}
+	var health map[string]any
+	if err := searchGetJSON(ctx, item, credential, "/_cluster/health", &health); err != nil {
+		return nil, err
+	}
+
+	clusterName := valueOrDefault(anyToString(health["cluster_name"]), anyToString(root["cluster_name"]))
+	status := strings.ToUpper(valueOrDefault(anyToString(health["status"]), "UNKNOWN"))
+	totalNodes := anyToInt64(health["number_of_nodes"])
+	dataNodes := anyToInt64(health["number_of_data_nodes"])
+	activeShards := anyToInt64(health["active_shards"])
+	unassignedShards := anyToInt64(health["unassigned_shards"])
+	version := valueOrDefault(stringFromMap(root, "version.number"), "-")
+
+	var idxRows []map[string]any
+	var totalDocs, totalStore int64
+	if err := searchGetJSON(ctx, item, credential, "/_cat/indices?format=json&bytes=b&h=docs.count,store.size", &idxRows); err == nil {
+		for _, r := range idxRows {
+			totalDocs += anyToInt64(r["docs.count"])
+			totalStore += anyToInt64(r["store.size"])
+		}
+	}
+
+	var nodeRows []map[string]any
+	var maxHeap, maxCPU int64
+	if err := searchGetJSON(ctx, item, credential, "/_cat/nodes?format=json&h=heap.percent,cpu", &nodeRows); err == nil {
+		for _, r := range nodeRows {
+			if hp := anyToInt64(r["heap.percent"]); hp > maxHeap {
+				maxHeap = hp
+			}
+			if cp := anyToInt64(r["cpu"]); cp > maxCPU {
+				maxCPU = cp
+			}
+		}
+	}
+
+	return []*DatabaseMetricCardVO{
+		{
+			Key:         "cluster_health",
+			Label:       "集群健康状态",
+			Value:       status,
+			Description: fmt.Sprintf("集群 %s · 版本 %s", valueOrDefault(clusterName, "-"), version),
+		},
+		{
+			Key:         "nodes",
+			Label:       "节点规模",
+			Value:       fmt.Sprintf("%d 节点", totalNodes),
+			Description: fmt.Sprintf("其中数据节点 %d 个", dataNodes),
+		},
+		{
+			Key:         "shards",
+			Label:       "活跃 / 未分配分片",
+			Value:       fmt.Sprintf("%d / %d", activeShards, unassignedShards),
+			Description: "active_shards / unassigned_shards",
+		},
+		{
+			Key:         "indices_docs",
+			Label:       "索引与文档量",
+			Value:       fmt.Sprintf("%d 个索引", len(idxRows)),
+			Description: fmt.Sprintf("累计文档 %d 条", totalDocs),
+		},
+		{
+			Key:         "store_size",
+			Label:       "索引存储占用",
+			Value:       formatMonitoringBytes(totalStore),
+			Description: "主副本分片磁盘占用总计",
+		},
+		{
+			Key:         "jvm_heap",
+			Label:       "节点峰值 JVM 堆",
+			Value:       fmt.Sprintf("%d%%", maxHeap),
+			Description: fmt.Sprintf("节点峰值 CPU %d%%", maxCPU),
+		},
+	}, nil
+}
+
+func collectSearchActiveTasks(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, limit int) ([]*DatabaseSessionVO, error) {
+	var payload struct {
+		Nodes map[string]struct {
+			Name  string `json:"name"`
+			IP    string `json:"ip"`
+			Tasks map[string]struct {
+				ID               int64  `json:"id"`
+				Action           string `json:"action"`
+				Description      string `json:"description"`
+				RunningTimeNanos int64  `json:"running_time_in_nanos"`
+				Cancellable      bool   `json:"cancellable"`
+			} `json:"tasks"`
+		} `json:"nodes"`
+	}
+	if err := searchGetJSON(ctx, item, credential, "/_tasks?detailed=true&actions=*search*,*bulk*,*reindex*,*byquery*", &payload); err != nil {
+		return []*DatabaseSessionVO{}, nil
+	}
+	items := make([]*DatabaseSessionVO, 0)
+	for nodeID, node := range payload.Nodes {
+		for taskKey, t := range node.Tasks {
+			durSec := t.RunningTimeNanos / 1_000_000_000
+			state := "running"
+			if t.Cancellable {
+				state = "cancellable"
+			}
+			items = append(items, &DatabaseSessionVO{
+				SessionID:       valueOrDefault(taskKey, fmt.Sprintf("%s:%d", nodeID, t.ID)),
+				DatabaseName:    valueOrDefault(node.Name, nodeID),
+				User:            "es-task",
+				Command:         t.Action,
+				State:           state,
+				ClientAddr:      node.IP,
+				NodeAddress:     node.IP,
+				DurationSeconds: durSec,
+				SQLText:         valueOrDefault(t.Description, t.Action),
+			})
+			if len(items) >= limit {
+				return items, nil
+			}
+		}
+	}
+	return items, nil
 }
 
 func collectMySQLMetrics(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) ([]*DatabaseMetricCardVO, error) {

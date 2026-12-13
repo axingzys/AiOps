@@ -21,10 +21,14 @@ package server
 
 import (
 	"archive/zip"
+	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -69,32 +73,82 @@ func NewUploadServer(db *gorm.DB, uploadDir, uploadURL string) *UploadServer {
 // @Failure 400 {object} map[string]interface{} "参数错误"
 // @Failure 401 {object} map[string]interface{} "未登录"
 // @Router /api/v1/upload/avatar [post]
+func detectSafeRasterImage(r io.Reader, filename string, allowICO bool) (string, []byte, error) {
+	head := make([]byte, 512)
+	n, err := io.ReadFull(r, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", nil, err
+	}
+	if n == 0 {
+		return "", nil, fmt.Errorf("empty file")
+	}
+	head = head[:n]
+	origExt := strings.ToLower(filepath.Ext(filename))
+	mimeType := http.DetectContentType(head)
+	switch mimeType {
+	case "image/png":
+		if origExt != "" && origExt != ".png" {
+			return "", nil, fmt.Errorf("extension mismatch")
+		}
+		return ".png", head, nil
+	case "image/jpeg":
+		if origExt == ".jpeg" {
+			return ".jpeg", head, nil
+		}
+		if origExt != "" && origExt != ".jpg" {
+			return "", nil, fmt.Errorf("extension mismatch")
+		}
+		return ".jpg", head, nil
+	case "image/gif":
+		if origExt != "" && origExt != ".gif" {
+			return "", nil, fmt.Errorf("extension mismatch")
+		}
+		return ".gif", head, nil
+	case "image/webp":
+		if origExt != "" && origExt != ".webp" {
+			return "", nil, fmt.Errorf("extension mismatch")
+		}
+		return ".webp", head, nil
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		if allowICO && (origExt == "" || origExt == ".ico") {
+			return ".ico", head, nil
+		}
+	}
+	if allowICO && origExt == ".ico" && len(head) >= 4 && bytes.Equal(head[:4], []byte{0x00, 0x00, 0x01, 0x00}) {
+		return ".ico", head, nil
+	}
+	return "", nil, fmt.Errorf("unsupported image type: %s", mimeType)
+}
+
 func (s *UploadServer) UploadAvatar(c *gin.Context) {
+	const maxAvatarBytes = 2 * 1024 * 1024
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAvatarBytes+64*1024)
+
 	// 获取上传的文件
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
 		c.JSON(400, gin.H{
 			"code":    400,
-			"message": "获取文件失败",
+			"message": "获取文件失败或文件超过大小限制",
 		})
 		return
 	}
 	defer file.Close()
 
-	// 验证文件类型
-	if !strings.HasPrefix(header.Header.Get("Content-Type"), "image/") {
+	// 验证文件大小 (2MB)
+	if header.Size > maxAvatarBytes {
 		c.JSON(400, gin.H{
 			"code":    400,
-			"message": "只能上传图片文件",
+			"message": "图片大小不能超过 2MB",
 		})
 		return
 	}
 
-	// 验证文件大小 (2MB)
-	if header.Size > 2*1024*1024 {
+	ext, head, err := detectSafeRasterImage(file, header.Filename, false)
+	if err != nil {
 		c.JSON(400, gin.H{
 			"code":    400,
-			"message": "图片大小不能超过 2MB",
+			"message": "仅支持真实 PNG/JPG/GIF/WebP 图片文件",
 		})
 		return
 	}
@@ -110,8 +164,13 @@ func (s *UploadServer) UploadAvatar(c *gin.Context) {
 	}
 
 	// 生成唯一文件名
-	ext := filepath.Ext(header.Filename)
-	filename := fmt.Sprintf("avatar_%d_%d%s", userID, time.Now().Unix(), ext)
+	filename := fmt.Sprintf("avatar_%d_%d%s", userID, time.Now().UnixNano(), ext)
+
+	if err := os.MkdirAll(s.uploadDir, 0755); err != nil {
+		appLogger.Error("创建目录失败", zap.Error(err))
+		c.JSON(500, gin.H{"code": 500, "message": "保存文件失败"})
+		return
+	}
 
 	// 保存文件
 	dst := filepath.Join(s.uploadDir, filename)
@@ -126,8 +185,14 @@ func (s *UploadServer) UploadAvatar(c *gin.Context) {
 	}
 	defer out.Close()
 
-	_, err = io.Copy(out, file)
-	if err != nil {
+	written, err := io.Copy(out, io.LimitReader(io.MultiReader(bytes.NewReader(head), file), maxAvatarBytes+1))
+	if err != nil || written > maxAvatarBytes {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		if written > maxAvatarBytes {
+			c.JSON(400, gin.H{"code": 400, "message": "图片大小不能超过 2MB"})
+			return
+		}
 		appLogger.Error("写入文件失败", zap.Error(err))
 		c.JSON(500, gin.H{
 			"code":    500,
@@ -190,6 +255,25 @@ func (s *UploadServer) UpdateUserAvatar(c *gin.Context) {
 		return
 	}
 
+	avatar := strings.TrimSpace(req.Avatar)
+	if strings.Contains(avatar, "..") || !strings.HasPrefix(avatar, "/uploads/avatar_") {
+		c.JSON(400, gin.H{
+			"code":    400,
+			"message": "无效的头像路径",
+		})
+		return
+	}
+	switch strings.ToLower(filepath.Ext(avatar)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+	default:
+		c.JSON(400, gin.H{
+			"code":    400,
+			"message": "不支持的头像文件格式",
+		})
+		return
+	}
+	req.Avatar = avatar
+
 	// 更新用户头像
 	if err := s.db.Model(&rbac.SysUser{}).Where("id = ?", userID).Update("avatar", req.Avatar).Error; err != nil {
 		appLogger.Error("更新头像失败",
@@ -226,6 +310,9 @@ func (s *UploadServer) UpdateUserAvatar(c *gin.Context) {
 // @Failure 400 {object} map[string]interface{} "参数错误"
 // @Router /api/v1/plugins/upload [post]
 func (s *UploadServer) UploadPlugin(c *gin.Context) {
+	if !allowPluginSourceManagement(c) {
+		return
+	}
 	// 获取上传的文件
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
@@ -255,13 +342,8 @@ func (s *UploadServer) UploadPlugin(c *gin.Context) {
 		return
 	}
 
-	// 创建临时文件保存上传的zip
-	tempDir := os.TempDir()
-	timestamp := time.Now().Unix()
-	zipPath := filepath.Join(tempDir, fmt.Sprintf("plugin_%d.zip", timestamp))
-
-	// 保存上传的文件
-	out, err := os.Create(zipPath)
+	// Use a private, unique file for each upload.
+	out, err := os.CreateTemp("", "opshub-plugin-*.zip")
 	if err != nil {
 		appLogger.Error("创建临时文件失败", zap.Error(err))
 		c.JSON(500, gin.H{
@@ -271,20 +353,18 @@ func (s *UploadServer) UploadPlugin(c *gin.Context) {
 		return
 	}
 
+	zipPath := out.Name()
+	defer os.Remove(zipPath)
 	_, err = io.Copy(out, file)
-	out.Close()
+	closeErr := out.Close()
+	if err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		appLogger.Error("写入文件失败", zap.Error(err))
-		os.Remove(zipPath)
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "保存文件失败",
-		})
+		c.JSON(500, gin.H{"code": 500, "message": "保存文件失败"})
 		return
 	}
-
-	// 延迟清理临时文件
-	defer os.Remove(zipPath)
 
 	// 获取项目根目录
 	currentDir, err := os.Getwd()
@@ -300,12 +380,12 @@ func (s *UploadServer) UploadPlugin(c *gin.Context) {
 	// 先检测插件名称（在解压之前）
 	pluginName, err := s.detectPluginNameFromZip(zipPath)
 	if err != nil {
-		appLogger.Warn("检测插件名称失败", zap.Error(err))
-		// 不中断，继续尝试
+		c.JSON(400, gin.H{"code": 400, "message": "插件包必须只包含一个有效的插件"})
+		return
 	}
 
 	// 解压插件
-	if err := s.extractPlugin(zipPath); err != nil {
+	if err := s.extractPlugin(zipPath, currentDir, pluginName); err != nil {
 		appLogger.Error("解压插件失败", zap.Error(err))
 		c.JSON(500, gin.H{
 			"code":    500,
@@ -348,48 +428,56 @@ func (s *UploadServer) UploadPlugin(c *gin.Context) {
 	})
 }
 
-// detectPluginNameFromZip 从 zip 包检测插件名称
-func (s *UploadServer) detectPluginNameFromZip(zipPath string) (string, error) {
-	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return "", fmt.Errorf("打开zip文件失败: %w", err)
-	}
-	defer r.Close()
+var pluginSourceNamePattern = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 
-	// 查找后端插件目录结构：backend/{pluginName}/
-	detectedNames := make(map[string]bool)
-	for _, f := range r.File {
-		// 跳过 __MACOSX 等系统目录
-		if strings.Contains(f.Name, "__MACOSX") || strings.Contains(f.Name, ".DS_Store") {
+func allowPluginSourceManagement(c *gin.Context) bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("OPSHUB_PLUGIN_SOURCE_MANAGEMENT_ENABLED")), "true") {
+		return true
+	}
+	c.JSON(403, gin.H{"code": 403, "message": "源码插件安装和卸载已禁用"})
+	return false
+}
+
+func pluginArchivePath(name string) ([]string, error) {
+	relative := strings.TrimSuffix(name, "/")
+	if !fs.ValidPath(relative) || relative == "." || strings.ContainsAny(relative, `\:`) {
+		return nil, fmt.Errorf("插件包路径无效")
+	}
+	return strings.Split(relative, "/"), nil
+}
+
+// detectPluginNameFromZip requires one backend plugin directory.
+func (s *UploadServer) detectPluginNameFromZip(zipPath string) (string, error) {
+	archive, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return "", err
+	}
+	defer archive.Close()
+	var name string
+	for _, file := range archive.File {
+		if skipPluginArchiveEntry(file.Name) {
 			continue
 		}
-
-		// 检查结构：{wrapper}/backend/{pluginName}/...
-		if strings.Contains(f.Name, "backend/") {
-			idx := strings.Index(f.Name, "backend/")
-			afterBackend := f.Name[idx+8:] // 长度为 "backend/" = 8
-			pluginParts := strings.Split(afterBackend, "/")
-			if len(pluginParts) > 0 && pluginParts[0] != "" {
-				pluginName := pluginParts[0]
-				// 排除文件名，只要目录名（不包含 .）
-				if !strings.Contains(pluginName, ".") && len(pluginName) > 0 {
-					detectedNames[pluginName] = true
-				}
-			}
+		parts, err := pluginArchivePath(file.Name)
+		if err != nil {
+			return "", err
 		}
-	}
-
-	if len(detectedNames) > 0 {
-		// 返回找到的第一个插件名
-		for name := range detectedNames {
-			appLogger.Info("检测到插件名称",
-				zap.String("pluginName", name),
-			)
-			return name, nil
+		if len(parts) < 3 || parts[1] != "backend" {
+			continue
 		}
+		if !pluginSourceNamePattern.MatchString(parts[2]) || (name != "" && name != parts[2]) {
+			return "", fmt.Errorf("插件包必须只包含一个有效的插件")
+		}
+		name = parts[2]
 	}
+	if name == "" {
+		return "", fmt.Errorf("未找到插件后端目录")
+	}
+	return name, nil
+}
 
-	return "", fmt.Errorf("无法检测插件名称（未找到 backend/{pluginName} 结构）")
+func skipPluginArchiveEntry(name string) bool {
+	return strings.Contains(name, "__MACOSX") || strings.HasSuffix(name, "/.DS_Store")
 }
 
 // registerPluginToFrontend 自动添加前端插件导入
@@ -587,77 +675,112 @@ func (s *UploadServer) registerPluginToBackend(currentDir, pluginName string) er
 	return nil
 }
 
-// extractPlugin 解压插件包
-func (s *UploadServer) extractPlugin(zipPath string) error {
-	// 打开zip文件
-	r, err := zip.OpenReader(zipPath)
+// extractPlugin only installs entries inside the two named plugin directories.
+func (s *UploadServer) extractPlugin(zipPath, projectDir, pluginName string) error {
+	archive, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("打开zip文件失败: %w", err)
+		return err
 	}
-	defer r.Close()
+	defer archive.Close()
 
-	// 获取项目根目录
-	currentDir, err := os.Getwd()
+	targets := make(map[*zip.File]string, len(archive.File))
+	var total uint64
+	for _, file := range archive.File {
+		if skipPluginArchiveEntry(file.Name) {
+			continue
+		}
+		target, err := pluginArchiveTarget(file, pluginName)
+		if err != nil {
+			return err
+		}
+		if target == "" {
+			continue
+		}
+		if file.UncompressedSize64 > (250<<20)-total {
+			return fmt.Errorf("插件包展开大小超过限制")
+		}
+		total += file.UncompressedSize64
+		targets[file] = target
+	}
+	project, err := os.OpenRoot(projectDir)
 	if err != nil {
-		return fmt.Errorf("获取当前目录失败: %w", err)
+		return err
 	}
-
-	// 遍历zip中的文件
-	for _, f := range r.File {
-		// 跳过 __MACOSX 等系统文件
-		if strings.Contains(f.Name, "__MACOSX") || strings.Contains(f.Name, ".DS_Store") {
+	defer project.Close()
+	for _, file := range archive.File {
+		target := targets[file]
+		if target == "" {
 			continue
 		}
-
-		// 去掉顶层目录（如 test-plugin/），只保留 web/ 或 backend/ 开头的路径
-		parts := strings.Split(f.Name, "/")
-		if len(parts) < 2 {
-			continue
-		}
-
-		// 重新组合路径，去掉第一层目录
-		relativePath := strings.Join(parts[1:], "/")
-		if relativePath == "" {
-			continue
-		}
-
-		var targetPath string
-		if strings.HasPrefix(relativePath, "web/") {
-			// 前端插件
-			targetPath = filepath.Join(currentDir, relativePath)
-		} else if strings.HasPrefix(relativePath, "backend/") {
-			// 后端插件，将 backend/ 映射到 plugins/
-			pluginPath := strings.TrimPrefix(relativePath, "backend/")
-			targetPath = filepath.Join(currentDir, "plugins", pluginPath)
-		} else {
-			// 跳过不符合格式的文件
-			continue
-		}
-
-		// 如果是目录，创建目录
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, os.ModePerm); err != nil {
-				return fmt.Errorf("创建目录失败: %w", err)
+		if file.FileInfo().IsDir() {
+			if err := ensurePluginDirectories(project, target); err != nil {
+				return err
 			}
 			continue
 		}
-
-		// 确保父目录存在
-		if err := os.MkdirAll(filepath.Dir(targetPath), os.ModePerm); err != nil {
-			return fmt.Errorf("创建父目录失败: %w", err)
+		if err := ensurePluginDirectories(project, filepath.Dir(target)); err != nil {
+			return err
 		}
-
-		// 提取文件
-		if err := s.extractFile(f, targetPath); err != nil {
-			return fmt.Errorf("提取文件 %s 失败: %w", f.Name, err)
+		if err := s.extractFile(file, project, target); err != nil {
+			return fmt.Errorf("提取插件文件失败: %w", err)
 		}
-
-		appLogger.Info("文件提取成功",
-			zap.String("source", f.Name),
-			zap.String("target", targetPath),
-		)
 	}
+	return nil
+}
 
+func pluginArchiveTarget(file *zip.File, pluginName string) (string, error) {
+	parts, err := pluginArchivePath(file.Name)
+	if err != nil {
+		return "", err
+	}
+	info := file.FileInfo()
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return "", fmt.Errorf("插件包仅支持普通文件及目录")
+	}
+	if len(parts) == 1 && info.IsDir() {
+		return "", nil
+	}
+	if len(parts) < 2 {
+		return "", fmt.Errorf("插件包目录结构无效")
+	}
+	relative := strings.Join(parts[1:], "/")
+	for _, prefix := range []string{"backend", "web/src/plugins"} {
+		base := prefix + "/" + pluginName
+		if relative == base || strings.HasPrefix(relative, base+"/") {
+			if relative == base && !info.IsDir() {
+				return "", fmt.Errorf("插件根路径必须是目录")
+			}
+			if prefix == "backend" {
+				relative = "plugins/" + strings.TrimPrefix(relative, "backend/")
+			}
+			return filepath.FromSlash(relative), nil
+		}
+		if info.IsDir() && strings.HasPrefix(base, relative+"/") {
+			return "", nil
+		}
+	}
+	return "", fmt.Errorf("插件包文件超出插件目录")
+}
+
+// Reject pre-existing symbolic links in the installation path too.
+func ensurePluginDirectories(root *os.Root, name string) error {
+	var directory string
+	for _, element := range strings.Split(name, string(filepath.Separator)) {
+		directory = filepath.Join(directory, element)
+		info, err := root.Lstat(directory)
+		if os.IsNotExist(err) {
+			if err := root.Mkdir(directory, 0755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("插件目录不可用")
+		}
+	}
 	return nil
 }
 
@@ -859,11 +982,14 @@ func (s *UploadServer) removePluginImportFromBackend(currentDir, pluginName stri
 // @Failure 400 {object} map[string]interface{} "参数错误"
 // @Router /api/v1/plugins/{name}/uninstall [delete]
 func (s *UploadServer) UninstallPlugin(c *gin.Context) {
+	if !allowPluginSourceManagement(c) {
+		return
+	}
 	pluginName := c.Param("name")
-	if pluginName == "" {
+	if !pluginSourceNamePattern.MatchString(pluginName) {
 		c.JSON(400, gin.H{
 			"code":    400,
-			"message": "插件名称不能为空",
+			"message": "插件名称无效",
 		})
 		return
 	}
@@ -948,7 +1074,7 @@ func (s *UploadServer) UninstallPlugin(c *gin.Context) {
 }
 
 // extractFile 提取单个文件
-func (s *UploadServer) extractFile(f *zip.File, targetPath string) error {
+func (s *UploadServer) extractFile(f *zip.File, root *os.Root, targetPath string) error {
 	// 打开zip中的文件
 	rc, err := f.Open()
 	if err != nil {
@@ -957,7 +1083,12 @@ func (s *UploadServer) extractFile(f *zip.File, targetPath string) error {
 	defer rc.Close()
 
 	// 创建目标文件
-	outFile, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+	if info, err := root.Lstat(targetPath); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("插件安装目标不是普通文件")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	outFile, err := root.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}

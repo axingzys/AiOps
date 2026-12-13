@@ -21,17 +21,18 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"gorm.io/gorm"
 	rbacBiz "github.com/ydcloud-dy/opshub/internal/biz/rbac"
 	rbacData "github.com/ydcloud-dy/opshub/internal/data/rbac"
+	"gorm.io/gorm"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -83,10 +84,8 @@ func RequireAdmin(c *gin.Context, db *gorm.DB) bool {
 	}
 
 	// 检查是否有admin角色
-	for _, role := range roles {
-		if role.Code == "admin" {
-			return true
-		}
+	if rbacBiz.HasPlatformAction(roles, rbacBiz.ActionKubernetesClusterManage) {
+		return true
 	}
 
 	// 不是管理员，返回权限不足
@@ -100,6 +99,11 @@ func RequireAdmin(c *gin.Context, db *gorm.DB) bool {
 // HandleK8sError 处理 K8s API 错误，返回友好的错误提示
 func HandleK8sError(c *gin.Context, err error, resourceName string) {
 	if err == nil {
+		return
+	}
+
+	if resourceName == "Secret" {
+		handleSecretError(c, err)
 		return
 	}
 
@@ -171,49 +175,70 @@ func calculateAge(creationTime time.Time) string {
 	return "<1m"
 }
 
-// RecordingWebSocketReader 带录制功能的 WebSocket 读取器
-type RecordingWebSocketReader struct {
-	conn      *websocket.Conn
-	data      chan []byte
-	recorder  *AsciinemaRecorder
-	startTime time.Time
+type terminalInputReader struct {
+	ctx      context.Context
+	data     <-chan []byte
+	pending  []byte
+	recorder *AsciinemaRecorder
 }
 
-// Read 实现 io.Reader 接口
-func (r *RecordingWebSocketReader) Read(p []byte) (int, error) {
-	data, ok := <-r.data
-	if !ok {
-		return 0, fmt.Errorf("channel closed")
+func (r *terminalInputReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-
-	// 记录用户输入
+	if r.ctx.Err() != nil {
+		return 0, io.EOF
+	}
+	for len(r.pending) == 0 {
+		select {
+		case <-r.ctx.Done():
+			return 0, io.EOF
+		case data, open := <-r.data:
+			if !open {
+				return 0, io.EOF
+			}
+			r.pending = data
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
 	if r.recorder != nil {
-		_ = r.recorder.RecordInput(data)
+		_ = r.recorder.RecordInput(p[:n])
 	}
-
-	n := copy(p, data)
 	return n, nil
 }
 
-// RecordingWebSocketWriter 带录制功能的 WebSocket 写入器
-type RecordingWebSocketWriter struct {
-	conn      *websocket.Conn
-	recorder  *AsciinemaRecorder
-	startTime time.Time
+type terminalOutputWriter struct {
+	conn              *websocket.Conn
+	recorder          *AsciinemaRecorder
+	onRecordingFailed func()
+	mu                sync.Mutex
+	recordErr         error
 }
 
-// Write 实现 io.Writer 接口
-func (w *RecordingWebSocketWriter) Write(p []byte) (int, error) {
-	// 记录终端输出
-	if w.recorder != nil {
-		_ = w.recorder.RecordOutput(p)
+func (w *terminalOutputWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.recordErr != nil {
+		return 0, w.recordErr
 	}
-
-	// 写入 WebSocket
+	if w.recorder != nil {
+		if err := w.recorder.RecordOutput(p); err != nil && w.onRecordingFailed != nil {
+			w.recordErr = err
+			w.onRecordingFailed()
+			return 0, err
+		}
+	}
 	if err := w.conn.WriteMessage(websocket.TextMessage, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+func (w *terminalOutputWriter) recordingError() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.recordErr
 }
 
 // ==================== YAML 清理函数 ====================
@@ -249,6 +274,8 @@ func cleanPersistentVolumeClaimForYAML(pvc *v1.PersistentVolumeClaim) map[string
 
 	// 添加 metadata
 	result["metadata"] = cleanMetadataForYAML(pvc.ObjectMeta)
+	result["metadata"].(map[string]interface{})["uid"] = string(pvc.UID)
+	result["metadata"].(map[string]interface{})["resourceVersion"] = pvc.ResourceVersion
 
 	// 添加 spec
 	result["spec"] = pvc.Spec
@@ -268,6 +295,8 @@ func cleanPersistentVolumeForYAML(pv *v1.PersistentVolume) map[string]interface{
 
 	// 添加 metadata
 	result["metadata"] = cleanMetadataForYAML(pv.ObjectMeta)
+	result["metadata"].(map[string]interface{})["uid"] = string(pv.UID)
+	result["metadata"].(map[string]interface{})["resourceVersion"] = pv.ResourceVersion
 
 	// 添加 spec
 	result["spec"] = pv.Spec
@@ -287,9 +316,11 @@ func cleanStorageClassForYAML(sc *storagev1.StorageClass) map[string]interface{}
 
 	// 添加 metadata
 	result["metadata"] = cleanMetadataForYAML(sc.ObjectMeta)
+	result["metadata"].(map[string]interface{})["uid"] = string(sc.UID)
+	result["metadata"].(map[string]interface{})["resourceVersion"] = sc.ResourceVersion
 
 	// 添加 spec
-	spec := make(map[string]interface{})
+	spec := result
 	if sc.Provisioner != "" {
 		spec["provisioner"] = sc.Provisioner
 	}
@@ -308,7 +339,9 @@ func cleanStorageClassForYAML(sc *storagev1.StorageClass) map[string]interface{}
 	if sc.AllowedTopologies != nil {
 		spec["allowedTopologies"] = sc.AllowedTopologies
 	}
-	result["spec"] = spec
+	if sc.AllowVolumeExpansion != nil {
+		result["allowVolumeExpansion"] = *sc.AllowVolumeExpansion
+	}
 
 	// 不包含 status
 
@@ -363,24 +396,19 @@ func cleanConfigMapForYAML(cm *v1.ConfigMap) map[string]interface{} {
 
 // cleanSecretForYAML 清理 Secret 对象用于 YAML 输出
 func cleanSecretForYAML(secret *v1.Secret) map[string]interface{} {
-	result := make(map[string]interface{})
-
-	// 设置 apiVersion 和 kind
-	result["apiVersion"] = "v1"
-	result["kind"] = "Secret"
-
-	// 添加 metadata
-	result["metadata"] = cleanMetadataForYAML(secret.ObjectMeta)
-
-	// 添加 data
-	if len(secret.Data) > 0 {
-		result["data"] = secret.Data
+	metadata := cleanMetadataForYAML(secret.ObjectMeta)
+	metadata["uid"] = string(secret.UID)
+	metadata["resourceVersion"] = secret.ResourceVersion
+	annotations := map[string]interface{}{}
+	for key := range secret.Annotations {
+		annotations[key] = resourceYAMLRedactedValue
 	}
-
-	// 添加 type
-	result["type"] = string(secret.Type)
-
-	// Secret 没有 spec，不包含 status
-
-	return result
+	if len(annotations) > 0 {
+		metadata["annotations"] = annotations
+	}
+	data := map[string]interface{}{}
+	for key := range secret.Data {
+		data[key] = resourceYAMLRedactedValue
+	}
+	return map[string]interface{}{"apiVersion": "v1", "kind": "Secret", "metadata": metadata, "type": string(secret.Type), "data": data}
 }

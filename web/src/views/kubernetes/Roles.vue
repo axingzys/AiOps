@@ -4,6 +4,7 @@
     <div class="page-header">
       <h2 class="page-title">角色管理</h2>
       <div class="header-actions">
+        <KubernetesPreferenceResetButton />
         <el-select
           v-model="selectedClusterId"
           placeholder="请选择集群"
@@ -61,11 +62,13 @@
 </template>
 
 <script setup lang="ts">
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, onMounted } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import ClusterRoles from './components/ClusterRoles.vue'
 import NamespaceRoles from './components/NamespaceRoles.vue'
 import RoleDetail from './components/RoleDetail.vue'
+import KubernetesPreferenceResetButton from '@/components/KubernetesPreferenceResetButton.vue'
 import { getClusterList, type Cluster } from '@/api/kubernetes'
 
 const activeTab = ref('cluster')
@@ -73,6 +76,7 @@ const detailDialogVisible = ref(false)
 const roleDetail = ref<any>(null)
 const selectedClusterId = ref<number | null>(null)
 const clusters = ref<Cluster[]>([])
+const pagePreferences = useKubernetesPreferences({ page: 'roles', cluster: selectedClusterId, fields: { activeTab: preferenceField(activeTab, { values: ['cluster', 'namespace'] }) } })
 
 // 加载集群列表
 const loadClusters = async () => {
@@ -82,7 +86,7 @@ const loadClusters = async () => {
 
     // 如果有集群列表，默认选择第一个
     if (list.length > 0 && !selectedClusterId.value) {
-      selectedClusterId.value = list[0].id
+      selectedClusterId.value = pagePreferences.resolveCluster(list) || null
     }
   } catch (error) {
     // 错误处理
@@ -135,6 +139,7 @@ onMounted(() => {
     .header-actions {
       display: flex;
       align-items: center;
+      gap: 10px;
     }
   }
 

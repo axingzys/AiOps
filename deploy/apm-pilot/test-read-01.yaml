@@ -1,0 +1,11 @@
+name: opscenter-apm-read-01
+namespace: ids-service-dev
+cluster_uid: e2de6ed7-7a6c-4e6a-9ed3-2757e09331c3
+kubernetes_api: 192.168.169.14:6443
+api_proxy_sources:
+  - 172.20.170.128/32
+  - 172.20.68.192/32
+  - 172.20.164.128/32
+services:
+  - ids-address-query-client
+  - ids-inquiry-client

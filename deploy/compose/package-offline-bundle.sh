@@ -30,7 +30,7 @@ Options:
   --output FILE           Bundle archive path, default: dist/opshub-offline-bundle-<tag>.tar.gz
   --backend-image IMAGE   Backend image to package, default comes from deploy/compose/.env
   --frontend-image IMAGE  Frontend image to package, default comes from deploy/compose/.env
-  --without-desktop       Exclude guacd and guacamole images
+  --without-desktop       Exclude the Devolutions Gateway image
   --without-monitoring    Exclude prometheus image
   -h, --help              Show this help message
 
@@ -106,8 +106,7 @@ images=(
 
 if [[ "${WITH_DESKTOP}" -eq 1 ]]; then
   images+=(
-    "${GUACD_IMAGE:-guacamole/guacd:1.6.0}"
-    "${GUACAMOLE_IMAGE:-guacamole/guacamole:1.6.0}"
+    "${DESKTOP_GATEWAY_IMAGE:-devolutions/devolutions-gateway:2026.3.2}"
   )
 fi
 
@@ -150,6 +149,11 @@ cp "${SCRIPT_DIR}/docker-compose.yml" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/.env.example" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/README.md" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/deploy.sh" "${package_root}/deploy/compose/"
+cp "${SCRIPT_DIR}/ensure-credential-keyring.sh" "${package_root}/deploy/compose/"
+cp "${SCRIPT_DIR}/ensure-desktop-gateway.sh" "${package_root}/deploy/compose/"
+cp "${SCRIPT_DIR}/check-capability-readonly.sh" "${package_root}/deploy/compose/"
+cp "${SCRIPT_DIR}/configure-logging-readonly.py" "${package_root}/deploy/compose/"
+cp "${SCRIPT_DIR}/configure-tempo-readonly.py" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/export-baseline.sh" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/install-offline.sh" "${package_root}/deploy/compose/"
 cp "${SCRIPT_DIR}/package-offline-bundle.sh" "${package_root}/deploy/compose/"

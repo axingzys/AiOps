@@ -62,12 +62,40 @@ func (s *AssetPermissionService) CreateAssetPermission(c *gin.Context) {
 	}
 
 	// 批量创建权限（带操作权限）
-	if err := s.assetPermissionUseCase.CreateBatchWithPermissions(c.Request.Context(), req.RoleID, req.AssetGroupID, req.HostIDs, req.Permissions); err != nil {
+	if err := s.assetPermissionUseCase.CreateBatchWithPermissions(c.Request.Context(), req.RoleID, req.AssetGroupID, req.HostIDs, req.Permissions, req.IncludeChildren != nil && *req.IncludeChildren); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "创建失败: "+err.Error())
 		return
 	}
 
 	response.SuccessWithMessage(c, "创建成功", nil)
+}
+
+func (s *AssetPermissionService) PreviewAssetPermission(c *gin.Context) {
+	var req struct {
+		AssetGroupID    uint   `json:"assetGroupId" binding:"required"`
+		IncludeChildren bool   `json:"includeChildren"`
+		HostIDs         []uint `json:"hostIds"`
+		Page            int    `json:"page" binding:"omitempty,min=1,max=1000000"`
+		PageSize        int    `json:"pageSize" binding:"omitempty,min=1,max=100"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "预览参数不正确")
+		return
+	}
+	if req.Page == 0 {
+		req.Page = 1
+	}
+	if req.PageSize == 0 {
+		req.PageSize = 20
+	}
+	hosts, total, err := s.assetPermissionUseCase.PreviewGroupHosts(
+		c.Request.Context(), req.AssetGroupID, req.IncludeChildren, req.HostIDs, req.Page, req.PageSize,
+	)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "查询授权覆盖主机失败")
+		return
+	}
+	response.Success(c, gin.H{"list": hosts, "total": total})
 }
 
 // DeleteAssetPermission 删除资产权限
@@ -163,6 +191,7 @@ func (s *AssetPermissionService) UpdateAssetPermission(c *gin.Context) {
 		req.AssetGroupID,
 		req.HostIDs,
 		req.Permissions,
+		req.IncludeChildren,
 	); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "更新失败: "+err.Error())
 		return

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ydcloud-dy/opshub/internal/biz/database/pgwal"
 )
 
 const (
@@ -19,10 +21,14 @@ const (
 	DatabaseProtectionModeExternalPITR             = "external_pitr"
 	DatabaseProtectionModeInherited                = "inherited"
 
-	DatabaseProtectionLevelNone              = "none"
-	DatabaseProtectionLevelBackupOnly        = "backup_only"
-	DatabaseProtectionLevelPITRCapable       = "pitr_capable"
-	DatabaseProtectionLevelPITRVerified      = "pitr_verified"
+	DatabaseProtectionLevelNone         = "none"
+	DatabaseProtectionLevelBackupOnly   = "backup_only"
+	DatabaseProtectionLevelPITRCapable  = "pitr_capable"
+	DatabaseProtectionLevelPITRVerified = "pitr_verified"
+	// DatabaseProtectionLevelHAAndPITRVerified is retained for clients that still
+	// read or filter on the legacy value. New assessments canonicalize it to
+	// DatabaseProtectionLevelPITRVerified because replica topology is no longer
+	// part of backup recoverability.
 	DatabaseProtectionLevelHAAndPITRVerified = "ha_and_pitr_verified"
 
 	DatabaseProtectionHealthHealthy  = "healthy"
@@ -63,82 +69,118 @@ type DatabaseProtectionActionVO struct {
 	Blocking bool   `json:"blocking"`
 }
 
+type DatabaseProtectionChainSummaryVO struct {
+	Strategy              string `json:"strategy"`
+	StrategyText          string `json:"strategyText"`
+	BackupLabel           string `json:"backupLabel"`
+	LogLabel              string `json:"logLabel"`
+	ShowIncremental       bool   `json:"showIncremental"`
+	ShowSynthetic         bool   `json:"showSynthetic"`
+	LatestBaseAt          string `json:"latestBaseAt"`
+	LatestIncrementalAt   string `json:"latestIncrementalAt"`
+	LatestSyntheticAt     string `json:"latestSyntheticAt"`
+	LatestLogAt           string `json:"latestLogAt"`
+	LatestLogName         string `json:"latestLogName"`
+	BackupResourceType    string `json:"backupResourceType"`
+	BackupResourceID      uint   `json:"backupResourceId"`
+	LogResourceType       string `json:"logResourceType"`
+	LogResourceID         uint   `json:"logResourceId"`
+	BackupChainStatus     string `json:"backupChainStatus"`
+	BackupChainStatusText string `json:"backupChainStatusText"`
+	LogChainStatus        string `json:"logChainStatus"`
+	LogChainStatusText    string `json:"logChainStatusText"`
+	TimelineID            string `json:"timelineId,omitempty"`
+	WALGapCount           int    `json:"walGapCount,omitempty"`
+	BarmanServerName      string `json:"barmanServerName,omitempty"`
+	BarmanStatus          string `json:"barmanStatus,omitempty"`
+	BarmanStatusText      string `json:"barmanStatusText,omitempty"`
+}
+
 type DatabaseProtectionProfileVO struct {
-	ProfileID                    string                       `json:"profileId"`
-	InstanceID                   uint                         `json:"instanceId"`
-	InstanceName                 string                       `json:"instanceName"`
-	Engine                       string                       `json:"engine"`
-	EngineText                   string                       `json:"engineText"`
-	Version                      string                       `json:"version"`
-	Endpoint                     string                       `json:"endpoint"`
-	Environment                  string                       `json:"environment"`
-	BusinessSystem               string                       `json:"businessSystem"`
-	Owner                        string                       `json:"owner"`
-	ProtectionMode               string                       `json:"protectionMode"`
-	ProtectionModeText           string                       `json:"protectionModeText"`
-	ProtectionLevel              string                       `json:"protectionLevel"`
-	ProtectionLevelText          string                       `json:"protectionLevelText"`
-	HealthStatus                 string                       `json:"healthStatus"`
-	HealthStatusText             string                       `json:"healthStatusText"`
-	RiskLevel                    string                       `json:"riskLevel"`
-	RiskLevelText                string                       `json:"riskLevelText"`
-	RiskMessages                 []string                     `json:"riskMessages"`
-	InstanceRole                 string                       `json:"instanceRole"`
-	InstanceRoleText             string                       `json:"instanceRoleText"`
-	ReplicaRole                  string                       `json:"replicaRole"`
-	ReplicaRoleText              string                       `json:"replicaRoleText"`
-	PrimaryInstanceID            uint                         `json:"primaryInstanceId"`
-	PrimaryInstanceName          string                       `json:"primaryInstanceName"`
-	PrimaryEndpoint              string                       `json:"primaryEndpoint"`
-	RoleDiscoverySource          string                       `json:"roleDiscoverySource"`
-	RoleDiscoverySourceText      string                       `json:"roleDiscoverySourceText"`
-	ConfiguredDelaySeconds       int                          `json:"configuredDelaySeconds"`
-	RemainingDelaySeconds        int                          `json:"remainingDelaySeconds"`
-	BackupRequirement            string                       `json:"backupRequirement"`
-	BackupRequirementText        string                       `json:"backupRequirementText"`
-	InheritedProtection          bool                         `json:"inheritedProtection"`
-	InheritedProtectionText      string                       `json:"inheritedProtectionText"`
-	InheritedProtectionMode      string                       `json:"inheritedProtectionMode"`
-	InheritedProtectionLevel     string                       `json:"inheritedProtectionLevel"`
-	InheritedProtectionRiskLevel string                       `json:"inheritedProtectionRiskLevel"`
-	RecoverableFrom              string                       `json:"recoverableFrom"`
-	RecoverableUntil             string                       `json:"recoverableUntil"`
-	RPOLagSeconds                int                          `json:"rpoLagSeconds"`
-	LastFullAt                   string                       `json:"lastFullAt"`
-	LastIncrementalAt            string                       `json:"lastIncrementalAt"`
-	LastSyntheticAt              string                       `json:"lastSyntheticAt"`
-	LastLogArchiveAt             string                       `json:"lastLogArchiveAt"`
-	LastRestoreDrillAt           string                       `json:"lastRestoreDrillAt"`
-	RestoreDrillStatus           string                       `json:"restoreDrillStatus"`
-	RestoreDrillStatusText       string                       `json:"restoreDrillStatusText"`
-	RunnerStatus                 string                       `json:"runnerStatus"`
-	RunnerStatusText             string                       `json:"runnerStatusText"`
-	StorageStatus                string                       `json:"storageStatus"`
-	StorageStatusText            string                       `json:"storageStatusText"`
-	BackupChainStatus            string                       `json:"backupChainStatus"`
-	BackupChainStatusText        string                       `json:"backupChainStatusText"`
-	LogChainStatus               string                       `json:"logChainStatus"`
-	LogChainStatusText           string                       `json:"logChainStatusText"`
-	ReplicaProtectionStatus      string                       `json:"replicaProtectionStatus"`
-	ReplicaProtectionText        string                       `json:"replicaProtectionText"`
-	PGSystemIdentifier           string                       `json:"pgSystemIdentifier"`
-	TimelineID                   string                       `json:"timelineId"`
-	WALStart                     string                       `json:"walStart"`
-	WALEnd                       string                       `json:"walEnd"`
-	WALGapCount                  int                          `json:"walGapCount"`
-	TimelineMismatch             bool                         `json:"timelineMismatch"`
-	BackupPolicy                 *DatabaseBackupPolicyVO      `json:"backupPolicy,omitempty"`
-	LogicalTask                  *DatabaseBackupTaskVO        `json:"logicalTask,omitempty"`
-	LatestBackupRecord           *DatabaseBackupRecordVO      `json:"latestBackupRecord,omitempty"`
-	LatestLogArchive             *DatabaseLogArchiveVO        `json:"latestLogArchive,omitempty"`
-	LatestRestoreJob             *DatabaseRestoreJobVO        `json:"latestRestoreJob,omitempty"`
-	LogArchiveStream             *DatabaseLogArchiveStreamVO  `json:"logArchiveStream,omitempty"`
-	BarmanServer                 *DatabaseBarmanServerVO      `json:"barmanServer,omitempty"`
-	RunnerHost                   *DatabaseRunnerHostVO        `json:"runnerHost,omitempty"`
-	StorageProfile               *DatabaseStorageProfileVO    `json:"storageProfile,omitempty"`
-	ReplicaProtection            *DatabaseReplicaProtectionVO `json:"replicaProtection,omitempty"`
-	RecommendedActions           []DatabaseProtectionActionVO `json:"recommendedActions"`
-	ValidatedAt                  string                       `json:"validatedAt"`
+	ProfileID                    string                            `json:"profileId"`
+	InstanceID                   uint                              `json:"instanceId"`
+	InstanceName                 string                            `json:"instanceName"`
+	Engine                       string                            `json:"engine"`
+	EngineText                   string                            `json:"engineText"`
+	Version                      string                            `json:"version"`
+	Endpoint                     string                            `json:"endpoint"`
+	Environment                  string                            `json:"environment"`
+	BusinessSystem               string                            `json:"businessSystem"`
+	Owner                        string                            `json:"owner"`
+	ProtectionMode               string                            `json:"protectionMode"`
+	ProtectionModeText           string                            `json:"protectionModeText"`
+	ProtectionLevel              string                            `json:"protectionLevel"`
+	ProtectionLevelText          string                            `json:"protectionLevelText"`
+	HealthStatus                 string                            `json:"healthStatus"`
+	HealthStatusText             string                            `json:"healthStatusText"`
+	RiskLevel                    string                            `json:"riskLevel"`
+	RiskLevelText                string                            `json:"riskLevelText"`
+	RiskMessages                 []string                          `json:"riskMessages"`
+	InstanceRole                 string                            `json:"instanceRole"`
+	InstanceRoleText             string                            `json:"instanceRoleText"`
+	ReplicaRole                  string                            `json:"replicaRole"`
+	ReplicaRoleText              string                            `json:"replicaRoleText"`
+	PrimaryInstanceID            uint                              `json:"primaryInstanceId"`
+	PrimaryInstanceName          string                            `json:"primaryInstanceName"`
+	PrimaryEndpoint              string                            `json:"primaryEndpoint"`
+	RoleDiscoverySource          string                            `json:"roleDiscoverySource"`
+	RoleDiscoverySourceText      string                            `json:"roleDiscoverySourceText"`
+	ConfiguredDelaySeconds       int                               `json:"configuredDelaySeconds"`
+	RemainingDelaySeconds        int                               `json:"remainingDelaySeconds"`
+	BackupRequirement            string                            `json:"backupRequirement"`
+	BackupRequirementText        string                            `json:"backupRequirementText"`
+	InheritedProtection          bool                              `json:"inheritedProtection"`
+	InheritedProtectionText      string                            `json:"inheritedProtectionText"`
+	InheritedProtectionMode      string                            `json:"inheritedProtectionMode"`
+	InheritedProtectionLevel     string                            `json:"inheritedProtectionLevel"`
+	InheritedProtectionRiskLevel string                            `json:"inheritedProtectionRiskLevel"`
+	RecoverableFrom              string                            `json:"recoverableFrom"`
+	RecoverableUntil             string                            `json:"recoverableUntil"`
+	RPOLagSeconds                int                               `json:"rpoLagSeconds"`
+	LastFullAt                   string                            `json:"lastFullAt"`
+	LastIncrementalAt            string                            `json:"lastIncrementalAt"`
+	LastSyntheticAt              string                            `json:"lastSyntheticAt"`
+	LastLogArchiveAt             string                            `json:"lastLogArchiveAt"`
+	LastRestoreDrillAt           string                            `json:"lastRestoreDrillAt"`
+	RestoreDrillStatus           string                            `json:"restoreDrillStatus"`
+	RestoreDrillStatusText       string                            `json:"restoreDrillStatusText"`
+	RuntimeStatus                string                            `json:"runtimeStatus"`
+	RuntimeStatusText            string                            `json:"runtimeStatusText"`
+	RuntimeManifestStatus        string                            `json:"runtimeManifestStatus"`
+	RuntimeManifestAt            string                            `json:"runtimeManifestAt"`
+	RuntimeMatchStatus           string                            `json:"runtimeMatchStatus"`
+	RuntimeMatchStatusText       string                            `json:"runtimeMatchStatusText"`
+	RuntimeRecommendedImage      string                            `json:"runtimeRecommendedImage"`
+	RuntimeRiskMessages          []string                          `json:"runtimeRiskMessages"`
+	RunnerStatus                 string                            `json:"runnerStatus"`
+	RunnerStatusText             string                            `json:"runnerStatusText"`
+	StorageStatus                string                            `json:"storageStatus"`
+	StorageStatusText            string                            `json:"storageStatusText"`
+	BackupChainStatus            string                            `json:"backupChainStatus"`
+	BackupChainStatusText        string                            `json:"backupChainStatusText"`
+	LogChainStatus               string                            `json:"logChainStatus"`
+	LogChainStatusText           string                            `json:"logChainStatusText"`
+	ReplicaProtectionStatus      string                            `json:"replicaProtectionStatus"`
+	ReplicaProtectionText        string                            `json:"replicaProtectionText"`
+	PGSystemIdentifier           string                            `json:"pgSystemIdentifier"`
+	TimelineID                   string                            `json:"timelineId"`
+	WALStart                     string                            `json:"walStart"`
+	WALEnd                       string                            `json:"walEnd"`
+	WALGapCount                  int                               `json:"walGapCount"`
+	TimelineMismatch             bool                              `json:"timelineMismatch"`
+	BackupPolicy                 *DatabaseBackupPolicyVO           `json:"backupPolicy,omitempty"`
+	LogicalTask                  *DatabaseBackupTaskVO             `json:"logicalTask,omitempty"`
+	LatestBackupRecord           *DatabaseBackupRecordVO           `json:"latestBackupRecord,omitempty"`
+	LatestLogArchive             *DatabaseLogArchiveVO             `json:"latestLogArchive,omitempty"`
+	LatestRestoreJob             *DatabaseRestoreJobVO             `json:"latestRestoreJob,omitempty"`
+	LogArchiveStream             *DatabaseLogArchiveStreamVO       `json:"logArchiveStream,omitempty"`
+	BarmanServer                 *DatabaseBarmanServerVO           `json:"barmanServer,omitempty"`
+	RunnerHost                   *DatabaseRunnerHostVO             `json:"runnerHost,omitempty"`
+	StorageProfile               *DatabaseStorageProfileVO         `json:"storageProfile,omitempty"`
+	ReplicaProtection            *DatabaseReplicaProtectionVO      `json:"replicaProtection,omitempty"`
+	ChainSummary                 *DatabaseProtectionChainSummaryVO `json:"chainSummary,omitempty"`
+	RecommendedActions           []DatabaseProtectionActionVO      `json:"recommendedActions"`
+	ValidatedAt                  string                            `json:"validatedAt"`
 }
 
 func (uc *UseCase) ListProtectionProfiles(ctx context.Context, req *DatabaseProtectionProfileListRequest) ([]*DatabaseProtectionProfileVO, int64, error) {
@@ -154,6 +196,7 @@ func (uc *UseCase) ListProtectionProfiles(ctx context.Context, req *DatabaseProt
 		PageSize:          10000,
 		Keyword:           req.Keyword,
 		DBType:            req.Engine,
+		Status:            DatabaseInstanceStatusEnabled,
 		RestrictToAllowed: req.RestrictToAllowed,
 		AllowedIDs:        req.AllowedInstanceIDs,
 	}
@@ -276,6 +319,9 @@ func (uc *UseCase) buildProtectionProfileWithVisited(ctx context.Context, instan
 		RiskLevel:               DatabaseQueryRiskCritical,
 		RPOLagSeconds:           -1,
 		RestoreDrillStatus:      DatabaseRestoreDrillStatusNone,
+		RuntimeStatus:           DatabaseRestoreRuntimeMatchWarning,
+		RuntimeManifestStatus:   DatabaseBackupStatusPending,
+		RuntimeMatchStatus:      DatabaseRestoreRuntimeMatchWarning,
 		BackupChainStatus:       DatabaseBackupChainStatusMissingBase,
 		LogChainStatus:          DatabaseLogChainStatusUnsupported,
 		RunnerStatus:            DatabaseRunnerHostStatusPending,
@@ -321,10 +367,13 @@ func (uc *UseCase) buildProtectionProfileWithVisited(ctx context.Context, instan
 		profile.RecoverableFrom = firstNonEmpty(profile.RecoverableFrom, formatTime(latestRecord.RecoverableFrom), formatTime(latestRecord.StartedAt))
 		profile.RecoverableUntil = firstNonEmpty(profile.RecoverableUntil, formatTime(latestRecord.RecoverableUntil), formatTime(latestRecord.FinishedAt))
 		if engine == DBTypePostgreSQL && isPostgreSQLPhysicalProtectionRecord(latestRecord) {
-			if profile.ProtectionMode == DatabaseProtectionModeNone {
+			if profile.ProtectionMode == DatabaseProtectionModeNone || profile.ProtectionMode == DatabaseProtectionModeLogicalBackup {
 				profile.ProtectionMode = postgresProtectionModeFromBackupEngine(latestRecord.BackupEngine)
 			}
-			if profile.BackupChainStatus == DatabaseBackupChainStatusMissingBase && isPostgreSQLBackupBaselineAvailable(latestRecord) {
+			if latestFullAt := latestBackupRecordTime(latestRecord, DatabaseBackupLevelFull); latestFullAt != "" {
+				profile.LastFullAt = latestFullAt
+			}
+			if (profile.BackupChainStatus == DatabaseBackupChainStatusMissingBase || profile.BackupChainStatus == DatabaseBackupChainStatusUnsupported) && isPostgreSQLBackupBaselineAvailable(latestRecord) {
 				profile.BackupChainStatus = DatabaseBackupChainStatusComplete
 				profile.BackupChainStatusText = BackupChainStatusText(profile.BackupChainStatus)
 			}
@@ -338,7 +387,7 @@ func (uc *UseCase) buildProtectionProfileWithVisited(ctx context.Context, instan
 	if engine == DBTypePostgreSQL {
 		if server := uc.selectProtectionBarmanServer(ctx, instance.ID, profile.LatestBackupRecord); server != nil {
 			profile.BarmanServer = uc.toBarmanServerVO(ctx, server)
-			if profile.ProtectionMode == DatabaseProtectionModeNone {
+			if profile.ProtectionMode == DatabaseProtectionModeNone || profile.ProtectionMode == DatabaseProtectionModeLogicalBackup {
 				profile.ProtectionMode = DatabaseProtectionModePostgresBarmanPITR
 			}
 			profile.PGSystemIdentifier = firstNonEmpty(profile.PGSystemIdentifier, server.PGSystemIdentifier)
@@ -409,15 +458,76 @@ func (uc *UseCase) buildProtectionProfileWithVisited(ctx context.Context, instan
 		profile.RestoreDrillStatus = restoreDrillStatusFromTime(profile.LastRestoreDrillAt, now)
 	}
 
-	profile.ReplicaProtection = uc.protectionReplicaStatus(ctx, instance.ID, engine)
-	if profile.ReplicaProtection != nil {
-		profile.ReplicaProtectionStatus = profile.ReplicaProtection.ProtectionStatus
-		profile.ReplicaProtectionText = profile.ReplicaProtection.ProtectionStatusText
-	}
-
 	uc.applyProtectionReplicaResponsibility(ctx, profile, visited)
+	uc.applyProtectionRuntimePosture(ctx, profile, instance, now)
 	profile.applyProtectionAssessment(now)
+	profile.ChainSummary = buildProtectionChainSummary(profile)
 	return profile
+}
+
+func buildProtectionChainSummary(profile *DatabaseProtectionProfileVO) *DatabaseProtectionChainSummaryVO {
+	if profile == nil {
+		return nil
+	}
+	engine := normalizeDBType(profile.Engine)
+	summary := &DatabaseProtectionChainSummaryVO{
+		Strategy:              profile.ProtectionMode,
+		StrategyText:          ProtectionModeText(profile.ProtectionMode),
+		BackupLabel:           "Full",
+		LogLabel:              "日志",
+		ShowIncremental:       false,
+		ShowSynthetic:         false,
+		LatestBaseAt:          profile.LastFullAt,
+		LatestIncrementalAt:   "",
+		LatestSyntheticAt:     "",
+		LatestLogAt:           profile.LastLogArchiveAt,
+		BackupChainStatus:     profile.BackupChainStatus,
+		BackupChainStatusText: firstNonEmpty(profile.BackupChainStatusText, BackupChainStatusText(profile.BackupChainStatus)),
+		LogChainStatus:        profile.LogChainStatus,
+		LogChainStatusText:    firstNonEmpty(profile.LogChainStatusText, LogChainStatusText(profile.LogChainStatus)),
+	}
+	if profile.LatestLogArchive != nil {
+		summary.LatestLogName = profile.LatestLogArchive.FileName
+	}
+	if profile.LogArchiveStream != nil {
+		summary.LogResourceType = "log_archive_stream"
+		summary.LogResourceID = profile.LogArchiveStream.ID
+	}
+	switch engine {
+	case DBTypePostgreSQL:
+		summary.BackupLabel = "Base Backup"
+		summary.LogLabel = "WAL"
+		summary.TimelineID = profile.TimelineID
+		summary.WALGapCount = profile.WALGapCount
+		if profile.BarmanServer != nil {
+			summary.BackupResourceType = "barman_server"
+			summary.BackupResourceID = profile.BarmanServer.ID
+			summary.BarmanServerName = firstNonEmpty(profile.BarmanServer.BarmanServerName, profile.BarmanServer.Name)
+			summary.BarmanStatus = profile.BarmanServer.Status
+			summary.BarmanStatusText = firstNonEmpty(profile.BarmanServer.StatusText, BarmanServerStatusText(profile.BarmanServer.Status))
+		}
+	case DBTypeMySQL, DBTypeMariaDB:
+		if engine == DBTypeMariaDB {
+			summary.StrategyText = firstNonEmpty(summary.StrategyText, "MariaDB 物理 PITR")
+		}
+		summary.LogLabel = "binlog"
+		summary.ShowIncremental = true
+		summary.ShowSynthetic = true
+		summary.LatestIncrementalAt = profile.LastIncrementalAt
+		summary.LatestSyntheticAt = profile.LastSyntheticAt
+		if profile.BackupPolicy != nil {
+			summary.BackupResourceType = "backup_policy"
+			summary.BackupResourceID = profile.BackupPolicy.ID
+		}
+	default:
+		if profile.BackupPolicy == nil && profile.BarmanServer == nil && profile.LatestBackupRecord == nil && profile.LogArchiveStream == nil {
+			return nil
+		}
+	}
+	if summary.Strategy == "" && summary.BackupResourceType == "" && summary.LogResourceType == "" {
+		return nil
+	}
+	return summary
 }
 
 func (uc *UseCase) applyProtectionReplicaResponsibility(ctx context.Context, profile *DatabaseProtectionProfileVO, visited map[uint]bool) {
@@ -506,7 +616,7 @@ func (uc *UseCase) applyInheritedProtectionSummary(ctx context.Context, profile 
 		return
 	}
 	profile.InheritedProtectionMode = primaryProfile.ProtectionMode
-	profile.InheritedProtectionLevel = primaryProfile.ProtectionLevel
+	profile.InheritedProtectionLevel = canonicalProtectionLevel(primaryProfile.ProtectionLevel)
 	profile.InheritedProtectionRiskLevel = primaryProfile.RiskLevel
 	if primaryProfile.ProtectionLevel != "" && primaryProfile.ProtectionLevel != DatabaseProtectionLevelNone {
 		profile.InheritedProtection = true
@@ -523,6 +633,93 @@ func (uc *UseCase) applyInheritedProtectionSummary(ctx context.Context, profile 
 		profile.LogChainStatus = firstNonEmpty(profile.LogChainStatus, primaryProfile.LogChainStatus)
 		profile.LogChainStatusText = firstNonEmpty(profile.LogChainStatusText, primaryProfile.LogChainStatusText)
 	}
+}
+
+func (uc *UseCase) applyProtectionRuntimePosture(ctx context.Context, profile *DatabaseProtectionProfileVO, instance *DatabaseInstance, now time.Time) {
+	if uc == nil || profile == nil || instance == nil {
+		return
+	}
+	if !isPITRProtectionMode(profile.ProtectionMode) || profile.BackupRequirement == DatabaseProtectionBackupRequirementInherited {
+		profile.RuntimeStatus = ""
+		profile.RuntimeStatusText = ""
+		return
+	}
+	profile.RuntimeStatus = DatabaseRestoreRuntimeMatchWarning
+	profile.RuntimeManifestStatus = DatabaseBackupStatusPending
+	profile.RuntimeMatchStatus = DatabaseRestoreRuntimeMatchWarning
+	profile.RuntimeRiskMessages = nil
+	if uc.instanceRuntimeManifestRepo == nil {
+		profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, "恢复运行时画像仓库未配置，无法提前验证恢复容器能力")
+		profile.RuntimeStatusText = ProtectionRuntimeStatusText(profile.RuntimeStatus)
+		profile.RuntimeMatchStatusText = ProtectionRuntimeStatusText(profile.RuntimeMatchStatus)
+		return
+	}
+	item, manifest := uc.cachedOrSyntheticRuntimeManifest(ctx, instance)
+	recommended := recommendRestoreRuntimeConfigFromManifest(manifest)
+	profile.RuntimeRecommendedImage = recommended.ContainerImage
+	if item == nil || item.ID == 0 || strings.TrimSpace(item.ManifestJSON) == "" || strings.TrimSpace(manifest.Version) == "" {
+		profile.RuntimeStatus = DatabaseProtectionReadinessPending
+		profile.RuntimeManifestStatus = DatabaseBackupStatusPending
+		profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, "尚未采集源库恢复运行时画像，无法提前验证镜像、插件和启动参数")
+		profile.RuntimeStatusText = ProtectionRuntimeStatusText(profile.RuntimeStatus)
+		profile.RuntimeMatchStatusText = ProtectionRuntimeStatusText(profile.RuntimeMatchStatus)
+		return
+	}
+	profile.RuntimeManifestStatus = item.Status
+	profile.RuntimeManifestAt = formatTime(item.LastProbeAt)
+	if item.Status == DatabaseBackupStatusFailed {
+		profile.RuntimeStatus = DatabaseRestoreRuntimeMatchFailed
+		profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, firstNonEmpty(item.LastError, "最近一次源库运行时画像采集失败"))
+		profile.RuntimeStatusText = ProtectionRuntimeStatusText(profile.RuntimeStatus)
+		profile.RuntimeMatchStatusText = ProtectionRuntimeStatusText(profile.RuntimeMatchStatus)
+		return
+	}
+	stale := false
+	if item.LastProbeAt == nil {
+		stale = true
+	} else if now.Sub(*item.LastProbeAt) > time.Duration(protectionRestoreDrillFreshDays)*24*time.Hour {
+		stale = true
+	}
+	cfg := recommended
+	if strings.TrimSpace(cfg.ContainerImage) == "" {
+		cfg = defaultRestoreRuntimeConfig(profile.Engine, instance, "")
+	}
+	capability := restoreRuntimeCapabilityFromConfig(profile.Engine, cfg)
+	match := matchRestoreRuntime(manifest, capability)
+	profile.RuntimeMatchStatus = match.Status
+	switch match.Status {
+	case DatabaseRestoreRuntimeMatchFailed:
+		profile.RuntimeStatus = DatabaseRestoreRuntimeMatchFailed
+		for _, check := range match.Checks {
+			if check.Blocking {
+				profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, check.Message)
+			}
+		}
+	case DatabaseRestoreRuntimeMatchWarning:
+		profile.RuntimeStatus = DatabaseRestoreRuntimeMatchWarning
+		for _, check := range match.Checks {
+			if check.Status == DatabaseRestoreRuntimeMatchWarning {
+				profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, check.Message)
+			}
+		}
+	default:
+		profile.RuntimeStatus = DatabaseRestoreRuntimeMatchPassed
+	}
+	if stale {
+		if profile.RuntimeStatus == DatabaseRestoreRuntimeMatchPassed {
+			profile.RuntimeStatus = DatabaseRestoreRuntimeMatchWarning
+		}
+		profile.RuntimeRiskMessages = append(profile.RuntimeRiskMessages, "源库恢复运行时画像已超过 30 天，建议重新采集后再执行恢复演练")
+	}
+	if profile.LatestRestoreJob != nil && strings.TrimSpace(profile.LatestRestoreJob.RuntimeMatchJSON) != "" {
+		latestMatch := parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](profile.LatestRestoreJob.RuntimeMatchJSON)
+		if latestMatch.Status == DatabaseRestoreRuntimeMatchPassed && profile.RuntimeStatus == DatabaseRestoreRuntimeMatchPassed {
+			profile.RuntimeRiskMessages = nil
+		}
+	}
+	profile.RuntimeRiskMessages = uniqueStrings(profile.RuntimeRiskMessages)
+	profile.RuntimeStatusText = ProtectionRuntimeStatusText(profile.RuntimeStatus)
+	profile.RuntimeMatchStatusText = ProtectionRuntimeStatusText(profile.RuntimeMatchStatus)
 }
 
 func (profile *DatabaseProtectionProfileVO) applyProtectionAssessment(now time.Time) {
@@ -687,6 +884,26 @@ func (profile *DatabaseProtectionProfileVO) applyProtectionAssessment(now time.T
 		}
 	}
 	if pitrCandidate {
+		switch profile.RuntimeStatus {
+		case DatabaseRestoreRuntimeMatchFailed:
+			high = true
+			for _, message := range profile.RuntimeRiskMessages {
+				risks = append(risks, message)
+			}
+			if len(profile.RuntimeRiskMessages) == 0 {
+				risks = append(risks, "恢复运行时与源库版本、插件或启动参数不匹配")
+			}
+			actions = append(actions, protectionAction(DatabaseQueryRiskHigh, "configure_runtime_profile", "采集运行时画像并绑定匹配的恢复 Runtime Profile", true))
+		case DatabaseRestoreRuntimeMatchWarning, DatabaseProtectionReadinessPending:
+			medium = true
+			for _, message := range profile.RuntimeRiskMessages {
+				risks = append(risks, message)
+			}
+			if len(profile.RuntimeRiskMessages) == 0 {
+				risks = append(risks, "恢复运行时尚未完成能力匹配验证")
+			}
+			actions = append(actions, protectionAction(DatabaseQueryRiskMedium, "probe_runtime_manifest", "采集源库运行时画像并预览恢复镜像匹配", false))
+		}
 		switch profile.RestoreDrillStatus {
 		case DatabaseRestoreDrillStatusFailed:
 			high = true
@@ -702,11 +919,6 @@ func (profile *DatabaseProtectionProfileVO) applyProtectionAssessment(now time.T
 			actions = append(actions, protectionAction(DatabaseQueryRiskMedium, "run_restore_drill", "刷新恢复演练 proof", false))
 		}
 	}
-	if !inheritedBackup && profile.ReplicaProtection != nil && profile.ReplicaProtection.ProtectionStatus != DatabaseReplicaProtectionProtected {
-		medium = true
-		risks = append(risks, "延迟副本保护窗口不可用或降级")
-	}
-
 	profile.RiskMessages = uniqueStrings(risks)
 	profile.RecommendedActions = dedupeProtectionActions(actions)
 	if critical {
@@ -728,6 +940,8 @@ func (profile *DatabaseProtectionProfileVO) applyProtectionAssessment(now time.T
 	profile.HealthStatusText = ProtectionHealthStatusText(profile.HealthStatus)
 	profile.RiskLevelText = RiskLevelText(profile.RiskLevel)
 	profile.RestoreDrillStatusText = RestoreDrillStatusText(profile.RestoreDrillStatus)
+	profile.RuntimeStatusText = ProtectionRuntimeStatusText(profile.RuntimeStatus)
+	profile.RuntimeMatchStatusText = ProtectionRuntimeStatusText(profile.RuntimeMatchStatus)
 	profile.BackupChainStatusText = BackupChainStatusText(profile.BackupChainStatus)
 	profile.LogChainStatusText = LogChainStatusText(profile.LogChainStatus)
 	if profile.RunnerStatusText == "" {
@@ -755,7 +969,7 @@ func (profile *DatabaseProtectionProfileVO) deriveProtectionLevel() string {
 		return DatabaseProtectionLevelNone
 	}
 	if profile.BackupRequirement == DatabaseProtectionBackupRequirementInherited && profile.InheritedProtection {
-		return firstNonEmpty(profile.InheritedProtectionLevel, DatabaseProtectionLevelBackupOnly)
+		return canonicalProtectionLevel(firstNonEmpty(profile.InheritedProtectionLevel, DatabaseProtectionLevelBackupOnly))
 	}
 	if profile.BackupPolicy == nil && profile.LogicalTask == nil && profile.LatestBackupRecord == nil {
 		return DatabaseProtectionLevelNone
@@ -780,9 +994,6 @@ func (profile *DatabaseProtectionProfileVO) deriveProtectionLevel() string {
 		return DatabaseProtectionLevelBackupOnly
 	}
 	if profile.RestoreDrillStatus == DatabaseRestoreDrillStatusSuccess {
-		if profile.ReplicaProtection != nil && profile.ReplicaProtection.ProtectionStatus == DatabaseReplicaProtectionProtected {
-			return DatabaseProtectionLevelHAAndPITRVerified
-		}
 		return DatabaseProtectionLevelPITRVerified
 	}
 	return DatabaseProtectionLevelPITRCapable
@@ -969,17 +1180,6 @@ func (uc *UseCase) latestRestoreJob(ctx context.Context, instanceID uint) *Datab
 	return uc.toRestoreJobVO(job, sourceName, "", "", runnerName)
 }
 
-func (uc *UseCase) protectionReplicaStatus(ctx context.Context, instanceID uint, engine string) *DatabaseReplicaProtectionVO {
-	if uc == nil || instanceID == 0 || !isReplicaGovernanceEngine(engine) {
-		return nil
-	}
-	list, _, err := uc.ListReplicaProtections(ctx, &DatabaseReplicaProtectionListRequest{Page: 1, PageSize: 1, InstanceID: instanceID})
-	if err != nil || len(list) == 0 {
-		return nil
-	}
-	return list[0]
-}
-
 func (uc *UseCase) selectProtectionBarmanServer(ctx context.Context, instanceID uint, latestRecord *DatabaseBackupRecordVO) *DatabaseBarmanServer {
 	if uc == nil || uc.barmanServerRepo == nil || instanceID == 0 {
 		return nil
@@ -1047,7 +1247,7 @@ func (uc *UseCase) postgresProtectionWALStatus(ctx context.Context, instanceID u
 	expectedTimeline := ""
 	expectedSystemID := ""
 	if latestRecord != nil {
-		expectedTimeline = latestRecord.TimelineID
+		expectedTimeline = pgwal.NormalizeTimelineID(latestRecord.TimelineID)
 		expectedSystemID = latestRecord.PGSystemIdentifier
 	}
 	if serverVO != nil {
@@ -1064,7 +1264,7 @@ func (uc *UseCase) postgresProtectionWALStatus(ctx context.Context, instanceID u
 		if expectedSystemID != "" && item.PGSystemIdentifier != "" && item.PGSystemIdentifier != expectedSystemID {
 			return DatabaseLogChainStatusSystemIdentifierMismatch, gaps + 1, false
 		}
-		if expectedTimeline != "" && item.TimelineID != "" && item.TimelineID != expectedTimeline && !strings.Contains(strings.ToUpper(item.FileName), ".HISTORY") {
+		if expectedTimeline != "" && item.TimelineID != "" && pgwal.NormalizeTimelineID(item.TimelineID) != expectedTimeline && !strings.Contains(strings.ToUpper(item.FileName), ".HISTORY") {
 			timelineMismatch = true
 		}
 		if item.Status == DatabaseLogArchiveStatusMissing || item.Status == DatabaseLogArchiveStatusChecksumFailed {
@@ -1130,6 +1330,9 @@ func profileInstanceMatches(instance *DatabaseInstance, req *DatabaseProtectionP
 	if instance == nil || req == nil {
 		return true
 	}
+	if instance.Status != DatabaseInstanceStatusEnabled {
+		return false
+	}
 	if req.Engine != "" && normalizeDBType(instance.DBType) != req.Engine {
 		return false
 	}
@@ -1150,7 +1353,7 @@ func profileMatchesRequest(profile *DatabaseProtectionProfileVO, req *DatabasePr
 	if req.ProtectionMode != "" && profile.ProtectionMode != req.ProtectionMode {
 		return false
 	}
-	if req.ProtectionLevel != "" && profile.ProtectionLevel != req.ProtectionLevel {
+	if req.ProtectionLevel != "" && canonicalProtectionLevel(profile.ProtectionLevel) != canonicalProtectionLevel(req.ProtectionLevel) {
 		return false
 	}
 	if req.RiskLevel != "" && profile.RiskLevel != req.RiskLevel {
@@ -1338,7 +1541,8 @@ func latestBackupRecordTime(record *DatabaseBackupRecord, level string) string {
 	if record == nil || normalizeBackupLevel(record.BackupLevel) != level {
 		return ""
 	}
-	return firstNonEmpty(formatTime(record.FinishedAt), formatTime(record.StartedAt))
+	createdAt := record.CreatedAt
+	return firstNonEmpty(formatTime(record.FinishedAt), formatTime(record.StartedAt), formatTime(&createdAt))
 }
 
 func restoreDrillStatusForJob(job *DatabaseRestoreJobVO, now time.Time) string {
@@ -1429,6 +1633,14 @@ func protectionLevelRank(value string) int {
 	}
 }
 
+func canonicalProtectionLevel(value string) string {
+	value = strings.TrimSpace(value)
+	if value == DatabaseProtectionLevelHAAndPITRVerified {
+		return DatabaseProtectionLevelPITRVerified
+	}
+	return value
+}
+
 func ProtectionModeText(value string) string {
 	switch value {
 	case DatabaseProtectionModeInherited:
@@ -1515,6 +1727,21 @@ func ProtectionHealthStatusText(value string) string {
 		return "严重"
 	default:
 		return "未知"
+	}
+}
+
+func ProtectionRuntimeStatusText(value string) string {
+	switch strings.TrimSpace(value) {
+	case DatabaseRestoreRuntimeMatchPassed:
+		return "运行时匹配"
+	case DatabaseRestoreRuntimeMatchWarning:
+		return "运行时待验证"
+	case DatabaseRestoreRuntimeMatchFailed:
+		return "运行时不匹配"
+	case DatabaseProtectionReadinessPending:
+		return "等待采集"
+	default:
+		return "-"
 	}
 }
 

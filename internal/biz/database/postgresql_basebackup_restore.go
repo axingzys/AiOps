@@ -35,6 +35,7 @@ type pgBaseBackupRestoreScriptInput struct {
 	StartInstance       bool
 	ValidationChecks    []restoreValidationCheck
 	CleanupOnFailure    bool
+	RuntimeConfig       DatabaseRestoreRuntimeConfig
 }
 
 type pgBaseBackupRestoreRunnerResult struct {
@@ -153,6 +154,10 @@ func (uc *UseCase) runPostgreSQLPgBaseBackupRestorePlan(ctx context.Context, pla
 		expiresHours = maxRestoreJobExpiresHours
 	}
 	expiresAt := time.Now().Add(time.Duration(expiresHours) * time.Hour)
+	runtimeConfig, runtimeProfileID, runtimeMatch, err := uc.resolveRestoreRuntimeForRun(ctx, source, req)
+	if err != nil {
+		return nil, err
+	}
 	workRoot := firstNonEmpty(host.StorageMountPath, host.WorkDir, defaultRunnerWorkDir)
 	strategy := "pg_basebackup_restore_directory"
 	if startInstance {
@@ -174,6 +179,9 @@ func (uc *UseCase) runPostgreSQLPgBaseBackupRestorePlan(ctx context.Context, pla
 		WorkDir:            filepath.Join(workRoot, "restore", fmt.Sprintf("job-%d", time.Now().UnixNano())),
 		PreparedDatadir:    "",
 		LogPath:            "",
+		RuntimeProfileID:   runtimeProfileID,
+		RuntimeConfigJSON:  restoreRuntimeConfigJSON(runtimeConfig),
+		RuntimeMatchJSON:   restoreRuntimeMatchJSON(runtimeMatch),
 		ExpiresAt:          &expiresAt,
 		CleanupStatus:      "pending",
 		OperatorID:         operator.ID,
@@ -188,7 +196,7 @@ func (uc *UseCase) runPostgreSQLPgBaseBackupRestorePlan(ctx context.Context, pla
 	job.LogPath = filepath.Join(job.WorkDir, "restore.log")
 	if startInstance {
 		job.ContainerName = fmt.Sprintf("opshub-pgbase-restore-%d", job.ID)
-		job.ContainerImage = defaultPostgreSQLRestoreContainerImage(source, req.ContainerImage)
+		job.ContainerImage = runtimeConfig.ContainerImage
 		job.ListenHost = "127.0.0.1"
 		job.ListenPort = normalizeRestoreListenPort(req.ListenPort)
 	}
@@ -474,6 +482,15 @@ func buildPgBaseBackupRestoreScript(input pgBaseBackupRestoreScriptInput) (strin
 		return "", fmt.Errorf("恢复目标不能为空")
 	}
 	targetAction := normalizeBarmanRestoreTargetAction(input.TargetAction)
+	runtimeInput := input.RuntimeConfig
+	if strings.TrimSpace(runtimeInput.ContainerImage) == "" {
+		runtimeInput.ContainerImage = input.ContainerImage
+	}
+	runtimeConfig, err := normalizeRestoreRuntimeConfig(DBTypePostgreSQL, &runtimeInput)
+	if err != nil {
+		return "", err
+	}
+	input.ContainerImage = runtimeConfig.ContainerImage
 	if input.StartInstance {
 		if strings.TrimSpace(input.ContainerName) == "" || !isSafeRestoreContainerName(input.ContainerName) {
 			return "", fmt.Errorf("隔离 PostgreSQL 容器名称不合法")
@@ -507,6 +524,8 @@ func buildPgBaseBackupRestoreScript(input pgBaseBackupRestoreScriptInput) (strin
 		"CONTAINER_NAME=" + shellSingleQuote(input.ContainerName),
 		"CONTAINER_IMAGE=" + shellSingleQuote(input.ContainerImage),
 		fmt.Sprintf("LISTEN_PORT=%d", input.ListenPort),
+		"RESTORE_DATADIR_MOUNT=" + shellSingleQuote(runtimeConfig.DataDirMountPath),
+		fmt.Sprintf("RESTORE_CONTAINER_PORT=%d", runtimeConfig.ListenContainerPort),
 		"PGDATABASE_NAME=" + shellSingleQuote(input.DatabaseName),
 		"PGUSER_NAME=" + shellSingleQuote(input.DBUsername),
 		"PGPASSWORD_VALUE=" + shellSingleQuote(input.DBPassword),
@@ -631,7 +650,7 @@ func buildPgBaseBackupRestoreScript(input pgBaseBackupRestoreScriptInput) (strin
 		`  "$DOCKER_BIN" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true`,
 		`  chmod -R a+rX "$WAL_DIR" >> "$LOG_FILE" 2>&1 || true`,
 		`  chown -R 999:999 "$PGDATA_DIR" >> "$LOG_FILE" 2>&1 || true`,
-		`  "$DOCKER_BIN" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:5432" -v "$PGDATA_DIR:/var/lib/postgresql/data" -v "$WAL_DIR:$WAL_DIR:ro" "$CONTAINER_IMAGE" -c listen_addresses='*' -c port=5432 >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_postgres" "docker run failed"`,
+		`  "$DOCKER_BIN" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT" -v "$PGDATA_DIR:$RESTORE_DATADIR_MOUNT" -v "$WAL_DIR:$WAL_DIR:ro"`+restoreRuntimeDockerEnvArgs(runtimeConfig)+restoreRuntimeDockerVolumeArgs(runtimeConfig)+` "$CONTAINER_IMAGE" -c listen_addresses='*' -c port="$RESTORE_CONTAINER_PORT"`+restoreRuntimeCommandArgs(runtimeConfig)+` >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_postgres" "docker run failed"`,
 		`  ready=0; for i in $(seq 1 120); do running="$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)"; if [ "$running" = "false" ]; then "$DOCKER_BIN" logs "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; fail_step "start_isolated_postgres" "isolated postgres exited before ready"; fi; if PGPASSWORD="$PGPASSWORD_VALUE" "$PSQL_BIN" -h 127.0.0.1 -p "$LISTEN_PORT" -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -At -v ON_ERROR_STOP=1 -c "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi; sleep 2; done`,
 		`  if [ "$ready" != "1" ]; then "$DOCKER_BIN" logs "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; fail_step "start_isolated_postgres" "isolated postgres not ready"; fi`,
 		`  recovery_summary="$(PGPASSWORD="$PGPASSWORD_VALUE" "$PSQL_BIN" -h 127.0.0.1 -p "$LISTEN_PORT" -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -At -F '|' -c "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp()" 2>/dev/null || true)"`,
@@ -757,6 +776,9 @@ func buildPgBaseBackupRestoreProofJSON(plan *DatabaseRestorePlan, job *DatabaseR
 		"preparedDatadir":         result.PreparedDatadir,
 		"containerName":           result.ContainerName,
 		"containerImage":          result.ContainerImage,
+		"runtimeProfileId":        job.RuntimeProfileID,
+		"runtimeConfig":           parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":            parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":              result.ListenHost,
 		"listenPort":              result.ListenPort,
 		"logPath":                 result.LogPath,
@@ -816,6 +838,9 @@ func pgBaseBackupRestoreRequestJSON(plan *DatabaseRestorePlan, job *DatabaseRest
 		"destinationDir":          job.PreparedDatadir,
 		"containerName":           job.ContainerName,
 		"containerImage":          job.ContainerImage,
+		"runtimeProfileId":        job.RuntimeProfileID,
+		"runtimeConfig":           parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":            parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":              job.ListenHost,
 		"listenPort":              job.ListenPort,
 		"targetType":              job.RestoreTargetType,

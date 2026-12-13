@@ -1,674 +1,510 @@
 <template>
-  <div class="dashboard">
-    <!-- 顶部统计卡片 -->
-    <el-row :gutter="20" class="stats-row">
-      <el-col :span="6" v-for="(stat, index) in topStats" :key="index">
-        <el-card class="stat-card" shadow="hover">
-          <div class="stat-content">
-            <div class="stat-icon" :style="{ backgroundColor: stat.color }">
-              <el-icon :size="32" :color="'#fff'">
-                <component :is="stat.icon" />
-              </el-icon>
-            </div>
-            <div class="stat-info">
-              <div class="stat-value">{{ stat.value }}</div>
-              <div class="stat-label">{{ stat.label }}</div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
+  <div
+    class="holo-deck"
+    :class="`theme-${theme}`"
+    data-testid="holo-dashboard-deck"
+  >
+    <div class="holo-ambient-mesh" aria-hidden="true" />
 
-    <!-- 图表展示区域 -->
-    <el-row :gutter="20" class="chart-row">
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span class="card-title">主机状态分布</span>
-              <el-button type="primary" link size="small" @click="$router.push('/asset/hosts')">查看全部</el-button>
-            </div>
-          </template>
-          <div ref="hostStatusChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
+    <div class="holo-deck-inner">
+      <!-- 第一层：全宽紧凑神经元指挥舱顶栏 + AI 极光排障指令框 + 四格脉冲反应堆 -->
+      <HolographicHeroCanvas
+        :theme="theme"
+        :display-user="displayUser"
+        :role-label="roleLabel"
+        :account-security="summary?.accountSecurity"
+        :pulse="pulse"
+        :governance-count="mergedGovernance.length"
+        :can-enter-monitor-overview="canEnterMonitorOverview"
+        :refreshing="refreshing"
+        @ask-ai="handleAskAi"
+        @open-palette="paletteVisible = true"
+        @toggle-theme="handleToggleTheme"
+        @refresh="loadDashboard(true)"
+        @navigate="handleNavigate"
+      />
 
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span class="card-title">K8s集群资源概览</span>
-              <el-button type="primary" link size="small" @click="$router.push('/kubernetes/clusters')">查看全部</el-button>
-            </div>
-          </template>
-          <div ref="k8sResourceChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
-    </el-row>
+      <!-- 第二层：100% 全宽 5 域基础设施与云原生聚光灯微倾角全景矩阵 -->
+      <PanoramicAssetMatrix
+        :domains="summary?.domains"
+        @navigate="handleNavigate"
+      />
 
-    <el-row :gutter="20" class="chart-row">
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span class="card-title">操作趋势（最近7天）</span>
-              <el-button type="primary" link size="small" @click="$router.push('/audit/operation-logs')">查看全部</el-button>
-            </div>
-          </template>
-          <div ref="operationTrendChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
+      <!-- 第三层：全宽零截断磁吸快捷启动横坞 -->
+      <MagneticLaunchpadAndFootprints
+        :items="quickLaunchItems"
+        @navigate="handleNavigate"
+        @toggle-pin="handleTogglePin"
+        @open-palette="paletteVisible = true"
+      />
 
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span class="card-title">告警统计</span>
-              <el-button type="primary" link size="small" @click="$router.push('/monitor/alert-logs')">查看全部</el-button>
-            </div>
-          </template>
-          <div ref="alertStatsChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
-    </el-row>
+      <!-- 第四层：等高锁定三栏核心作战舱（待办风险治理 | 近7日双轴霓虹脉搏 | 工作续接与人工变更流） -->
+      <div
+        class="holo-bento-grid"
+        :class="{ 'is-two-col': !summary?.activityPulse?.authorized }"
+      >
+        <GovernanceRadarInbox
+          :items="mergedGovernance"
+          @jump="handleGovernanceJump"
+          @diagnose="handleGovernanceDiagnose"
+        />
 
-    <!-- 快速入口 -->
-    <el-row :gutter="20" class="quick-access-row">
-      <el-col :span="24">
-        <el-card class="quick-access-card" shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span class="card-title">快速入口</span>
-            </div>
-          </template>
-          <div class="quick-access-grid">
-            <div class="quick-item" @click="$router.push('/asset/hosts')">
-              <el-icon :size="32" color="#409EFF"><OfficeBuilding /></el-icon>
-              <span>主机管理</span>
-            </div>
-            <div class="quick-item" @click="$router.push('/kubernetes/clusters')">
-              <el-icon :size="32" color="#67C23A"><Connection /></el-icon>
-              <span>K8s集群</span>
-            </div>
-            <div class="quick-item" @click="$router.push('/audit/operation-logs')">
-              <el-icon :size="32" color="#E6A23C"><Document /></el-icon>
-              <span>操作日志</span>
-            </div>
-            <div class="quick-item" @click="$router.push('/monitor/alert-logs')">
-              <el-icon :size="32" color="#F56C6C"><Warning /></el-icon>
-              <span>告警日志</span>
-            </div>
-            <div class="quick-item" @click="$router.push('/asset/credentials')">
-              <el-icon :size="32" color="#909399"><Key /></el-icon>
-              <span>凭据管理</span>
-            </div>
-            <div class="quick-item" @click="$router.push('/asset/cloud-accounts')">
-              <el-icon :size="32" color="#606266"><Cloudy /></el-icon>
-              <span>云账号</span>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
+        <ActivityPulseAndTimeline
+          :pulse="summary?.activityPulse"
+          :footprints="summary?.recentFootprints ?? []"
+          :theme="theme"
+          @navigate="handleNavigate"
+          @reconnect-ssh="handleReconnectSsh"
+        />
+      </div>
+    </div>
+
+    <!-- Ctrl+K / ⌘K 全息毛玻璃快捷指令面板 -->
+    <HolographicCommandPalette
+      :visible="paletteVisible"
+      :items="quickLaunchItems"
+      :theme="theme"
+      @close="paletteVisible = false"
+      @navigate="handleNavigate"
+      @ask-ai="handleAskAi"
+      @toggle-theme="handleToggleTheme"
+      @refresh="loadDashboard(true)"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, nextTick, markRaw } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
-  OfficeBuilding,
-  Connection,
-  Document,
-  Warning,
-  Key,
-  Cloudy
-} from '@element-plus/icons-vue'
-import { getHostList } from '@/api/host'
-import { getClusterList } from '@/api/kubernetes'
-import { getOperationLogList } from '@/api/audit'
-import { getAlertLogs } from '@/api/alert-config'
-import * as echarts from 'echarts'
+  getDashboardSummary,
+  type DashboardFootprintItem,
+  type DashboardGovernanceItem,
+  type DashboardSummaryResponse
+} from '@/api/dashboard'
+import {
+  getMonitorOverviewPulse,
+  type MonitorOverviewPulseResult
+} from '@/api/monitorOverview'
+import { useUserStore } from '@/stores/user'
+import { usePermissionStore } from '@/stores/permission'
+import {
+  launchHostWebSSH,
+  openAIOpsDiagnosis,
+  openAIOpsInvestigationChat
+} from '@/stores/aiopsDrawer'
+import HolographicHeroCanvas from './dashboard/HolographicHeroCanvas.vue'
+import PanoramicAssetMatrix from './dashboard/PanoramicAssetMatrix.vue'
+import GovernanceRadarInbox from './dashboard/GovernanceRadarInbox.vue'
+import MagneticLaunchpadAndFootprints from './dashboard/MagneticLaunchpadAndFootprints.vue'
+import ActivityPulseAndTimeline from './dashboard/ActivityPulseAndTimeline.vue'
+import HolographicCommandPalette from './dashboard/HolographicCommandPalette.vue'
+import {
+  mergeGovernanceInbox,
+  resolveQuickLaunchItems,
+  type DashboardThemeMode
+} from './dashboard/dashboardModel'
 
-// 顶部统计数据
-const topStats = ref([
-  {
-    label: '主机总数',
-    value: '0',
-    icon: markRaw(OfficeBuilding),
-    color: '#409EFF'
-  },
-  {
-    label: 'K8s集群',
-    value: '0',
-    icon: markRaw(Connection),
-    color: '#67C23A'
-  },
-  {
-    label: '今日操作',
-    value: '0',
-    icon: markRaw(Document),
-    color: '#E6A23C'
-  },
-  {
-    label: '活跃告警',
-    value: '0',
-    icon: markRaw(Warning),
-    color: '#F56C6C'
-  }
-])
+defineOptions({ name: 'Dashboard' })
 
-// 图表DOM引用
-const hostStatusChart = ref<HTMLElement>()
-const k8sResourceChart = ref<HTMLElement>()
-const operationTrendChart = ref<HTMLElement>()
-const alertStatsChart = ref<HTMLElement>()
+const THEME_STORAGE_KEY = 'opshub:dashboard:theme'
+const PINNED_STORAGE_KEY = 'opshub:dashboard:pinned-launch'
+const DEFAULT_PINNED_KEYS = ['connections', 'monitor-overview', 'aiops', 'hosts']
+const POLL_INTERVAL_MS = 45_000
 
-// 数据存储
-const hosts = ref<any[]>([])
-const clusters = ref<any[]>([])
-const operationLogs = ref<any[]>([])
-const alertLogs = ref<any[]>([])
+const router = useRouter()
+const userStore = useUserStore()
+const permissionStore = usePermissionStore()
 
-// 获取主机列表
-const fetchHosts = async () => {
+function readStoredTheme(): DashboardThemeMode {
   try {
-    const res: any = await getHostList({ page: 1, pageSize: 100 })
-    if (res) {
-      if (res.list && Array.isArray(res.list)) {
-        hosts.value = res.list
-        topStats.value[0].value = String(res.total || res.list.length || 0)
-      } else if (Array.isArray(res)) {
-        hosts.value = res
-        topStats.value[0].value = String(res.length || 0)
+    const raw = localStorage.getItem(THEME_STORAGE_KEY)
+    if (raw === 'light' || raw === 'dark') return raw
+  } catch {
+    /* ignore storage failures */
+  }
+  return 'dark'
+}
+
+function readStoredPinnedKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(PINNED_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.every(k => typeof k === 'string')) {
+        return parsed
       }
     }
-    await nextTick()
-    renderHostStatusChart()
-  } catch (error) {
-    topStats.value[0].value = '0'
+  } catch {
+    /* ignore storage failures */
   }
+  return [...DEFAULT_PINNED_KEYS]
 }
 
-// 获取K8s集群列表
-const fetchClusters = async () => {
+const theme = ref<DashboardThemeMode>(readStoredTheme())
+const pinnedKeys = ref<string[]>(readStoredPinnedKeys())
+const summary = ref<DashboardSummaryResponse | null>(null)
+const pulse = ref<MonitorOverviewPulseResult | null>(null)
+const refreshing = ref(false)
+const paletteVisible = ref(false)
+
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let lastFetchAt = 0
+
+const displayUser = computed(() => {
+  const u = userStore.userInfo
+  return (u?.realName || u?.nickname || u?.username || '运维指挥官').trim()
+})
+
+const roleLabel = computed(() => {
+  const roles = userStore.userInfo?.roles
+  if (Array.isArray(roles) && roles.length > 0) {
+    const names = roles
+      .map((r: any) => (typeof r === 'string' ? r : r?.name || r?.code || ''))
+      .filter(Boolean)
+    if (names.length > 0) return names.slice(0, 2).join(' · ')
+  }
+  if (summary.value?.accountSecurity?.isPlatformAdmin) return '平台管理员'
+  return ''
+})
+
+const canEnterMonitorOverview = computed(() => {
+  return (
+    Boolean(pulse.value?.canViewOverview) ||
+    permissionStore.has('platform:administer') ||
+    permissionStore.allowsNavigation('/monitor/overview') ||
+    permissionStore.has('_monitor_monitor_overview')
+  )
+})
+
+const quickLaunchItems = computed(() => {
+  void permissionStore.navigationKey
+  return resolveQuickLaunchItems(
+    permissionStore,
+    pinnedKeys.value,
+    canEnterMonitorOverview.value
+  )
+})
+
+const mergedGovernance = computed(() =>
+  mergeGovernanceInbox(summary.value?.governance ?? [], pulse.value)
+)
+
+async function loadDashboard(isManual = false) {
+  if (refreshing.value && !isManual) return
+  refreshing.value = true
   try {
-    const res: any = await getClusterList()
-    if (res) {
-      if (res.list && Array.isArray(res.list)) {
-        clusters.value = res.list
-        topStats.value[1].value = String(res.total || res.list.length || 0)
-      } else if (Array.isArray(res)) {
-        clusters.value = res
-        topStats.value[1].value = String(res.length || 0)
-      }
+    if (!permissionStore.ready) {
+      await permissionStore.load().catch(() => false)
     }
-    await nextTick()
-    renderK8sResourceChart()
-  } catch (error) {
-    topStats.value[1].value = '0'
+    const [sumRes, pulseRes] = await Promise.allSettled([
+      getDashboardSummary(),
+      getMonitorOverviewPulse()
+    ])
+    if (sumRes.status === 'fulfilled' && sumRes.value) {
+      summary.value = sumRes.value
+    }
+    if (pulseRes.status === 'fulfilled' && pulseRes.value) {
+      pulse.value = pulseRes.value
+    }
+    lastFetchAt = Date.now()
+  } finally {
+    refreshing.value = false
   }
 }
 
-// 获取操作日志列表
-const fetchOperationLogs = async () => {
+function applyTheme(next: DashboardThemeMode) {
+  theme.value = next
   try {
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
+    localStorage.setItem(THEME_STORAGE_KEY, next)
+  } catch {
+    /* ignore storage failures */
+  }
+}
 
-    const res: any = await getOperationLogList({ page: 1, pageSize: 500 })
-    if (res) {
-      if (res.list && Array.isArray(res.list)) {
-        operationLogs.value = res.list
-        const todayCount = res.list.filter((log: any) => {
-          const logDate = new Date(log.createdAt)
-          return logDate >= today
-        }).length
-        topStats.value[2].value = String(todayCount)
-      } else if (Array.isArray(res)) {
-        operationLogs.value = res
-        const todayCount = res.filter((log: any) => {
-          const logDate = new Date(log.createdAt)
-          return logDate >= today
-        }).length
-        topStats.value[2].value = String(todayCount)
-      }
+function handleToggleTheme(event?: MouseEvent) {
+  const next: DashboardThemeMode = theme.value === 'dark' ? 'light' : 'dark'
+  const doc = document as Document & {
+    startViewTransition?: (cb: () => void) => {
+      ready: Promise<void>
+      finished: Promise<void>
     }
-    await nextTick()
-    renderOperationTrendChart()
-  } catch (error) {
-    topStats.value[2].value = '0'
   }
-}
+  const reduceMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
-// 获取告警日志列表
-const fetchAlertLogs = async () => {
-  try {
-    const res: any = await getAlertLogs({ page: 1, pageSize: 100 })
-    if (res) {
-      if (res.list && Array.isArray(res.list)) {
-        alertLogs.value = res.list
-        const activeCount = res.list.filter((log: any) => log.status === 'failed').length
-        topStats.value[3].value = String(activeCount)
-      } else if (Array.isArray(res)) {
-        alertLogs.value = res
-        const activeCount = res.filter((log: any) => log.status === 'failed').length
-        topStats.value[3].value = String(activeCount)
-      }
-    }
-    await nextTick()
-    renderAlertStatsChart()
-  } catch (error) {
-    topStats.value[3].value = '0'
-  }
-}
-
-// 渲染主机状态图表
-const renderHostStatusChart = () => {
-  if (!hostStatusChart.value) return
-
-  const chart = echarts.init(hostStatusChart.value)
-
-  const onlineCount = hosts.value.filter(h => h.status === 1).length
-  const offlineCount = hosts.value.filter(h => h.status !== 1).length
-
-  const option = {
-    tooltip: {
-      trigger: 'item',
-      formatter: '{b}: {c} ({d}%)'
-    },
-    legend: {
-      orient: 'vertical',
-      right: 10,
-      top: 'center'
-    },
-    series: [
-      {
-        name: '主机状态',
-        type: 'pie',
-        radius: ['40%', '70%'],
-        center: ['40%', '50%'],
-        avoidLabelOverlap: false,
-        itemStyle: {
-          borderRadius: 10,
-          borderColor: '#fff',
-          borderWidth: 2
-        },
-        label: {
-          show: false,
-          position: 'center'
-        },
-        emphasis: {
-          label: {
-            show: true,
-            fontSize: 20,
-            fontWeight: 'bold'
-          }
-        },
-        labelLine: {
-          show: false
-        },
-        data: [
-          { value: onlineCount, name: '在线', itemStyle: { color: '#67C23A' } },
-          { value: offlineCount, name: '离线', itemStyle: { color: '#909399' } }
-        ]
-      }
-    ]
+  if (!doc.startViewTransition || reduceMotion || typeof window === 'undefined') {
+    applyTheme(next)
+    return
   }
 
-  chart.setOption(option)
+  const x = event?.clientX ?? window.innerWidth - 64
+  const y = event?.clientY ?? 64
+  const endRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  )
 
-  // 响应式
-  window.addEventListener('resize', () => chart.resize())
-}
-
-// 渲染K8s资源图表
-const renderK8sResourceChart = () => {
-  if (!k8sResourceChart.value) return
-
-  const chart = echarts.init(k8sResourceChart.value)
-
-  const clusterNames = clusters.value.map(c => c.name || '未命名')
-  const nodeCounts = clusters.value.map(c => c.nodeCount || 0)
-  const podCounts = clusters.value.map(c => c.podCount || 0)
-
-  const option = {
-    tooltip: {
-      trigger: 'axis',
-      axisPointer: {
-        type: 'shadow'
-      }
-    },
-    legend: {
-      data: ['节点数', 'Pod数'],
-      top: 10
-    },
-    grid: {
-      left: '3%',
-      right: '4%',
-      bottom: '3%',
-      top: '15%',
-      containLabel: true
-    },
-    xAxis: {
-      type: 'category',
-      data: clusterNames.length > 0 ? clusterNames : ['暂无数据'],
-      axisLabel: {
-        interval: 0,
-        rotate: clusterNames.length > 3 ? 30 : 0
-      }
-    },
-    yAxis: {
-      type: 'value'
-    },
-    series: [
-      {
-        name: '节点数',
-        type: 'bar',
-        data: nodeCounts.length > 0 ? nodeCounts : [0],
-        itemStyle: { color: '#409EFF' },
-        barMaxWidth: 40
-      },
-      {
-        name: 'Pod数',
-        type: 'bar',
-        data: podCounts.length > 0 ? podCounts : [0],
-        itemStyle: { color: '#67C23A' },
-        barMaxWidth: 40
-      }
-    ]
-  }
-
-  chart.setOption(option)
-  window.addEventListener('resize', () => chart.resize())
-}
-
-// 渲染操作趋势图表
-const renderOperationTrendChart = () => {
-  if (!operationTrendChart.value) return
-
-  const chart = echarts.init(operationTrendChart.value)
-
-  // 统计最近7天的操作数
-  const today = new Date()
-  const dates: string[] = []
-  const counts: number[] = []
-
-  for (let i = 6; i >= 0; i--) {
-    const date = new Date(today)
-    date.setDate(date.getDate() - i)
-    const dateStr = `${date.getMonth() + 1}/${date.getDate()}`
-    dates.push(dateStr)
-
-    const count = operationLogs.value.filter((log: any) => {
-      const logDate = new Date(log.createdAt)
-      return logDate.toDateString() === date.toDateString()
-    }).length
-
-    counts.push(count)
-  }
-
-  const option = {
-    tooltip: {
-      trigger: 'axis'
-    },
-    grid: {
-      left: '3%',
-      right: '4%',
-      bottom: '3%',
-      top: '10%',
-      containLabel: true
-    },
-    xAxis: {
-      type: 'category',
-      boundaryGap: false,
-      data: dates
-    },
-    yAxis: {
-      type: 'value'
-    },
-    series: [
-      {
-        name: '操作次数',
-        type: 'line',
-        smooth: true,
-        data: counts,
-        areaStyle: {
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(230, 162, 60, 0.3)' },
-            { offset: 1, color: 'rgba(230, 162, 60, 0.05)' }
-          ])
-        },
-        itemStyle: { color: '#E6A23C' },
-        lineStyle: { width: 2 }
-      }
-    ]
-  }
-
-  chart.setOption(option)
-  window.addEventListener('resize', () => chart.resize())
-}
-
-// 渲染告警统计图表
-const renderAlertStatsChart = () => {
-  if (!alertStatsChart.value) return
-
-  const chart = echarts.init(alertStatsChart.value)
-
-  const successCount = alertLogs.value.filter((log: any) => log.status === 'success').length
-  const failedCount = alertLogs.value.filter((log: any) => log.status === 'failed').length
-
-  // 按告警类型统计
-  const typeMap = new Map<string, number>()
-  alertLogs.value.forEach((log: any) => {
-    const type = log.alertType || '未知'
-    typeMap.set(type, (typeMap.get(type) || 0) + 1)
+  document.documentElement.classList.add('holo-theme-switching')
+  const transition = doc.startViewTransition(() => {
+    applyTheme(next)
   })
 
-  const typeData = Array.from(typeMap.entries())
-    .map(([name, value]) => ({ name, value }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 5)
-
-  const option = {
-    tooltip: {
-      trigger: 'item',
-      formatter: '{b}: {c} ({d}%)'
-    },
-    legend: {
-      orient: 'vertical',
-      right: 10,
-      top: 'center',
-      data: typeData.map(d => d.name)
-    },
-    series: [
-      {
-        name: '告警类型',
-        type: 'pie',
-        radius: ['40%', '70%'],
-        center: ['40%', '50%'],
-        data: typeData.length > 0 ? typeData : [{ name: '暂无数据', value: 1 }],
-        emphasis: {
-          itemStyle: {
-            shadowBlur: 10,
-            shadowOffsetX: 0,
-            shadowColor: 'rgba(0, 0, 0, 0.5)'
-          }
+  transition.ready
+    .then(() => {
+      document.documentElement.animate(
+        {
+          clipPath: [
+            `circle(0px at ${x}px ${y}px)`,
+            `circle(${endRadius}px at ${x}px ${y}px)`
+          ]
+        },
+        {
+          duration: 500,
+          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+          pseudoElement: '::view-transition-new(root)'
         }
-      }
-    ]
-  }
+      )
+    })
+    .catch(() => {
+      /* fallback already applied */
+    })
 
-  chart.setOption(option)
-  window.addEventListener('resize', () => chart.resize())
+  transition.finished.finally(() => {
+    document.documentElement.classList.remove('holo-theme-switching')
+  })
 }
 
-// 页面加载时获取数据
+function handleTogglePin(key: string) {
+  const idx = pinnedKeys.value.indexOf(key)
+  if (idx >= 0) {
+    pinnedKeys.value = pinnedKeys.value.filter(k => k !== key)
+  } else {
+    pinnedKeys.value = [key, ...pinnedKeys.value]
+  }
+  try {
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(pinnedKeys.value))
+  } catch {
+    /* ignore storage failures */
+  }
+}
+
+function handleNavigate(path: string) {
+  if (!path) return
+  void router.push(path)
+}
+
+function handleGovernanceJump(item: DashboardGovernanceItem) {
+  if (!item.jumpPath) return
+  if (item.jumpQuery && Object.keys(item.jumpQuery).length > 0) {
+    void router.push({ path: item.jumpPath, query: item.jumpQuery })
+    return
+  }
+  void router.push(item.jumpPath)
+}
+
+function handleGovernanceDiagnose(item: DashboardGovernanceItem) {
+  if (item.hostId && item.hostId > 0) {
+    openAIOpsDiagnosis({ scenario: 'host_incident', hostId: item.hostId })
+    return
+  }
+  if (item.databaseId && item.databaseId > 0) {
+    openAIOpsDiagnosis({
+      scenario: 'database_diagnosis',
+      databaseId: item.databaseId,
+      databaseName: item.target || undefined
+    })
+    return
+  }
+  if (item.clusterId && item.clusterId > 0) {
+    openAIOpsDiagnosis({ scenario: 'k8s_node', clusterId: item.clusterId })
+    return
+  }
+  const prompt = `请协助分析并给出处置步骤：${item.title}（对象：${item.target || '全局'}；详情：${item.detail}）`
+  openAIOpsInvestigationChat(prompt)
+}
+
+function handleAskAi(prompt: string) {
+  openAIOpsInvestigationChat(prompt)
+}
+
+function handleReconnectSsh(fp: DashboardFootprintItem) {
+  if (!fp.hostId) return
+  launchHostWebSSH({
+    hostId: fp.hostId,
+    hostName: fp.title
+  })
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    paletteVisible.value = !paletteVisible.value
+  }
+}
+
+function handleVisibilityChange() {
+  if (!document.hidden && Date.now() - lastFetchAt > 30_000) {
+    void loadDashboard(false)
+  }
+}
+
 onMounted(() => {
-  fetchHosts()
-  fetchClusters()
-  fetchOperationLogs()
-  fetchAlertLogs()
+  if (!userStore.userInfo && userStore.token) {
+    void userStore.getProfile().catch(() => {})
+  }
+  void loadDashboard(false)
+  window.addEventListener('keydown', handleGlobalKeydown)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  pollTimer = setInterval(() => {
+    if (!document.hidden) {
+      void loadDashboard(false)
+    }
+  }, POLL_INTERVAL_MS)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = undefined
+  }
 })
 </script>
 
+<style>
+html.holo-theme-switching::view-transition-old(root),
+html.holo-theme-switching::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.holo-theme-switching::view-transition-new(root) {
+  z-index: 9999;
+}
+</style>
+
 <style scoped>
-.dashboard {
-  padding: 0;
-  background-color: transparent;
+.holo-deck.theme-dark {
+  --deck-bg: #080d17;
+  --deck-hero-bg: linear-gradient(135deg, rgb(12 20 36 / 94%) 0%, rgb(15 23 42 / 88%) 55%, rgb(18 24 38 / 92%) 100%);
+  --deck-surface: rgb(14 22 38 / 82%);
+  --deck-surface-elevated: rgb(22 33 54 / 78%);
+  --deck-reactor-bg: rgb(9 15 28 / 76%);
+  --deck-ai-bg: rgb(8 14 26 / 92%);
+  --deck-chip-bg: rgb(18 28 48 / 76%);
+  --deck-border: rgb(148 163 184 / 15%);
+  --deck-shadow: 0 12px 32px rgb(2 6 23 / 34%);
+  --deck-text-1: #f1f5f9;
+  --deck-text-2: #94a3b8;
+  --deck-text-3: #64748b;
+  --deck-gold: #d4af37;
+  --deck-cyan: #22d3ee;
+  box-shadow: inset 0 1px 0 rgb(34 211 238 / 18%);
 }
 
-.stats-row {
-  margin-bottom: 20px;
+.holo-deck.theme-light {
+  --deck-bg: #f2f6fc;
+  --deck-hero-bg: linear-gradient(135deg, rgb(255 255 255 / 96%) 0%, rgb(246 250 255 / 95%) 58%, rgb(254 251 241 / 93%) 100%);
+  --deck-surface: rgb(255 255 255 / 94%);
+  --deck-surface-elevated: rgb(246 249 254 / 96%);
+  --deck-reactor-bg: rgb(248 251 255 / 94%);
+  --deck-ai-bg: rgb(255 255 255 / 98%);
+  --deck-chip-bg: rgb(241 245 249 / 92%);
+  --deck-border: rgb(15 23 42 / 10%);
+  --deck-shadow: 0 8px 24px rgb(15 23 42 / 6%);
+  --deck-text-1: #0f172a;
+  --deck-text-2: #475569;
+  --deck-text-3: #64748b;
+  --deck-gold: #b48512;
+  --deck-cyan: #0891b2;
 }
 
-.stat-card {
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.stat-card :deep(.el-card__body) {
-  padding: 20px;
-}
-
-.stat-content {
-  display: flex;
-  align-items: center;
-}
-
-.stat-icon {
-  width: 64px;
-  height: 64px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 16px;
-}
-
-.stat-info {
-  flex: 1;
-}
-
-.stat-value {
-  font-size: 28px;
-  font-weight: bold;
-  color: #303133;
-  line-height: 1;
-  margin-bottom: 8px;
-}
-
-.stat-label {
-  font-size: 14px;
-  color: #909399;
-}
-
-.chart-row {
-  margin-bottom: 20px;
-}
-
-.chart-card {
-  border-radius: 8px;
-  height: 100%;
-}
-
-.chart-card :deep(.el-card__header) {
-  padding: 15px 20px;
-  border-bottom: 1px solid #ebeef5;
-}
-
-.chart-card :deep(.el-card__body) {
-  padding: 20px;
-}
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.card-title {
-  font-size: 16px;
-  font-weight: 500;
-  color: #303133;
-}
-
-.chart-container {
-  width: 100%;
-  height: 300px;
-}
-
-.quick-access-row {
-  margin-bottom: 20px;
-}
-
-.quick-access-card {
-  border-radius: 8px;
-}
-
-.quick-access-card :deep(.el-card__header) {
-  padding: 15px 20px;
-  border-bottom: 1px solid #ebeef5;
-}
-
-.quick-access-card :deep(.el-card__body) {
-  padding: 20px;
-}
-
-.quick-access-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 20px;
-}
-
-.quick-item {
+.holo-deck {
+  position: relative;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  border-radius: 8px;
-  background-color: #f5f7fa;
-  cursor: pointer;
-  transition: all 0.3s;
+  margin: calc(-1 * var(--layout-content-padding, 20px));
+  min-height: calc(100vh - 60px);
+  padding: 13px 16px;
+  background: var(--deck-bg);
+  color: var(--deck-text-1);
+  overflow-x: clip;
+  box-sizing: border-box;
+  transition: background-color 0.25s ease, color 0.25s ease;
 }
 
-.quick-item:hover {
-  background-color: #ecf5ff;
-  transform: translateY(-4px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-}
-
-.quick-item span {
-  margin-top: 12px;
-  font-size: 14px;
-  color: #606266;
-  font-weight: 500;
-}
-
-/* 响应式设计 */
-@media (max-width: 1200px) {
-  .stat-value {
-    font-size: 24px;
-  }
-
-  .stat-icon {
-    width: 56px;
-    height: 56px;
-  }
-
-  .chart-container {
-    height: 250px;
+@media (min-width: 1361px) and (min-height: 880px) {
+  .holo-deck {
+    height: calc(100vh - 60px);
   }
 }
 
-@media (max-width: 768px) {
-  .quick-access-grid {
-    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
-    gap: 15px;
-  }
+.holo-ambient-mesh {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(760px circle at 8% 4%, rgb(34 211 238 / 8%), transparent 65%),
+    radial-gradient(680px circle at 92% 8%, rgb(212 175 55 / 9%), transparent 62%),
+    linear-gradient(rgb(148 163 184 / 4%) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(148 163 184 / 4%) 1px, transparent 1px);
+  background-size: auto, auto, 36px 36px, 36px 36px;
+  mask-image: linear-gradient(180deg, #000 0%, rgb(0 0 0 / 58%) 60%, transparent 100%);
+}
 
-  .quick-item {
-    padding: 15px;
+.holo-deck.theme-light .holo-ambient-mesh {
+  background-image:
+    radial-gradient(760px circle at 8% 4%, rgb(8 145 178 / 7%), transparent 65%),
+    radial-gradient(680px circle at 92% 8%, rgb(212 175 55 / 10%), transparent 62%),
+    linear-gradient(rgb(15 23 42 / 3.5%) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(15 23 42 / 3.5%) 1px, transparent 1px);
+}
+
+/* 100% 全宽流体容器，左右与顶栏面包屑及右上角按钮严丝合缝对齐 */
+.holo-deck-inner {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 100%;
+}
+
+/* 第四层：等高锁定三栏核心作战舱，自适应吃满首屏剩余高度，消灭底部与左右留白 */
+.holo-bento-grid {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.28fr) minmax(0, 1.05fr) minmax(320px, 0.92fr);
+  gap: 12px;
+  min-height: 350px;
+  align-items: stretch;
+}
+
+.holo-bento-grid.is-two-col {
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+}
+
+@media (max-width: 1360px) {
+  .holo-bento-grid {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    max-height: none;
+  }
+  .holo-bento-grid > :first-child {
+    grid-column: 1 / -1;
+    max-height: 360px;
+  }
+}
+
+@media (max-width: 960px) {
+  .holo-bento-grid,
+  .holo-bento-grid.is-two-col {
+    grid-template-columns: 1fr;
+    max-height: none;
   }
 }
 </style>

@@ -1,0 +1,51 @@
+CREATE TABLE IF NOT EXISTS `asset_host_inspection_schedules` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `name` varchar(120) NOT NULL COMMENT '定时巡检任务名称',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '是否启用',
+  `target_type` varchar(30) NOT NULL DEFAULT 'selected_hosts' COMMENT '巡检对象类型',
+  `host_ids_json` longtext COMMENT '指定主机ID列表JSON',
+  `collect_mode` varchar(20) NOT NULL DEFAULT 'quick' COMMENT '巡检模式',
+  `metric_window` varchar(20) NOT NULL DEFAULT '24h' COMMENT '指标数据范围',
+  `concurrency` int NOT NULL DEFAULT 5 COMMENT '批量并发数',
+  `schedule_type` varchar(20) NOT NULL COMMENT 'daily/weekly/cron',
+  `schedule_time` varchar(20) DEFAULT NULL COMMENT '每日/每周执行时间 HH:mm',
+  `weekdays_json` varchar(100) DEFAULT NULL COMMENT '每周执行日JSON, 0=周日',
+  `cron_expr` varchar(120) NOT NULL COMMENT '标准五段Cron表达式',
+  `timezone` varchar(60) NOT NULL DEFAULT 'Asia/Shanghai' COMMENT '时区',
+  `overlap_policy` varchar(20) NOT NULL DEFAULT 'skip' COMMENT '重叠策略',
+  `next_run_at` datetime(3) DEFAULT NULL,
+  `last_run_at` datetime(3) DEFAULT NULL,
+  `last_batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `last_status` varchar(20) DEFAULT NULL,
+  `last_error` varchar(1000) DEFAULT NULL,
+  `notify_enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `notify_channel_ids_json` varchar(500) DEFAULT NULL,
+  `notify_statuses_json` varchar(300) DEFAULT NULL,
+  `last_notified_batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `last_notify_status` varchar(20) DEFAULT NULL,
+  `last_notify_error` varchar(1000) DEFAULT NULL,
+  `created_by` bigint unsigned NOT NULL DEFAULT 0,
+  `created_by_name` varchar(100) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_asset_host_inspection_schedules_deleted_at` (`deleted_at`),
+  KEY `idx_asset_host_inspection_schedules_enabled` (`enabled`),
+  KEY `idx_asset_host_inspection_schedules_next_run_at` (`next_run_at`),
+  KEY `idx_asset_host_inspection_schedules_last_batch_id` (`last_batch_id`),
+  KEY `idx_asset_host_inspection_schedules_last_notified_batch_id` (`last_notified_batch_id`),
+  KEY `idx_asset_host_inspection_schedules_created_by` (`created_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='主机定时巡检任务';
+
+ALTER TABLE `asset_host_inspection_reports`
+  ADD COLUMN `schedule_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '来源定时巡检任务ID' AFTER `batch_id`,
+  ADD COLUMN `trigger_type` varchar(20) NOT NULL DEFAULT 'manual' COMMENT '触发方式' AFTER `schedule_id`,
+  ADD KEY `idx_asset_host_inspection_reports_schedule_id` (`schedule_id`),
+  ADD KEY `idx_asset_host_inspection_reports_trigger_type` (`trigger_type`);
+
+ALTER TABLE `asset_host_inspection_batches`
+  ADD COLUMN `schedule_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '来源定时巡检任务ID' AFTER `batch_no`,
+  ADD COLUMN `trigger_type` varchar(20) NOT NULL DEFAULT 'manual' COMMENT '触发方式' AFTER `schedule_id`,
+  ADD KEY `idx_asset_host_inspection_batches_schedule_id` (`schedule_id`),
+  ADD KEY `idx_asset_host_inspection_batches_trigger_type` (`trigger_type`);

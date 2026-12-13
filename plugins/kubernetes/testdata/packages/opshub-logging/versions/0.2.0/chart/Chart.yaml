@@ -1,0 +1,21 @@
+apiVersion: v2
+name: opshub-logging
+description: OpsHub managed Loki and Alloy logging suite
+type: application
+version: 0.2.0
+appVersion: "loki-3.7.7_alloy-1.19.2"
+kubeVersion: ">=1.25.0-0"
+annotations:
+  capability.opshub.io/package-key: opshub-logging
+  capability.opshub.io/package-version: "0.2.0"
+  capability.opshub.io/hooks-supported: "false"
+  capability.opshub.io/crd-policy: retain
+dependencies:
+  - name: loki
+    version: 18.12.1
+    repository: https://grafana-community.github.io/helm-charts
+    condition: loki.enabled
+  - name: alloy
+    version: 1.12.1
+    repository: https://grafana.github.io/helm-charts
+    condition: alloy.enabled

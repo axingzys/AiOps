@@ -155,6 +155,8 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Operation, Document, Delete, Plus } from '@element-plus/icons-vue'
@@ -176,6 +178,7 @@ interface LimitRangeInfo {
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
 }>()
 
 const emit = defineEmits(['edit', 'yaml', 'refresh', 'count-update'])
@@ -191,6 +194,7 @@ const filterNamespace = ref('')
 // 分页
 const currentPage = ref(1)
 const pageSize = ref(10)
+const pagePreferences = useKubernetesPreferences({ page: 'config-LimitRangeList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }), pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 }) }, active: () => props.preferenceActive !== false })
 
 // YAML 编辑
 const yamlDialogVisible = ref(false)
@@ -267,6 +271,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -297,6 +302,11 @@ const handleSearch = () => {
 
 // 编辑 YAML
 const handleEditYAML = async (row: LimitRangeInfo) => {
+  if (props.clusterId) {
+    emit('yaml', row)
+    return
+  }
+
   selectedLimitRange.value = row
   isCreateMode.value = false
 

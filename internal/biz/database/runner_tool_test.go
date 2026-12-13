@@ -1,6 +1,8 @@
 package database
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -64,8 +66,51 @@ func TestBuildRunnerToolInstallScriptForAptMySQL80(t *testing.T) {
 			t.Fatalf("script missing %q:\n%s", want, result.Script)
 		}
 	}
+	if !strings.Contains(result.Script, "command -v docker") {
+		t.Fatalf("restore runner install should skip docker.io when docker already exists:\n%s", result.Script)
+	}
 	if len(result.Unsupported) != 0 {
 		t.Fatalf("unexpected unsupported profiles: %+v", result.Unsupported)
+	}
+}
+
+func TestBuildRunnerToolInstallScriptForAptMySQL84(t *testing.T) {
+	host := &DatabaseRunnerHost{Model: gorm.Model{ID: 7}, Name: "runner-15", Host: "192.168.1.15", Port: 22}
+	profile := &DatabaseRunnerToolProfile{
+		RunnerHostID:   7,
+		OSFamily:       "ubuntu",
+		OSVersion:      "22.04",
+		OSPrettyName:   "Ubuntu 22.04.5 LTS",
+		Arch:           "x86_64",
+		PackageManager: "apt",
+		HasSudo:        true,
+	}
+	result := buildRunnerToolInstallScript(host, profile, &DatabaseRunnerToolInstallScriptRequest{
+		Profiles:         []string{"mysql_84_physical", "mysql_binlog_archiver", "restore_runner"},
+		TargetDBVersions: map[string]string{"mysql": "8.4"},
+		InstallMode:      "online",
+		DryRun:           true,
+	})
+	for _, want := range []string{"percona-release enable pxb-84-lts", "percona-xtrabackup-84", "mysql-client", "docker.io"} {
+		if !strings.Contains(result.Script, want) {
+			t.Fatalf("script missing %q:\n%s", want, result.Script)
+		}
+	}
+	if strings.Contains(result.Script, "percona-release setup pxb-80") || strings.Contains(result.Script, "percona-xtrabackup-80") {
+		t.Fatalf("script should not install XtraBackup 8.0:\n%s", result.Script)
+	}
+}
+
+func TestValidateRunnerToolProfilesTargetVersionsRejectsMySQL84WithXtraBackup80(t *testing.T) {
+	err := validateRunnerToolProfilesTargetVersions(
+		[]string{"mysql_80_physical", "mysql_binlog_archiver"},
+		map[string]string{"mysql": "8.4.9"},
+	)
+	if err == nil {
+		t.Fatalf("expected MySQL 8.4 with XtraBackup 8.0 profile to be rejected")
+	}
+	if !strings.Contains(err.Error(), "MySQL 8.4") || !strings.Contains(err.Error(), "XtraBackup 8.4") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -101,6 +146,124 @@ func TestBuildRunnerToolInstallExecutionScriptDryRunHasStages(t *testing.T) {
 			t.Fatalf("execution script missing %q:\n%s", want, script)
 		}
 	}
+}
+
+func TestBuildRunnerToolInstallExecutionScriptWaitsForAptLock(t *testing.T) {
+	host := &DatabaseRunnerHost{Model: gorm.Model{ID: 7}, Name: "runner", WorkDir: "/tmp/opshub-runner"}
+	profile := &DatabaseRunnerToolProfile{RunnerHostID: 7, OSFamily: "ubuntu", OSVersion: "22.04", PackageManager: "apt", HasSudo: true}
+	req := &DatabaseRunnerToolInstallRequest{
+		Profiles:    []string{"mysql_84_physical", "mysql_binlog_archiver"},
+		InstallMode: "online",
+		Reason:      "unit test",
+	}
+	script := buildRunnerToolInstallExecutionScript(host, profile, req, 100, nil, "")
+	for _, want := range []string{
+		"apt_lock_pids()",
+		"wait_for_apt_lock",
+		"emit_step wait_apt_lock failed",
+		"OPSHUB_APT_LOCK_WAIT_SECONDS",
+		"log_tail_summary",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("execution script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestSummarizeRunnerToolInstallErrorUsesFailedStep(t *testing.T) {
+	result := runnerToolInstallResult{Steps: []runnerToolInstallStep{
+		{Name: "wait_apt_lock", Status: "running", Message: "checking"},
+		{Name: "wait_apt_lock", Status: "failed", Message: "apt/dpkg 被占用超过 300s: 2380869 apt-get"},
+	}}
+	got := summarizeRunnerToolInstallError(assertAnError("Process exited with status 30"), result)
+	if !strings.Contains(got, "apt/dpkg 锁阻塞") || !strings.Contains(got, "2380869") {
+		t.Fatalf("unexpected summary: %s", got)
+	}
+}
+
+type assertAnError string
+
+func (e assertAnError) Error() string { return string(e) }
+
+func TestActiveRunnerToolInstallJobReleasesStaleRunningJob(t *testing.T) {
+	started := time.Now().Add(-45 * time.Minute)
+	job := &DatabaseRunnerJob{
+		Model:          gorm.Model{ID: 37, CreatedAt: started},
+		JobType:        DatabaseRunnerJobTypeToolInstall,
+		RunnerHostID:   45,
+		Status:         DatabaseRunnerJobStatusRunning,
+		StartedAt:      &started,
+		HeartbeatAt:    &started,
+		ErrorMessage:   "",
+		CommandSummary: "old install",
+	}
+	repo := &runnerToolInstallJobRepoForTest{jobs: []*DatabaseRunnerJob{job}}
+	uc := &UseCase{runnerJobRepo: repo}
+	active, err := uc.activeRunnerToolInstallJob(context.Background(), &DatabaseRunnerHost{
+		Model:          gorm.Model{ID: 45},
+		TimeoutMinutes: defaultRunnerTimeoutMinutes,
+	})
+	if err != nil {
+		t.Fatalf("activeRunnerToolInstallJob error = %v", err)
+	}
+	if active != nil {
+		t.Fatalf("expected stale job to be released, got #%d", active.ID)
+	}
+	if repo.updateCount != 1 {
+		t.Fatalf("updateCount = %d, want 1", repo.updateCount)
+	}
+	if job.Status != DatabaseRunnerJobStatusFailed || job.ExitCode != 124 {
+		t.Fatalf("stale job not failed: status=%s exit=%d", job.Status, job.ExitCode)
+	}
+	if !strings.Contains(job.ErrorMessage, "释放互斥") {
+		t.Fatalf("unexpected stale error: %s", job.ErrorMessage)
+	}
+}
+
+type runnerToolInstallJobRepoForTest struct {
+	jobs        []*DatabaseRunnerJob
+	updateCount int
+}
+
+func (r *runnerToolInstallJobRepoForTest) Create(ctx context.Context, item *DatabaseRunnerJob) error {
+	r.jobs = append(r.jobs, item)
+	return nil
+}
+
+func (r *runnerToolInstallJobRepoForTest) Update(ctx context.Context, item *DatabaseRunnerJob) error {
+	r.updateCount++
+	return nil
+}
+
+func (r *runnerToolInstallJobRepoForTest) GetByID(ctx context.Context, id uint) (*DatabaseRunnerJob, error) {
+	for _, item := range r.jobs {
+		if item != nil && item.ID == id {
+			return item, nil
+		}
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+func (r *runnerToolInstallJobRepoForTest) List(ctx context.Context, req *DatabaseRunnerJobListRequest) ([]*DatabaseRunnerJob, int64, error) {
+	result := make([]*DatabaseRunnerJob, 0)
+	for _, item := range r.jobs {
+		if item == nil {
+			continue
+		}
+		if req != nil {
+			if req.RunnerHostID > 0 && item.RunnerHostID != req.RunnerHostID {
+				continue
+			}
+			if req.JobType != "" && item.JobType != req.JobType {
+				continue
+			}
+			if req.Status != "" && item.Status != req.Status {
+				continue
+			}
+		}
+		result = append(result, item)
+	}
+	return result, int64(len(result)), nil
 }
 
 func TestParseRunnerToolInstallStepsAndResult(t *testing.T) {

@@ -1,0 +1,11 @@
+dependencies:
+  - name: loki
+    repository: https://grafana-community.github.io/helm-charts
+    version: 18.12.1
+    condition: loki.enabled
+  - name: alloy
+    repository: https://grafana.github.io/helm-charts
+    version: 1.12.1
+    condition: alloy.enabled
+digest: sha256:05edd029053681bfa930232d77cf6dbaf535c5a520fdd64958f05bb76e81fbfb
+generated: "2026-09-05T00:00:00Z"

@@ -29,6 +29,19 @@
             :value="source.id"
           />
         </el-select>
+        <el-segmented v-model="metricScope" :options="metricScopeOptions" @change="loadAllData()" />
+        <el-select
+          v-model="selectedDomain"
+          placeholder="全部域名"
+          clearable
+          filterable
+          allow-create
+          default-first-option
+          style="width: 200px"
+          @change="loadAllData()"
+        >
+          <el-option v-for="item in domainOptions" :key="item.host" :label="item.host" :value="item.host" />
+        </el-select>
         <el-button @click="refreshAll" :loading="loading">
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
@@ -43,6 +56,17 @@
 
     <template v-else>
       <!-- 区域1+2: 活跃访客 + 核心指标 -->
+      <el-alert
+        v-if="scopeMetrics.request > 0"
+        class="scope-alert"
+        type="info"
+        :closable="false"
+        show-icon
+      >
+        <template #title>
+          当前口径：总请求 {{ formatNumber(scopeMetrics.request) }}，PV {{ formatNumber(scopeMetrics.page) }}，API {{ formatNumber(scopeMetrics.api) }}，静态资源 {{ formatNumber(scopeMetrics.static) }}，Bot {{ formatNumber(scopeMetrics.bot) }}，安全事件 {{ formatNumber(scopeMetrics.security) }}
+        </template>
+      </el-alert>
       <div class="top-section">
         <!-- 左侧: 活跃访客卡片 -->
         <div class="active-visitors-card">
@@ -82,7 +106,7 @@
               </div>
             </div>
             <div class="metric-column">
-              <div class="metric-header">PV浏览量</div>
+              <div class="metric-header">{{ currentScopeMetricLabel }}</div>
               <div class="metric-main">{{ formatNumber(coreMetrics.today.pv) }}</div>
               <div class="metric-sub">
                 <span class="sub-label">预计今日</span>
@@ -116,6 +140,30 @@
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- 会话指标 -->
+      <div class="session-section" v-loading="loadingSessions" element-loading-text="加载中...">
+        <div class="session-metric">
+          <div class="session-label">会话数</div>
+          <div class="session-value">{{ formatNumber(sessionSummary.sessionCount) }}</div>
+          <div class="session-sub">访客 {{ formatNumber(sessionSummary.visitorCount) }}</div>
+        </div>
+        <div class="session-metric">
+          <div class="session-label">跳出率</div>
+          <div class="session-value">{{ sessionSummary.bounceRate.toFixed(1) }}%</div>
+          <div class="session-sub">跳出 {{ formatNumber(sessionSummary.bounceCount) }}</div>
+        </div>
+        <div class="session-metric">
+          <div class="session-label">平均停留</div>
+          <div class="session-value">{{ formatDuration(sessionSummary.avgSessionDuration) }}</div>
+          <div class="session-sub">页/会话 {{ sessionSummary.avgPagesPerSession.toFixed(2) }}</div>
+        </div>
+        <div class="session-metric">
+          <div class="session-label">新老访客</div>
+          <div class="session-value">{{ formatNumber(sessionSummary.newVisitorCount) }} / {{ formatNumber(sessionSummary.returningVisitorCount) }}</div>
+          <div class="session-sub">新访客 {{ sessionSummary.newVisitorRate.toFixed(1) }}%</div>
         </div>
       </div>
 
@@ -244,7 +292,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { DataLine, Refresh, Clock } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import {
@@ -258,6 +306,8 @@ import {
   getTopEntryPages,
   getOverviewGeo,
   getOverviewDevices,
+  getOverviewAll,
+  getNginxSessionSummary,
   collectNginxLogs,
   type NginxSource,
   type CoreMetrics,
@@ -267,14 +317,37 @@ import {
   type PageItem,
   type GeoStats,
   type DeviceStats,
+  type NginxSessionSummary,
+  type NginxTopDomain,
+  getNginxTopDomains,
 } from '@/api/nginx'
 import { ElMessage } from 'element-plus'
 
 const loading = ref(false)
 const sources = ref<NginxSource[]>([])
 const selectedSourceId = ref<number | null>(null)
+const selectedDomain = ref('')
+const domainOptions = ref<NginxTopDomain[]>([])
 const activeVisitors = ref(0)
 const lastRefreshTime = ref('')
+const metricScope = ref('request')
+const metricScopeOptions = [
+  { label: '总请求', value: 'request' },
+  { label: '页面', value: 'page' },
+  { label: 'API', value: 'api' },
+  { label: 'Bot', value: 'bot' },
+  { label: '安全', value: 'security' },
+]
+const metricScopeLabels: Record<string, string> = {
+  request: '总请求量',
+  page: '页面浏览量',
+  api: 'API请求量',
+  bot: 'Bot请求量',
+  security: '安全事件',
+}
+const currentScopeMetricLabel = computed(() => metricScopeLabels[metricScope.value] || '当前口径量')
+const emptyScopeMetrics = () => ({ request: 0, page: 0, api: 0, static: 0, bot: 0, security: 0, errors: 0 })
+const scopeMetrics = ref(emptyScopeMetrics())
 
 // 各模块单独的加载状态
 const loadingMetrics = ref(false)
@@ -285,6 +358,7 @@ const loadingPages = ref(false)
 const loadingEntryPages = ref(false)
 const loadingGeo = ref(false)
 const loadingDevices = ref(false)
+const loadingSessions = ref(false)
 
 // sessionStorage key
 const STORAGE_KEY = 'nginx-overview-state'
@@ -316,7 +390,7 @@ const saveState = (state: any) => {
 const restoreCachedData = () => {
   try {
     if (!selectedSourceId.value) return null
-    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}`
+    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}-${selectedDomain.value || 'all'}-${metricScope.value}-${trendMode.value}`
     const saved = sessionStorage.getItem(key)
     if (saved) {
       const data = JSON.parse(saved)
@@ -335,12 +409,13 @@ const restoreCachedData = () => {
 const saveCachedData = () => {
   try {
     if (!selectedSourceId.value) return
-    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}`
+    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}-${selectedDomain.value || 'all'}-${metricScope.value}-${trendMode.value}`
     const refreshTime = formatRefreshTime(new Date())
     lastRefreshTime.value = refreshTime
     const data = {
       timestamp: Date.now(),
       selectedSourceId: selectedSourceId.value,
+      selectedDomain: selectedDomain.value,
       lastRefreshTime: refreshTime,
       activeVisitors: activeVisitors.value,
       coreMetrics: coreMetrics.value,
@@ -352,8 +427,17 @@ const saveCachedData = () => {
       topEntryPages: topEntryPages.value,
       geoData: geoData.value,
       deviceData: deviceData.value,
+      sessionSummary: sessionSummary.value,
+      metricScope: metricScope.value,
+      scopeMetrics: scopeMetrics.value,
     }
     sessionStorage.setItem(key, JSON.stringify(data))
+    saveState({
+      selectedSourceId: selectedSourceId.value,
+      selectedDomain: selectedDomain.value,
+      metricScope: metricScope.value,
+      trendMode: trendMode.value,
+    })
   } catch (e) {
     console.error('保存缓存数据失败:', e)
   }
@@ -366,6 +450,26 @@ const formatRefreshTime = (date: Date) => {
 }
 
 const emptyMetricSet = () => ({ statusHits: 0, pv: 0, uv: 0, realtimeOps: 0, peakOps: 0, status2xx: 0, status3xx: 0, status4xx: 0, status5xx: 0 })
+const emptySessionSummary = (): NginxSessionSummary => ({
+  sourceId: 0,
+  startTime: '',
+  endTime: '',
+  sessionCount: 0,
+  visitorCount: 0,
+  newVisitorCount: 0,
+  returningVisitorCount: 0,
+  newVisitorRate: 0,
+  returningVisitorRate: 0,
+  bounceCount: 0,
+  bounceRate: 0,
+  avgSessionDuration: 0,
+  avgPagesPerSession: 0,
+  totalPageViews: 0,
+  totalSessionRequests: 0,
+  trackedFactCount: 0,
+  untrackedFactCount: 0,
+  sessionEnabledSourceCount: 0,
+})
 const coreMetrics = ref<CoreMetrics>({
   today: emptyMetricSet(),
   yesterday: emptyMetricSet(),
@@ -384,6 +488,7 @@ const topPages = ref<PageItem[]>([])
 const topEntryPages = ref<PageItem[]>([])
 const geoData = ref<GeoStats[]>([])
 const deviceData = ref<DeviceStats[]>([])
+const sessionSummary = ref<NginxSessionSummary>(emptySessionSummary())
 const deviceColors = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de']
 
 const trendChartRef = ref<HTMLElement | null>(null)
@@ -408,6 +513,16 @@ const formatQPS = (num: number) => {
   if (num >= 1000) return num.toFixed(0)
   if (num >= 100) return num.toFixed(1)
   return num.toFixed(2)
+}
+
+const formatDuration = (seconds: number) => {
+  if (!seconds) return '0s'
+  if (seconds < 60) return `${seconds.toFixed(0)}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = Math.floor(seconds % 60)
+  if (minutes < 60) return `${minutes}m ${rest}s`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
 }
 
 // 预测箭头
@@ -467,9 +582,13 @@ const loadSources = async () => {
       } else if (sources.value.length > 0) {
         selectedSourceId.value = sources.value[0].id!
       }
+      selectedDomain.value = savedState.selectedDomain || ''
+      metricScope.value = savedState.metricScope || metricScope.value
+      trendMode.value = savedState.trendMode || trendMode.value
     } else if (sources.value.length > 0 && !selectedSourceId.value) {
       selectedSourceId.value = sources.value[0].id!
     }
+    await loadDomainOptions(selectedSourceId.value || undefined)
 
     // 尝试恢复缓存的数据（缓存键包含数据源ID，会自动获取正确的缓存）
     const cachedData = restoreCachedData()
@@ -494,6 +613,9 @@ const loadSources = async () => {
       topEntryPages.value = cachedData.topEntryPages || []
       geoData.value = cachedData.geoData || []
       deviceData.value = cachedData.deviceData || []
+      sessionSummary.value = cachedData.sessionSummary || emptySessionSummary()
+      metricScope.value = cachedData.metricScope || 'request'
+      scopeMetrics.value = cachedData.scopeMetrics || emptyScopeMetrics()
 
       // 使用缓存数据后，需要重新渲染图表
       await nextTick()
@@ -513,9 +635,16 @@ const loadSources = async () => {
 const onSourceChange = async (newSourceId: number) => {
   // 先更新 selectedSourceId
   selectedSourceId.value = newSourceId
+  selectedDomain.value = ''
+  await loadDomainOptions(newSourceId)
 
   // 保存状态
-  saveState({ selectedSourceId: newSourceId })
+  saveState({
+    selectedSourceId: newSourceId,
+    selectedDomain: selectedDomain.value,
+    metricScope: metricScope.value,
+    trendMode: trendMode.value,
+  })
 
   // 先尝试从缓存加载数据（缓存键包含数据源ID，所以会自动获取正确的缓存）
   const cachedData = restoreCachedData()
@@ -540,6 +669,9 @@ const onSourceChange = async (newSourceId: number) => {
     topEntryPages.value = cachedData.topEntryPages || []
     geoData.value = cachedData.geoData || []
     deviceData.value = cachedData.deviceData || []
+    sessionSummary.value = cachedData.sessionSummary || emptySessionSummary()
+    metricScope.value = cachedData.metricScope || 'request'
+    scopeMetrics.value = cachedData.scopeMetrics || emptyScopeMetrics()
 
     // 确保 coreMetrics 中的所有字段都有值
     if (coreMetrics.value.today) {
@@ -594,6 +726,8 @@ const onSourceChange = async (newSourceId: number) => {
     topEntryPages.value = []
     geoData.value = []
     deviceData.value = []
+    sessionSummary.value = emptySessionSummary()
+    scopeMetrics.value = emptyScopeMetrics()
 
     // 清空图表
     await nextTick()
@@ -605,34 +739,96 @@ const onSourceChange = async (newSourceId: number) => {
   }
 }
 
-// 并发加载所有数据（并行请求，各自独立返回）
+// 加载概况组合接口，失败时保留单项接口兜底
 const loadAllData = async (sourceId?: number) => {
   // 如果没有传入sourceId，使用selectedSourceId.value
   const sid = sourceId ?? selectedSourceId.value
   if (!sid) return
   loading.value = true
+  loadingMetrics.value = true
+  loadingTrend.value = true
+  loadingVisitors.value = true
+  loadingReferers.value = true
+  loadingPages.value = true
+  loadingEntryPages.value = true
+  loadingGeo.value = true
+  loadingDevices.value = true
+  loadingSessions.value = true
 
-  // 并行发起所有请求，各自独立处理结果
-  const promises = [
-    loadActiveVisitors(sid),
-    loadCoreMetrics(sid),
-    loadTrend(sid),
-    loadVisitors(sid),
-    loadReferers(sid),
-    loadPages(sid),
-    loadEntryPages(sid),
-    loadGeo(sid),
-    loadDevices(sid),
-  ]
+  try {
+    const res = await getOverviewAll({
+      sourceId: sid,
+      trendMode: trendMode.value,
+      scope: metricScope.value,
+      domain: selectedDomain.value || undefined,
+      refresh: true,
+    })
+    activeVisitors.value = res?.activeVisitors || 0
+    coreMetrics.value = res?.coreMetrics || {
+      today: emptyMetricSet(),
+      yesterday: emptyMetricSet(),
+      predictToday: emptyMetricSet(),
+      yesterdayNow: emptyMetricSet(),
+    }
+    trendData.value = res?.trend || []
+    visitorData.value = res?.visitors || {
+      todayNew: 0, todayReturning: 0, todayNewPct: 0, todayRetPct: 0,
+      yesterdayNew: 0, yesterdayReturning: 0, yesterdayNewPct: 0, yesterdayRetPct: 0,
+    }
+    topReferers.value = res?.topReferers || []
+    topPages.value = res?.topPages || []
+    topEntryPages.value = res?.topEntryPages || []
+    geoData.value = res?.geo || []
+    deviceData.value = res?.devices || []
+    sessionSummary.value = res?.sessionSummary || emptySessionSummary()
+    scopeMetrics.value = { ...emptyScopeMetrics(), ...(res?.scopeMetrics || {}) }
 
-  // 等待所有请求完成
-  await Promise.allSettled(promises)
+    await nextTick()
+    initTrendChart()
+    initVisitorChart()
+    initDeviceChart()
+    saveCachedData()
+    ElMessage.success('数据加载成功')
+  } catch (error) {
+    console.error('组合接口加载失败，回退到单项接口:', error)
+    await Promise.allSettled([
+      loadActiveVisitors(sid),
+      loadCoreMetrics(sid),
+      loadTrend(sid),
+      loadVisitors(sid),
+      loadReferers(sid),
+      loadPages(sid),
+      loadEntryPages(sid),
+      loadGeo(sid),
+      loadDevices(sid),
+      loadSessionSummary(sid),
+    ])
+    saveCachedData()
+  } finally {
+    loading.value = false
+    loadingMetrics.value = false
+    loadingTrend.value = false
+    loadingVisitors.value = false
+    loadingReferers.value = false
+    loadingPages.value = false
+    loadingEntryPages.value = false
+    loadingGeo.value = false
+    loadingDevices.value = false
+    loadingSessions.value = false
+  }
+}
 
-  // 保存数据到缓存
-  saveCachedData()
-
-  loading.value = false
-  ElMessage.success('数据加载成功')
+const loadDomainOptions = async (sourceId?: number) => {
+  const sid = sourceId ?? selectedSourceId.value
+  if (!sid) {
+    domainOptions.value = []
+    return
+  }
+  try {
+    domainOptions.value = await getNginxTopDomains({ sourceId: sid, limit: 100 }) || []
+  } catch {
+    domainOptions.value = []
+  }
 }
 
 const refreshAll = async () => {
@@ -661,7 +857,11 @@ const refreshAll = async () => {
 
 const loadActiveVisitors = async (sid: number) => {
   try {
-    const res = await getActiveVisitors(sid)
+    const res = await getActiveVisitors({
+      sourceId: sid,
+      scope: metricScope.value,
+      domain: selectedDomain.value || undefined,
+    })
     activeVisitors.value = res?.count || 0
   } catch { activeVisitors.value = 0 }
 }
@@ -669,7 +869,11 @@ const loadActiveVisitors = async (sid: number) => {
 const loadCoreMetrics = async (sid: number) => {
   loadingMetrics.value = true
   try {
-    const res = await getCoreMetrics(sid)
+    const res = await getCoreMetrics({
+      sourceId: sid,
+      scope: metricScope.value,
+      domain: selectedDomain.value || undefined,
+    })
     if (res) {
       coreMetrics.value = res
     }
@@ -691,6 +895,8 @@ const loadTrend = async (sid?: number) => {
     const res = await getOverviewTrend({
       sourceId: sourceId,
       mode: trendMode.value,
+      scope: metricScope.value,
+      domain: selectedDomain.value || undefined,
     })
     trendData.value = res || []
     await nextTick()
@@ -705,13 +911,17 @@ const loadTrend = async (sid?: number) => {
 // 趋势模式切换（按时/按天）
 const onTrendModeChange = () => {
   if (!selectedSourceId.value) return
-  loadTrend(selectedSourceId.value)
+  loadAllData(selectedSourceId.value)
 }
 
 const loadVisitors = async (sid: number) => {
   loadingVisitors.value = true
   try {
-    const res = await getNewVsReturning(sid)
+    const res = await getNewVsReturning({
+      sourceId: sid,
+      scope: metricScope.value,
+      domain: selectedDomain.value || undefined,
+    })
     if (res) {
       visitorData.value = res
     }
@@ -730,7 +940,7 @@ const loadVisitors = async (sid: number) => {
 const loadReferers = async (sid: number) => {
   loadingReferers.value = true
   try {
-    const res = await getTopReferers({ sourceId: sid, limit: 10 })
+    const res = await getTopReferers({ sourceId: sid, limit: 10, scope: metricScope.value, domain: selectedDomain.value || undefined })
     topReferers.value = res || []
   } catch { topReferers.value = [] }
   finally { loadingReferers.value = false }
@@ -739,7 +949,7 @@ const loadReferers = async (sid: number) => {
 const loadPages = async (sid: number) => {
   loadingPages.value = true
   try {
-    const res = await getTopPages({ sourceId: sid, limit: 10 })
+    const res = await getTopPages({ sourceId: sid, limit: 10, scope: metricScope.value, domain: selectedDomain.value || undefined })
     topPages.value = res || []
   } catch { topPages.value = [] }
   finally { loadingPages.value = false }
@@ -748,7 +958,7 @@ const loadPages = async (sid: number) => {
 const loadEntryPages = async (sid: number) => {
   loadingEntryPages.value = true
   try {
-    const res = await getTopEntryPages({ sourceId: sid, limit: 10 })
+    const res = await getTopEntryPages({ sourceId: sid, limit: 10, scope: metricScope.value, domain: selectedDomain.value || undefined })
     topEntryPages.value = res || []
   } catch { topEntryPages.value = [] }
   finally { loadingEntryPages.value = false }
@@ -762,6 +972,8 @@ const loadGeo = async (sid?: number) => {
     const res = await getOverviewGeo({
       sourceId: sourceId,
       scope: 'global',
+      metricScope: metricScope.value,
+      domain: selectedDomain.value || undefined,
     })
     geoData.value = res || []
   } catch { geoData.value = [] }
@@ -771,12 +983,28 @@ const loadGeo = async (sid?: number) => {
 const loadDevices = async (sid: number) => {
   loadingDevices.value = true
   try {
-    const res = await getOverviewDevices(sid)
+    const res = await getOverviewDevices({
+      sourceId: sid,
+      metricScope: metricScope.value,
+      domain: selectedDomain.value || undefined,
+    })
     deviceData.value = res || []
     await nextTick()
     initDeviceChart()
   } catch { deviceData.value = [] }
   finally { loadingDevices.value = false }
+}
+
+const loadSessionSummary = async (sid: number) => {
+  loadingSessions.value = true
+  try {
+    const res = await getNginxSessionSummary({ sourceId: sid })
+    sessionSummary.value = res || emptySessionSummary()
+  } catch {
+    sessionSummary.value = emptySessionSummary()
+  } finally {
+    loadingSessions.value = false
+  }
 }
 
 // 初始化趋势图表
@@ -786,12 +1014,13 @@ const initTrendChart = () => {
   trendChart = echarts.init(trendChartRef.value)
 
   const data = trendData.value
+  const scopeSeriesName = currentScopeMetricLabel.value
   const option = {
     tooltip: {
       trigger: 'axis',
     },
     legend: {
-      data: ['PV', 'UV'],
+      data: [scopeSeriesName, 'UV'],
       top: 0,
       right: 0,
     },
@@ -804,7 +1033,7 @@ const initTrendChart = () => {
     yAxis: { type: 'value' },
     series: [
       {
-        name: 'PV',
+        name: scopeSeriesName,
         type: 'line',
         smooth: true,
         data: data.map(i => i.pv),
@@ -997,6 +1226,11 @@ onUnmounted(() => {
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
 }
 
+.scope-alert {
+  margin-bottom: 12px;
+  border-radius: 8px;
+}
+
 /* 顶部区域: 活跃访客 + 核心指标 */
 .top-section {
   display: grid;
@@ -1110,6 +1344,41 @@ onUnmounted(() => {
 
 .status-4xx {
   color: #e6a23c;
+}
+
+.session-section {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.session-metric {
+  background: #fff;
+  border-radius: 8px;
+  padding: 16px 18px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+  border: 1px solid #f0f0f0;
+}
+
+.session-label {
+  font-size: 13px;
+  color: #909399;
+  margin-bottom: 8px;
+}
+
+.session-value {
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 700;
+  color: #303133;
+  word-break: break-word;
+}
+
+.session-sub {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #606266;
 }
 
 .status-5xx {

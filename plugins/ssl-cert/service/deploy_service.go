@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -44,6 +45,15 @@ type CreateDeployConfigRequest struct {
 	Enabled       bool        `json:"enabled"`
 }
 
+var ErrDeploymentAccessDenied = errors.New("没有证书部署目标的操作权限")
+
+func (s *DeployService) authorizeTarget(ctx context.Context, config *model.DeployConfig, write bool) error {
+	if s.deployerDeps == nil || s.deployerDeps.AuthorizeTarget == nil || deployer.DeploymentActor(ctx) == 0 {
+		return ErrDeploymentAccessDenied
+	}
+	return s.deployerDeps.AuthorizeTarget(ctx, config, write)
+}
+
 // CreateDeployConfig 创建部署配置
 func (s *DeployService) CreateDeployConfig(ctx context.Context, req *CreateDeployConfigRequest) (*model.DeployConfig, error) {
 	// 验证证书是否存在
@@ -67,6 +77,9 @@ func (s *DeployService) CreateDeployConfig(ctx context.Context, req *CreateDeplo
 		Enabled:       req.Enabled,
 	}
 
+	if err := s.authorizeTarget(ctx, config, true); err != nil {
+		return nil, err
+	}
 	if err := s.deployRepo.Create(ctx, config); err != nil {
 		return nil, fmt.Errorf("create deploy config failed: %w", err)
 	}
@@ -76,18 +89,59 @@ func (s *DeployService) CreateDeployConfig(ctx context.Context, req *CreateDeplo
 
 // GetDeployConfig 获取部署配置
 func (s *DeployService) GetDeployConfig(ctx context.Context, id uint) (*model.DeployConfig, error) {
-	return s.deployRepo.GetByIDWithCert(ctx, id)
+	config, err := s.deployRepo.GetByIDWithCert(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if deployer.DeploymentActor(ctx) != 0 {
+		if err := s.authorizeTarget(ctx, config, false); err != nil {
+			return nil, err
+		}
+	}
+	return config, nil
 }
 
 // ListDeployConfigs 部署配置列表
 func (s *DeployService) ListDeployConfigs(ctx context.Context, page, pageSize int, filters map[string]interface{}) ([]model.DeployConfig, int64, error) {
-	return s.deployRepo.List(ctx, page, pageSize, filters)
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 10
+	}
+	if deployer.DeploymentActor(ctx) == 0 {
+		return s.deployRepo.List(ctx, page, pageSize, filters)
+	}
+	allConfigs, err := s.deployRepo.ListAll(ctx, filters)
+	if err != nil {
+		return nil, 0, err
+	}
+	authorized := make([]model.DeployConfig, 0, len(allConfigs))
+	for i := range allConfigs {
+		if err := s.authorizeTarget(ctx, &allConfigs[i], false); err == nil {
+			authorized = append(authorized, allConfigs[i])
+		}
+	}
+	total := int64(len(authorized))
+	start := (page - 1) * pageSize
+	if start >= len(authorized) {
+		return []model.DeployConfig{}, total, nil
+	}
+	end := start + pageSize
+	if end > len(authorized) {
+		end = len(authorized)
+	}
+	return authorized[start:end], total, nil
 }
 
 // UpdateDeployConfig 更新部署配置
 func (s *DeployService) UpdateDeployConfig(ctx context.Context, id uint, updates map[string]interface{}) error {
 	config, err := s.deployRepo.GetByID(ctx, id)
 	if err != nil {
+		return err
+	}
+
+	if err := s.authorizeTarget(ctx, config, true); err != nil {
 		return err
 	}
 
@@ -108,11 +162,21 @@ func (s *DeployService) UpdateDeployConfig(ctx context.Context, id uint, updates
 		config.TargetConfig = string(configJSON)
 	}
 
+	if err := s.authorizeTarget(ctx, config, true); err != nil {
+		return err
+	}
 	return s.deployRepo.Update(ctx, config)
 }
 
 // DeleteDeployConfig 删除部署配置
 func (s *DeployService) DeleteDeployConfig(ctx context.Context, id uint) error {
+	config, err := s.deployRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.authorizeTarget(ctx, config, true); err != nil {
+		return err
+	}
 	return s.deployRepo.Delete(ctx, id)
 }
 
@@ -121,6 +185,10 @@ func (s *DeployService) ExecuteDeploy(ctx context.Context, configID uint) error 
 	config, err := s.deployRepo.GetByIDWithCert(ctx, configID)
 	if err != nil {
 		return fmt.Errorf("get deploy config failed: %w", err)
+	}
+
+	if err := s.authorizeTarget(ctx, config, true); err != nil {
+		return err
 	}
 
 	cert, err := s.certRepo.GetByID(ctx, config.CertificateID)
@@ -177,6 +245,9 @@ func (s *DeployService) TestDeployConfig(ctx context.Context, configID uint) err
 		return fmt.Errorf("get deploy config failed: %w", err)
 	}
 
+	if err := s.authorizeTarget(ctx, config, false); err != nil {
+		return err
+	}
 	d, err := s.deployerFactory.Create(config.DeployType, s.deployerDeps)
 	if err != nil {
 		return fmt.Errorf("create deployer failed: %w", err)

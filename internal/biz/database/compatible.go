@@ -28,11 +28,38 @@ func readMySQLCompatibleVersion(ctx context.Context, db *sql.DB, dbType string) 
 }
 
 func readPostgreSQLCompatibleVersion(ctx context.Context, db *sql.DB, dbType string) (string, error) {
-	version := firstNonEmptyQueryValue(ctx, db, "SELECT version()")
+	version, _, err := readPostgreSQLVersionInfo(ctx, db, dbType)
+	return version, err
+}
+
+func readPostgreSQLVersionInfo(ctx context.Context, db *sql.DB, dbType string) (string, string, error) {
+	serverVersion := firstNonEmptyQueryValue(ctx, db, "SHOW server_version")
+	detail := firstNonEmptyQueryValue(ctx, db, "SELECT version()")
+	version, versionDetail := normalizePostgreSQLVersionInfo(serverVersion, detail)
 	if version == "" {
-		return "", fmt.Errorf("读取数据库版本失败")
+		return "", "", fmt.Errorf("读取数据库版本失败")
 	}
-	return trimVersionText(version), nil
+	return version, versionDetail, nil
+}
+
+func normalizePostgreSQLVersionInfo(serverVersion, detail string) (string, string) {
+	version := trimVersionText(serverVersion)
+	versionDetail := trimVersionText(detail)
+	if version == "" {
+		version = extractPostgreSQLVersionFromDetail(versionDetail)
+	}
+	if versionDetail == "" {
+		versionDetail = version
+	}
+	return version, versionDetail
+}
+
+func extractPostgreSQLVersionFromDetail(detail string) string {
+	fields := strings.Fields(trimVersionText(detail))
+	if len(fields) >= 2 && strings.EqualFold(strings.Trim(fields[0], ","), "postgresql") {
+		return strings.Trim(fields[1], ",")
+	}
+	return trimVersionText(detail)
 }
 
 func firstNonEmptyQueryValue(ctx context.Context, db *sql.DB, query string) string {

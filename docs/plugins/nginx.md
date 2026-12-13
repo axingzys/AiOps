@@ -205,6 +205,15 @@ log_format combined '$remote_addr - $remote_user [$time_local] '
                     '"$http_referer" "$http_user_agent"';
 ```
 
+默认 combined 格式不包含 `$request_time`，访问明细中的“耗时”会显示为未记录。如需采集耗时，需要在 Nginx 日志格式中显式加入 `$request_time`，例如：
+
+```nginx
+log_format main_timed '$remote_addr - $remote_user [$time_local] '
+                      '"$request" $status $body_bytes_sent '
+                      '"$http_referer" "$http_user_agent" '
+                      '$request_time $upstream_response_time $host';
+```
+
 ### JSON 格式
 
 ```nginx
@@ -316,5 +325,6 @@ retention_days: 30  # 保留 30 天数据
 
 - [Nginx 日志配置](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [GeoLite2 数据库](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data)
+- [Nginx 统计数据链路优化路线](nginx-optimization-roadmap.md)
 - [OpsHub 主文档](../../README.md)
 - [部署指南](../deployment.md)

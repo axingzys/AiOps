@@ -31,25 +31,25 @@ import (
 
 // SystemInfo 系统信息
 type SystemInfo struct {
-	OS       string      `json:"os"`       // 操作系统
-	Kernel   string      `json:"kernel"`   // 内核版本
-	Arch     string      `json:"arch"`     // 架构
-	CPU      CPUInfo     `json:"cpu"`      // CPU信息
-	Memory   MemoryInfo  `json:"memory"`   // 内存信息
-	Disk     []DiskInfo  `json:"disk"`     // 磁盘信息
-	Uptime   string      `json:"uptime"`   // 运行时间
-	Hostname string      `json:"hostname"` // 主机名
+	OS       string     `json:"os"`       // 操作系统
+	Kernel   string     `json:"kernel"`   // 内核版本
+	Arch     string     `json:"arch"`     // 架构
+	CPU      CPUInfo    `json:"cpu"`      // CPU信息
+	Memory   MemoryInfo `json:"memory"`   // 内存信息
+	Disk     []DiskInfo `json:"disk"`     // 磁盘信息
+	Uptime   string     `json:"uptime"`   // 运行时间
+	Hostname string     `json:"hostname"` // 主机名
 }
 
 // CPUInfo CPU信息
 type CPUInfo struct {
-	ModelName  string  `json:"modelName"`  // 型号
-	Cores      int     `json:"cores"`      // 核心数
-	Threads    int     `json:"threads"`    // 线程数
-	Usage      float64 `json:"usage"`      // 使用率百分比
-	MHz        float64 `json:"mHz"`        // 频率
-	Cache      string  `json:"cache"`      // 缓存
-	VendorID   string  `json:"vendorId"`   // 厂商
+	ModelName string  `json:"modelName"` // 型号
+	Cores     int     `json:"cores"`     // 核心数
+	Threads   int     `json:"threads"`   // 线程数
+	Usage     float64 `json:"usage"`     // 使用率百分比
+	MHz       float64 `json:"mHz"`       // 频率
+	Cache     string  `json:"cache"`     // 缓存
+	VendorID  string  `json:"vendorId"`  // 厂商
 }
 
 // ToJSON 转换为JSON
@@ -74,13 +74,20 @@ type MemoryInfo struct {
 
 // DiskInfo 磁盘信息
 type DiskInfo struct {
-	Device     string  `json:"device"`     // 设备
-	MountPoint string  `json:"mountPoint"` // 挂载点
-	Fstype     string  `json:"fstype"`     // 文件系统类型
-	Total      uint64  `json:"total"`      // 总容量(字节)
-	Used       uint64  `json:"used"`       // 已用(字节)
-	Free       uint64  `json:"free"`       // 空闲(字节)
-	Usage      float64 `json:"usage"`      // 使用率百分比
+	StorageType       string  `json:"storageType,omitempty"`
+	SummaryMountPoint string  `json:"summaryMountPoint,omitempty"`
+	Device            string  `json:"device"`                // 设备
+	MountPoint        string  `json:"mountPoint"`            // 挂载点
+	Fstype            string  `json:"fstype"`                // 文件系统类型
+	Total             uint64  `json:"total"`                 // 总容量(字节)
+	Used              uint64  `json:"used"`                  // 已用(字节)
+	Free              uint64  `json:"free"`                  // 空闲(字节)
+	Usage             float64 `json:"usage"`                 // 使用率百分比
+	InodesTotal       uint64  `json:"inodesTotal,omitempty"` // inode 总数
+	InodesUsed        uint64  `json:"inodesUsed,omitempty"`  // inode 已用
+	InodesFree        uint64  `json:"inodesFree,omitempty"`  // inode 可用
+	InodeUsage        float64 `json:"inodeUsage,omitempty"`  // inode 使用率
+	ReadOnly          bool    `json:"readOnly,omitempty"`    // 是否只读
 }
 
 // Collector 采集器

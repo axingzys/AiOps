@@ -1,0 +1,8 @@
+{
+  "exports": [{"server": "192.168.1.12", "export_path": "/data/nfs", "local_path": "/data/nfs"}],
+  "directory_timeout_seconds": 60,
+  "cycle_timeout_seconds": 600,
+  "max_directories": 1000,
+  "state_file": "/var/lib/opshub/nfs-directory/state.json",
+  "metrics_file": "/var/lib/node_exporter/textfile_collector/opshub_nfs_directory.prom"
+}

@@ -1,0 +1,36 @@
+namespace: ids-service-dev
+cluster_uid: e2de6ed7-7a6c-4e6a-9ed3-2757e09331c3
+kubernetes_api: 192.168.169.14:6443
+api_proxy_sources:
+  - 172.20.170.128/32
+  - 172.20.68.192/32
+  - 172.20.164.128/32
+batches:
+  opscenter-apm-read-03:
+    - ids-assess-client
+    - ids-disaster-profile-client
+    - ids-position-client
+  opscenter-apm-read-04:
+    - ids-legacy-alarm-read
+    - ids-lowcode-client
+    - ids-xxljob-web-service
+  opscenter-apm-read-05:
+    - ids-uac-client
+    - keycloak
+    - ids-bff-client
+    - ids-open-client
+  opscenter-apm-read-06:
+    - ids-basedata-client
+    - ids-car-client
+    - ids-carlocation-client
+    - ids-system-client
+  opscenter-apm-read-07:
+    - ids-command-center-client
+    - ids-dispatch-client
+    - ids-cti-client
+    - ids-mobile-command-client
+  opscenter-apm-read-08:
+    - ids-alarm-access-client
+    - ids-alarm-client
+    - ids-message-client
+    - ids-notification-client

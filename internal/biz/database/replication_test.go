@@ -46,9 +46,9 @@ func TestMySQLDelayedReplicaRiskFlagsDoNotTreatConfiguredDelayAsLag(t *testing.T
 	}
 }
 
-func TestMySQLDelayedReplicaRiskFlagsWarnUnknownRemainingDelay(t *testing.T) {
+func TestMySQLDelayedReplicaRiskFlagsWarnUnknownPlannedDelay(t *testing.T) {
 	flags := mysqlReplicaRiskFlags("Yes", "Yes", 3603, 3600, -1, 1)
-	assertContainsFlag(t, flags, "剩余保护窗口未知")
+	assertContainsFlag(t, flags, "计划延迟状态未知")
 	assertNotContainsFlag(t, flags, "复制延迟过大")
 }
 

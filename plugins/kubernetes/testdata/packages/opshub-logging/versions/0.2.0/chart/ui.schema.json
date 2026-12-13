@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "opshub-ui/v1",
+  "valueFields": {
+    "/opshub/profile": {"control": "enum", "label": "运行环境", "options": [{"label": "kind 测试", "value": "kind"}, {"label": "生产", "value": "production"}]},
+    "/opshub/clusterName": {"control": "text", "label": "集群日志标签"},
+    "/opshub/retentionPeriod": {"control": "duration", "label": "日志保留时间"},
+    "/opshub/objectStorage/provider": {"control": "enum", "label": "存储类型", "options": [{"label": "本地文件系统（仅 kind）", "value": "filesystem"}, {"label": "外部 S3", "value": "s3"}]},
+    "/opshub/canary/intervalSeconds": {"control": "integer", "label": "Canary 日志间隔（秒）"}
+  },
+  "secretBindings": {
+    "objectStorage": {
+      "label": "外部对象存储凭据",
+      "required": false,
+      "requiredWhen": {"valuePath": "/opshub/profile", "equals": "production"},
+      "secretPurpose": "s3-credentials",
+      "allowedProviders": ["platform-vault", "target-kubernetes"],
+      "valueMapping": {
+        "mode": "existingSecret",
+        "nameValuePath": "/opshub/objectStorage/existingSecretName",
+        "requiredKeys": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+      }
+    }
+  }
+}

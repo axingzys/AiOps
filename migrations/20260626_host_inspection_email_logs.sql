@@ -1,0 +1,37 @@
+ALTER TABLE `asset_host_inspection_schedules`
+  ADD COLUMN `notify_email_report_enabled` tinyint(1) NOT NULL DEFAULT 0 COMMENT '定时巡检是否自动发送邮件报告' AFTER `notify_email_attachment_format`,
+  ADD COLUMN `notify_email_report_statuses_json` varchar(300) DEFAULT NULL COMMENT '自动发送邮件报告的批次状态JSON' AFTER `notify_email_report_enabled`,
+  ADD COLUMN `notify_email_report_scope` varchar(40) NOT NULL DEFAULT 'batch_summary_and_single_reports_zip' COMMENT '自动邮件报告附件范围' AFTER `notify_email_report_statuses_json`;
+
+CREATE TABLE IF NOT EXISTS `asset_host_inspection_email_logs` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `source_type` varchar(20) NOT NULL COMMENT 'manual/schedule',
+  `target_type` varchar(20) NOT NULL COMMENT 'report/batch',
+  `report_id` bigint unsigned NOT NULL DEFAULT 0,
+  `batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `schedule_id` bigint unsigned NOT NULL DEFAULT 0,
+  `subject` varchar(255) DEFAULT NULL,
+  `channel_ids_json` varchar(500) DEFAULT NULL,
+  `receiver_count` int NOT NULL DEFAULT 0,
+  `receiver_emails_masked_json` text,
+  `attachment_format` varchar(20) DEFAULT NULL,
+  `attachment_scope` varchar(40) DEFAULT NULL,
+  `attachment_files_json` text,
+  `status` varchar(20) NOT NULL DEFAULT 'pending',
+  `error_message` varchar(1000) DEFAULT NULL,
+  `created_by` bigint unsigned NOT NULL DEFAULT 0,
+  `created_by_name` varchar(100) DEFAULT NULL,
+  `sent_at` datetime(3) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_asset_host_inspection_email_logs_deleted_at` (`deleted_at`),
+  KEY `idx_asset_host_inspection_email_logs_source_type` (`source_type`),
+  KEY `idx_asset_host_inspection_email_logs_target_type` (`target_type`),
+  KEY `idx_asset_host_inspection_email_logs_report_id` (`report_id`),
+  KEY `idx_asset_host_inspection_email_logs_batch_id` (`batch_id`),
+  KEY `idx_asset_host_inspection_email_logs_schedule_id` (`schedule_id`),
+  KEY `idx_asset_host_inspection_email_logs_status` (`status`),
+  KEY `idx_asset_host_inspection_email_logs_created_by` (`created_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='主机巡检邮件发送记录';

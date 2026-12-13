@@ -1,0 +1,13 @@
+{
+  "centralUrl": "https://center.telewave.com.cn",
+  "siteUrl": "",
+  "listen": "",
+  "certFile": "",
+  "keyFile": "",
+  "centralCaFile": "",
+  "nodeNetworks": [],
+  "knownHostsFile": "",
+  "winrmCaFile": "",
+  "metricsListen": "",
+  "fileUploadRoot": ""
+}

@@ -1,0 +1,241 @@
+/* Classic OpsCenter Role & Authorization Workbench styles
+ * Matches SystemConfig.vue, legacy Roles.vue, Users.vue, and Element Plus defaults.
+ */
+.rw-page {
+  padding: 0;
+  background-color: transparent;
+  color: #303133;
+  font-size: 14px;
+}
+
+.rw-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Standard OpsCenter Page Header */
+.rw-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 12px;
+  padding: 16px 20px;
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+
+.rw-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.rw-brand-mark {
+  width: 48px;
+  height: 48px;
+  flex: none;
+  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
+  border: 1px solid #d4af37;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #d4af37;
+  font-size: 22px;
+}
+
+.rw-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: #303133;
+  line-height: 1.3;
+}
+
+.rw-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #909399;
+  line-height: 1.4;
+}
+
+.rw-topbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+/* Classic view toggle matching OpsCenter black/gold controls */
+.rw-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  gap: 2px;
+}
+
+.rw-segmented-btn {
+  padding: 7px 14px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #606266;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.rw-segmented-btn:hover {
+  color: #303133;
+}
+
+.rw-segmented-btn.is-active {
+  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
+  color: #d4af37;
+  font-weight: 500;
+}
+
+/* Classic OpsCenter Black Primary Button */
+.el-button.rw-btn-primary {
+  background-color: #000000 !important;
+  color: #ffffff !important;
+  border-color: #000000 !important;
+  border-radius: 8px;
+  padding: 10px 18px;
+  font-weight: 500;
+}
+
+.el-button.rw-btn-primary:hover {
+  background-color: #333333 !important;
+  border-color: #333333 !important;
+}
+
+.el-button.rw-btn-primary.is-disabled,
+.el-button.rw-btn-primary.is-disabled:hover {
+  background-color: #a8abb2 !important;
+  border-color: #a8abb2 !important;
+  color: #ffffff !important;
+}
+
+/* Classic Two-Card Split Layout (matching SystemConfig.vue) */
+.rw-shell {
+  display: flex;
+  gap: 16px;
+  min-height: calc(100vh - 220px);
+  align-items: stretch;
+}
+
+/* Domain toolbar */
+.rw-domain-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 14px 20px;
+  border-bottom: 1px solid #ebeef5;
+  background: #fff;
+}
+
+.rw-domain-toolbar-left,
+.rw-domain-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rw-domain-toolbar-right .el-button + .el-button,
+.rw-domain-toolbar-left .el-button + .el-button {
+  margin-left: 0;
+}
+
+/* Classic Element Plus modern table */
+.rw-table {
+  width: 100%;
+  font-size: 14px;
+  --el-table-header-bg-color: #fafbfc;
+  --el-table-header-text-color: #606266;
+  --el-table-row-hover-bg-color: #f8fafc;
+}
+
+.rw-table th.el-table__cell {
+  font-weight: 600;
+}
+
+.rw-table-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 12px 20px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.rw-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rw-page .el-tag {
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+/* Classic gold hover/focus on search inputs */
+.rw-page .el-input__wrapper {
+  border-radius: 8px;
+}
+
+.rw-page .el-input__wrapper:hover {
+  box-shadow: 0 0 0 1px #d4af37 inset;
+}
+
+.rw-page .el-input__wrapper.is-focus {
+  box-shadow: 0 0 0 1px #d4af37 inset, 0 0 8px rgba(212, 175, 55, 0.2);
+}
+
+.rw-page .el-input__prefix-inner > .el-icon {
+  color: #d4af37;
+}
+
+.rw-page .el-select .el-input__wrapper,
+.rw-page .el-select__wrapper {
+  border-radius: 8px;
+}
+
+.rw-page .el-tabs__active-bar {
+  background-color: #d4af37;
+}
+
+.rw-page .el-tabs__item {
+  font-size: 14px;
+  color: #606266;
+}
+
+.rw-page .el-tabs__item:hover,
+.rw-page .el-tabs__item.is-active {
+  color: #303133;
+  font-weight: 600;
+}
+
+.rw-banner {
+  margin: 12px 20px 0;
+}
+
+@media (max-width: 1024px) {
+  .rw-shell {
+    flex-direction: column;
+    min-height: auto;
+  }
+}

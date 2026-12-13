@@ -372,7 +372,7 @@ watch(() => props.attached, (newVal) => {
     stackOutput.value = ''
     currentThread.value = null
   }
-})
+}, { immediate: true })
 </script>
 
 <style scoped>

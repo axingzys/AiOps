@@ -15,7 +15,7 @@ type DNSProvider struct {
 
 	Name     string `gorm:"type:varchar(100);not null" json:"name"`
 	Provider string `gorm:"type:varchar(50);not null" json:"provider"` // aliyun/cloudflare/huawei/aws_route53
-	Config   string `gorm:"type:text;not null" json:"-"`               // 配置JSON(加密) - 列表不返回
+	Config   string `gorm:"type:longtext;not null" json:"-"`           // 配置JSON(加密) - 列表不返回
 	Email    string `gorm:"type:varchar(255)" json:"email"`            // 联系邮箱
 	Phone    string `gorm:"type:varchar(50)" json:"phone"`             // 联系电话
 	Enabled  bool   `gorm:"default:true" json:"enabled"`

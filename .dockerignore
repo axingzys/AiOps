@@ -27,10 +27,16 @@ dist/
 .docker-build/
 data/
 agent-bundles/
+secrets/
+**/secrets/
 
 # Git
 .git/
+.codegraph/
+.codex/
+.agents/
 .gitignore
+.worktrees/
 
 # Docker
 Dockerfile

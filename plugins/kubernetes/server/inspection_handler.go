@@ -86,6 +86,9 @@ func (h *InspectionHandler) StartInspection(c *gin.Context) {
 
 	inspection, err := h.inspectionService.StartInspection(c.Request.Context(), inspectionReq)
 	if err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "启动巡检失败: " + err.Error(),
@@ -111,6 +114,10 @@ func (h *InspectionHandler) StartInspection(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/plugins/kubernetes/inspection/progress/{inspectionId} [get]
 func (h *InspectionHandler) GetInspectionProgress(c *gin.Context) {
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
 	inspectionID, err := strconv.ParseUint(c.Param("inspectionId"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -120,8 +127,11 @@ func (h *InspectionHandler) GetInspectionProgress(c *gin.Context) {
 		return
 	}
 
-	progress, err := h.inspectionService.GetInspectionProgress(c.Request.Context(), inspectionID)
+	progress, err := h.inspectionService.GetInspectionProgress(c.Request.Context(), inspectionID, userID)
 	if err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取进度失败: " + err.Error(),
@@ -145,6 +155,10 @@ func (h *InspectionHandler) GetInspectionProgress(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/plugins/kubernetes/inspection/result/{inspectionId} [get]
 func (h *InspectionHandler) GetInspectionResult(c *gin.Context) {
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
 	inspectionID, err := strconv.ParseUint(c.Param("inspectionId"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -154,8 +168,11 @@ func (h *InspectionHandler) GetInspectionResult(c *gin.Context) {
 		return
 	}
 
-	inspection, result, err := h.inspectionService.GetInspectionResult(c.Request.Context(), inspectionID)
+	inspection, result, err := h.inspectionService.GetInspectionResult(c.Request.Context(), inspectionID, userID)
 	if err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取结果失败: " + err.Error(),
@@ -184,7 +201,19 @@ func (h *InspectionHandler) GetInspectionResult(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/plugins/kubernetes/inspection/history [get]
 func (h *InspectionHandler) GetInspectionHistory(c *gin.Context) {
-	clusterID, _ := strconv.ParseUint(c.Query("clusterId"), 10, 64)
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+	var clusterID uint64
+	if value := c.Query("clusterId"); value != "" {
+		parsed, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || parsed == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "无效的集群ID"})
+			return
+		}
+		clusterID = parsed
+	}
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
 
@@ -195,8 +224,11 @@ func (h *InspectionHandler) GetInspectionHistory(c *gin.Context) {
 		pageSize = 10
 	}
 
-	items, total, err := h.inspectionService.GetInspectionHistory(c.Request.Context(), clusterID, page, pageSize)
+	items, total, err := h.inspectionService.GetInspectionHistory(c.Request.Context(), clusterID, page, pageSize, userID)
 	if err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取历史失败: " + err.Error(),
@@ -225,6 +257,10 @@ func (h *InspectionHandler) GetInspectionHistory(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/plugins/kubernetes/inspection/{inspectionId} [delete]
 func (h *InspectionHandler) DeleteInspection(c *gin.Context) {
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
 	inspectionID, err := strconv.ParseUint(c.Param("inspectionId"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -234,7 +270,10 @@ func (h *InspectionHandler) DeleteInspection(c *gin.Context) {
 		return
 	}
 
-	if err := h.inspectionService.DeleteInspection(c.Request.Context(), inspectionID); err != nil {
+	if err := h.inspectionService.DeleteInspection(c.Request.Context(), inspectionID, userID); err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "删除失败: " + err.Error(),
@@ -258,6 +297,10 @@ func (h *InspectionHandler) DeleteInspection(c *gin.Context) {
 // @Success 200 {file} file
 // @Router /api/v1/plugins/kubernetes/inspection/export/{inspectionId} [get]
 func (h *InspectionHandler) ExportInspection(c *gin.Context) {
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
 	inspectionID, err := strconv.ParseUint(c.Param("inspectionId"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -269,8 +312,11 @@ func (h *InspectionHandler) ExportInspection(c *gin.Context) {
 
 	format := c.DefaultQuery("format", "excel")
 
-	inspection, result, err := h.inspectionService.GetInspectionResult(c.Request.Context(), inspectionID)
+	inspection, result, err := h.inspectionService.GetInspectionResult(c.Request.Context(), inspectionID, userID)
 	if err != nil {
+		if writeGovernanceAccessError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取结果失败: " + err.Error(),

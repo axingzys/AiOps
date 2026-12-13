@@ -149,6 +149,7 @@
                 <p>您的账户已受两步验证保护</p>
               </div>
               <div class="status-actions">
+                <el-button @click="handleSetupMFA" :loading="mfaSetupLoading">更换验证器</el-button>
                 <el-button @click="showRegenerateDialog = true">
                   重新生成备用码
                 </el-button>
@@ -279,10 +280,10 @@
 
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed, nextTick } from 'vue'
-import { ElMessage, type FormInstance } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { UserFilled, WarningFilled, CircleCheckFilled } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
-import { updateUser, changePassword } from '@/api/user'
+import { updateProfile, changePassword } from '@/api/user'
 import { uploadAvatar, updateUserAvatar } from '@/api/upload'
 import {
   getMFAStatus,
@@ -311,7 +312,6 @@ const profileFormRef = ref<FormInstance>()
 const passwordFormRef = ref<FormInstance>()
 
 const profileForm = reactive({
-  id: 0,
   username: '',
   realName: '',
   email: '',
@@ -359,7 +359,6 @@ const loadUserInfo = async () => {
   try {
     // 如果 store 中已有用户信息，先显示出来
     if (userStore.userInfo) {
-      profileForm.id = userStore.userInfo.ID || userStore.userInfo.id
       profileForm.username = userStore.userInfo.username
       profileForm.realName = userStore.userInfo.realName || ''
       profileForm.email = userStore.userInfo.email || ''
@@ -372,7 +371,6 @@ const loadUserInfo = async () => {
 
     // 刷新后再次更新表单，确保数据最新
     if (userStore.userInfo) {
-      profileForm.id = userStore.userInfo.ID || userStore.userInfo.id
       profileForm.username = userStore.userInfo.username
       profileForm.realName = userStore.userInfo.realName || ''
       profileForm.email = userStore.userInfo.email || ''
@@ -464,7 +462,7 @@ const handleUpdateProfile = async () => {
     if (valid) {
       updateLoading.value = true
       try {
-        await updateUser(profileForm.id, {
+        await updateProfile({
           realName: profileForm.realName,
           email: profileForm.email,
           phone: profileForm.phone
@@ -474,7 +472,6 @@ const handleUpdateProfile = async () => {
         await userStore.getProfile()
         // 更新表单数据
         if (userStore.userInfo) {
-          profileForm.id = userStore.userInfo.ID || userStore.userInfo.id
           profileForm.username = userStore.userInfo.username
           profileForm.realName = userStore.userInfo.realName || ''
           profileForm.email = userStore.userInfo.email || ''
@@ -528,7 +525,7 @@ const showSetupDialog = ref(false)
 const showDisableDialog = ref(false)
 const showRegenerateDialog = ref(false)
 const showBackupCodesDialog = ref(false)
-const mfaSetupData = ref({ qrCodeUrl: '', manualCode: '' })
+const mfaSetupData = ref({ qrCodeUrl: '', manualCode: '', enrollmentId: '' })
 const verifyCode = ref('')
 const disableCode = ref('')
 const regenerateCode = ref('')
@@ -548,9 +545,21 @@ const loadMFAStatus = async () => {
 
 // 设置MFA
 const handleSetupMFA = async () => {
+  let currentCode: string | undefined
+  if (mfaStatus.value.isEnabled) {
+    try {
+      const { value } = await ElMessageBox.prompt('请输入当前验证器的 6 位验证码', '更换验证器', {
+        inputPattern: /^\d{6}$/,
+        inputErrorMessage: '请输入 6 位验证码'
+      })
+      currentCode = value
+    } catch {
+      return
+    }
+  }
   mfaSetupLoading.value = true
   try {
-    const res = await setupMFA()
+    const res = await setupMFA(currentCode)
     if (res) {
       mfaSetupData.value = res
       showSetupDialog.value = true
@@ -570,7 +579,9 @@ const handleEnableMFA = async () => {
   }
 
   try {
-    await enableMFA(verifyCode.value)
+    const result = await enableMFA(mfaSetupData.value.enrollmentId, verifyCode.value)
+    backupCodes.value = result.backupCodes
+    showBackupCodesDialog.value = true
     ElMessage.success('两步验证已启用')
     showSetupDialog.value = false
     verifyCode.value = ''

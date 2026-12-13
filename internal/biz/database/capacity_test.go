@@ -1,6 +1,7 @@
 package database
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -84,4 +85,47 @@ func findSnapshotByObject(items []*DatabaseCapacitySnapshot, objectType, schemaN
 		}
 	}
 	return nil
+}
+
+func TestCapacityTopDetailsKeepWholeDatabaseTotals(t *testing.T) {
+	tables := make([]*DatabaseTable, 150)
+	var expected int64
+	for i := range tables {
+		tables[i] = &DatabaseTable{SchemaName: "app", Name: fmt.Sprintf("t%03d", i), DataSizeBytes: int64(i + 1), IndexSizeBytes: 10}
+		expected += int64(i + 11)
+	}
+	snapshots := buildCapacitySnapshots(&DatabaseInstance{Model: gorm.Model{ID: 1}, ConnectionDatabase: "target_b"}, []*DatabaseSchema{{SchemaName: "app"}}, tables, time.Now())
+	total := findInstanceCapacitySnapshot(snapshots)
+	schema := findSnapshotByObject(snapshots, DatabaseCapacityObjectSchema, "app", "")
+	if total.TotalSizeBytes != expected || total.TableCount != 150 || schema.TotalSizeBytes != expected || schema.TableCount != 150 {
+		t.Fatalf("Top limit changed full totals: %+v %+v", total, schema)
+	}
+	count := 0
+	for _, s := range snapshots {
+		if s.ObjectType == DatabaseCapacityObjectTable {
+			count++
+			if s.DatabaseName != "target_b" {
+				t.Fatal("target database scope missing")
+			}
+			if s.TotalSizeBytes < 61 {
+				t.Fatalf("small table retained instead of Top: %+v", s)
+			}
+		}
+	}
+	if count != 100 {
+		t.Fatalf("stored details=%d", count)
+	}
+}
+
+func TestCapacityTrendUsesSampleTimeInsteadOfRequestTime(t *testing.T) {
+	sampledAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	instance := &DatabaseInstance{Model: gorm.Model{ID: 1}, DBType: DBTypeMySQL}
+	view := buildCapacityTrendVO(instance, "7d", []*DatabaseCapacitySnapshot{{CollectedAt: sampledAt, TotalSizeBytes: 100}}, nil, nil)
+	if view.CollectedAt != view.Points[0].CollectedAt || view.CollectedAt != sampledAt.Format("2006-01-02 15:04:05") {
+		t.Fatalf("request time reported as sample time: %+v", view)
+	}
+	empty := buildCapacityTrendVO(instance, "7d", nil, nil, nil)
+	if empty.CollectedAt != "" {
+		t.Fatal("empty history must not report a new sample time")
+	}
 }

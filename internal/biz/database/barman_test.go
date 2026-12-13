@@ -2,9 +2,67 @@ package database
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestBarmanServerIDFromBackupTask(t *testing.T) {
+	tests := []struct {
+		name        string
+		scopeConfig string
+		want        uint
+		wantErr     string
+	}{
+		{
+			name:        "numeric id",
+			scopeConfig: `{"barmanServerId":25}`,
+			want:        25,
+		},
+		{
+			name:        "string id",
+			scopeConfig: `{"barmanServerId":"25"}`,
+			want:        25,
+		},
+		{
+			name:        "empty config",
+			scopeConfig: "",
+			wantErr:     "缺少范围配置",
+		},
+		{
+			name:        "invalid json",
+			scopeConfig: `{"barmanServerId":25`,
+			wantErr:     "不是合法 JSON",
+		},
+		{
+			name:        "missing id",
+			scopeConfig: `{"runnerHostId":29}`,
+			wantErr:     "缺少 barmanServerId",
+		},
+		{
+			name:        "invalid id",
+			scopeConfig: `{"barmanServerId":0}`,
+			wantErr:     "必须是正整数",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := barmanServerIDFromBackupTask(&DatabaseBackupTask{ScopeConfig: tt.scopeConfig})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("unexpected id: got %d want %d", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestParseBarmanServerMetadata(t *testing.T) {
 	raw := `{
@@ -37,6 +95,162 @@ func TestParseBarmanServerMetadata(t *testing.T) {
 	}
 }
 
+func TestBuildBarmanManagedConfigDisablesArchiverWhenSourceArchiveOff(t *testing.T) {
+	server := &DatabaseBarmanServer{
+		SourceInstanceID:         47,
+		Name:                     "pg-main",
+		BarmanServerName:         "pg_47_192.168.1.15-pg",
+		BackupMethod:             "postgres",
+		StreamingArchiverEnabled: true,
+		ArchiverEnabled:          true,
+		RetentionPolicy:          "RECOVERY WINDOW OF 30 DAYS",
+	}
+	runtime := &barmanRuntimeConfig{
+		SourceHost:      "192.168.1.15",
+		SourcePort:      5432,
+		DatabaseName:    "postgres",
+		Username:        "postgres",
+		SSLMode:         "disable",
+		PostgreSQLMajor: "14",
+		ArchiveMode:     "off",
+	}
+	config := buildBarmanManagedConfig(server, runtime)
+	if !strings.Contains(config, "streaming_archiver = on") {
+		t.Fatalf("expected streaming archiver enabled, got:\n%s", config)
+	}
+	if !strings.Contains(config, "archiver = off") {
+		t.Fatalf("expected archiver disabled when source archive_mode is off, got:\n%s", config)
+	}
+	if !strings.Contains(config, "slot_name = barman_pg_47") {
+		t.Fatalf("expected deterministic slot name, got:\n%s", config)
+	}
+}
+
+func TestDefaultBarmanSlotNameIgnoresInvalidStoredSlot(t *testing.T) {
+	server := &DatabaseBarmanServer{
+		SourceInstanceID: 47,
+		SlotName:         "30",
+	}
+	if got := defaultBarmanSlotName(server); got != "barman_pg_47" {
+		t.Fatalf("expected invalid stored slot to fall back to default, got %q", got)
+	}
+	server.SlotName = "custom_slot_1"
+	if got := defaultBarmanSlotName(server); got != "custom_slot_1" {
+		t.Fatalf("expected valid custom slot, got %q", got)
+	}
+}
+
+func TestBuildBarmanManagedConfigEnablesArchiverWhenSourceArchiveOn(t *testing.T) {
+	server := &DatabaseBarmanServer{
+		BarmanServerName:         "pg-main",
+		StreamingArchiverEnabled: true,
+		ArchiverEnabled:          true,
+	}
+	runtime := &barmanRuntimeConfig{
+		SourceHost:   "127.0.0.1",
+		SourcePort:   5432,
+		DatabaseName: "postgres",
+		Username:     "postgres",
+		SSLMode:      "disable",
+		ArchiveMode:  "on",
+	}
+	config := buildBarmanManagedConfig(server, runtime)
+	if !strings.Contains(config, "archiver = on") {
+		t.Fatalf("expected archiver enabled when source archive_mode is on, got:\n%s", config)
+	}
+}
+
+func TestBuildBarmanManagedConfigDefaultsInvalidRetentionPolicy(t *testing.T) {
+	server := &DatabaseBarmanServer{
+		BarmanServerName: "pg-main",
+		RetentionPolicy:  `{"description":"Minimum redundancy requirements","message":"satisfied (0/0)"}`,
+	}
+	runtime := &barmanRuntimeConfig{
+		SourceHost:   "127.0.0.1",
+		SourcePort:   5432,
+		DatabaseName: "postgres",
+		Username:     "postgres",
+		SSLMode:      "disable",
+	}
+	config := buildBarmanManagedConfig(server, runtime)
+	if strings.Contains(config, `{"description"`) {
+		t.Fatalf("generated config must not include status JSON as retention policy:\n%s", config)
+	}
+	if !strings.Contains(config, "retention_policy = "+defaultBarmanRetentionPolicy) {
+		t.Fatalf("expected default retention policy, got:\n%s", config)
+	}
+}
+
+func TestParseBarmanServerMetadataIgnoresStatusRetentionSummary(t *testing.T) {
+	raw := `{
+		"pg-main": {
+			"minimum_redundancy": {"description":"Minimum redundancy requirements","message":"satisfied (0/0)"},
+			"retention_policies": {"description":"Retention policies","message":"not enforced"}
+		}
+	}`
+	metadata := parseBarmanServerMetadata(raw, "pg-main")
+	if metadata.RetentionPolicy != "" {
+		t.Fatalf("status summary must not overwrite configured retention policy: %s", metadata.RetentionPolicy)
+	}
+}
+
+func TestBuildBarmanEnsureConfigDoesNotOverwriteRunnerTmp(t *testing.T) {
+	server := &DatabaseBarmanServer{BarmanServerName: "pg-main"}
+	runtime := &barmanRuntimeConfig{
+		SourceHost:       "127.0.0.1",
+		SourcePort:       5432,
+		DatabaseName:     "postgres",
+		Username:         "postgres",
+		Password:         "secret",
+		ManagedConfig:    true,
+		ManagedConfigURI: "/etc/barman.d/pg-main.conf",
+	}
+	script := strings.Join(buildBarmanEnsureConfigLines(server, runtime), "\n")
+	if strings.Contains(script, `; tmp="${target}.opshub.$$"`) || strings.Contains(script, ` tmp="${target}.opshub.$$"`) {
+		t.Fatalf("pgpass helper must not overwrite main runner tmp variable:\n%s", script)
+	}
+	if !strings.Contains(script, `pgpass_tmp="${target}.opshub.$$"`) {
+		t.Fatalf("expected isolated pgpass temp variable:\n%s", script)
+	}
+}
+
+func TestBuildBarmanBackupScriptSwitchesWALBeforeBackup(t *testing.T) {
+	server := &DatabaseBarmanServer{BarmanServerName: "pg-main"}
+	script := buildBarmanBackupScript(server)
+	switchIndex := strings.Index(script, `run_barman switch-wal --archive --archive-timeout`)
+	backupIndex := strings.Index(script, `run_barman backup --wait --wait-timeout "$BACKUP_WAIT_TIMEOUT_SECONDS" "$SERVER"`)
+	if switchIndex < 0 {
+		t.Fatalf("expected backup script to switch WAL before backup, got:\n%s", script)
+	}
+	if backupIndex < 0 {
+		t.Fatalf("expected backup script to wait for required WALs during barman backup, got:\n%s", script)
+	}
+	if switchIndex > backupIndex {
+		t.Fatalf("expected switch-wal before backup, got:\n%s", script)
+	}
+	if !strings.Contains(script, `OPSHUB_BARMAN_SWITCH_WAL_EXIT`) {
+		t.Fatalf("expected switch-wal marker in backup script, got:\n%s", script)
+	}
+}
+
+func TestBuildBarmanWALSyncScriptDoesNotSwitchWALAndSkipsFailedBackups(t *testing.T) {
+	server := &DatabaseBarmanServer{BarmanServerName: "pg-main"}
+	script := buildBarmanWALSyncScript(server, 10)
+	if strings.Contains(script, "switch-wal") {
+		t.Fatalf("WAL sync script must not switch WAL; it should only sync existing catalog:\n%s", script)
+	}
+	for _, want := range []string{
+		`backup_status="$(extract_show_status "$show_json")"`,
+		`DONE|WAITING_FOR_WALS`,
+		`continue`,
+		`run_barman list-files "$SERVER" "$backup_id"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("WAL sync script missing %q:\n%s", want, script)
+		}
+	}
+}
+
 func TestParseBarmanBackupCatalog(t *testing.T) {
 	raw := `{
 		"pg-main": {
@@ -66,6 +280,42 @@ func TestParseBarmanBackupCatalog(t *testing.T) {
 	}
 	if record.TimelineID != "3" || record.WALStart == "" || record.WALEnd == "" || record.StartLSN == "" || record.EndLSN == "" {
 		t.Fatalf("unexpected WAL metadata: %+v", record)
+	}
+}
+
+func TestShouldSyncBarmanBackupCatalogSkipsFailedBackups(t *testing.T) {
+	if shouldSyncBarmanBackupCatalog(barmanBackupCatalogRecord{Status: DatabaseBackupStatusFailed}) {
+		t.Fatalf("failed Barman backups must not be synced into backup records")
+	}
+	if shouldSyncBarmanBackupCatalog(barmanBackupCatalogRecord{Status: DatabaseBackupStatusRunning}) {
+		t.Fatalf("running Barman backups must not be synced into backup records")
+	}
+	if !shouldSyncBarmanBackupCatalog(barmanBackupCatalogRecord{Status: DatabaseBackupStatusSuccess}) {
+		t.Fatalf("successful Barman backups should be synced")
+	}
+}
+
+func TestDeriveBarmanCheckStatusTreatsOnlyFailedBackupsAsHealthy(t *testing.T) {
+	raw := `{
+		"pg-main": {
+			"postgresql": {"status": "OK"},
+			"receive_wal_running": {"status": "OK"},
+			"failed_backups": {"status": "FAILED", "hint": "there are 1 failed backups"}
+		}
+	}`
+	if got := deriveBarmanCheckStatus(1, raw, "pg-main"); got != DatabaseBarmanServerStatusHealthy {
+		t.Fatalf("expected only failed_backups to be treated as healthy, got %s", got)
+	}
+
+	raw = `{
+		"pg-main": {
+			"postgresql": {"status": "OK"},
+			"wal_archive": {"status": "FAILED", "hint": "please make sure WAL shipping is setup"},
+			"failed_backups": {"status": "FAILED", "hint": "there are 1 failed backups"}
+		}
+	}`
+	if got := deriveBarmanCheckStatus(1, raw, "pg-main"); got != DatabaseBarmanServerStatusDegraded {
+		t.Fatalf("expected wal_archive failure to remain degraded, got %s", got)
 	}
 }
 

@@ -45,6 +45,32 @@ type NginxRepository struct {
 	tableExistsCache sync.Map // map[string]bool
 }
 
+func applyFactScope(query *gorm.DB, alias, scope string) *gorm.DB {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	switch scope {
+	case "page", "pv":
+		return query.Where(prefix+"include_in_pv = ?", true)
+	case "session":
+		return query.Where(prefix+"include_in_session = ?", true)
+	case "security":
+		return query.Where(prefix+"include_in_security_stats = ?", true)
+	case "error", "errors":
+		return query.Where(prefix+"include_in_error_stats = ?", true)
+	case "api":
+		return query.Where(prefix+"is_api_request = ?", true)
+	case "static":
+		return query.Where(prefix+"is_static_asset = ?", true)
+	case "bot":
+		return query.Where(prefix+"is_bot = ?", true)
+	default:
+		return query
+	}
+}
+
 // NewNginxRepository 创建仓库实例
 func NewNginxRepository(db *gorm.DB) *NginxRepository {
 	return &NginxRepository{db: db}
@@ -61,8 +87,16 @@ func (r *NginxRepository) tableExists(tableName string) bool {
 	var count int64
 	r.db.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", tableName).Scan(&count)
 	exists := count > 0
-	r.tableExistsCache.Store(tableName, exists)
+	// Do not cache a positive legacy result across the controlled table DROP.
+	if !exists || (tableName != "nginx_access_logs" && tableName != "nginx_daily_stats" && tableName != "nginx_hourly_stats") {
+		r.tableExistsCache.Store(tableName, exists)
+	}
 	return exists
+}
+
+// TableExists checks whether a plugin table exists.
+func (r *NginxRepository) TableExists(tableName string) bool {
+	return r.tableExists(tableName)
 }
 
 // ============== 数据源操作 ==============
@@ -103,6 +137,27 @@ func (r *NginxRepository) DeleteSource(id uint) error {
 		if r.tableExists("nginx_agg_daily") {
 			tx.Where("source_id = ?", id).Delete(&model.NginxAggDaily{})
 		}
+		if r.tableExists("nginx_collect_batches") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxCollectBatch{})
+		}
+		if r.tableExists("nginx_collect_locks") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxCollectLock{})
+		}
+		if r.tableExists("nginx_collect_checkpoints") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxCollectCheckpoint{})
+		}
+		if r.tableExists("nginx_source_health") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxSourceHealth{})
+		}
+		if r.tableExists("nginx_visitors") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxVisitor{})
+		}
+		if r.tableExists("nginx_sessions") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxSession{})
+		}
+		if r.tableExists("nginx_session_rebuild_jobs") {
+			tx.Where("source_id = ?", id).Delete(&model.NginxSessionRebuildJob{})
+		}
 		// 删除数据源
 		if err := tx.Delete(&model.NginxSource{}, id).Error; err != nil {
 			return err
@@ -122,7 +177,7 @@ func (r *NginxRepository) GetSourceByID(id uint) (*model.NginxSource, error) {
 }
 
 // ListSources 获取数据源列表
-func (r *NginxRepository) ListSources(page, pageSize int, sourceType string, status *int) ([]model.NginxSource, int64, error) {
+func (r *NginxRepository) ListSources(page, pageSize int, sourceType string, status *int, clusterID *uint, namespace string) ([]model.NginxSource, int64, error) {
 	var sources []model.NginxSource
 	var total int64
 
@@ -133,6 +188,12 @@ func (r *NginxRepository) ListSources(page, pageSize int, sourceType string, sta
 	}
 	if status != nil {
 		query = query.Where("status = ?", *status)
+	}
+	if clusterID != nil && *clusterID > 0 {
+		query = query.Where("cluster_id = ?", *clusterID)
+	}
+	if namespace = strings.TrimSpace(namespace); namespace != "" {
+		query = query.Where("namespace = ?", namespace)
 	}
 
 	err := query.Count(&total).Error
@@ -426,7 +487,7 @@ func (r *NginxRepository) ListFactAccessLogs(sourceID uint, page, pageSize int, 
 	var logs []model.NginxFactAccessLog
 	var total int64
 
-	query := r.db.Model(&model.NginxFactAccessLog{}).Where("source_id = ?", sourceID)
+	query := r.db.Table(FactHistoryTable).Where("source_id = ?", sourceID)
 
 	if startTime != nil {
 		query = query.Where("timestamp >= ?", startTime)
@@ -437,7 +498,12 @@ func (r *NginxRepository) ListFactAccessLogs(sourceID uint, page, pageSize int, 
 
 	if filters != nil {
 		if status, ok := filters["status"]; ok && status != 0 {
-			query = query.Where("status = ?", status)
+			statusInt := status.(int)
+			if statusInt > 0 && statusInt < 10 {
+				query = query.Where("status >= ? AND status < ?", statusInt*100, (statusInt+1)*100)
+			} else {
+				query = query.Where("status = ?", statusInt)
+			}
 		}
 		if method, ok := filters["method"]; ok && method != "" {
 			query = query.Where("method = ?", method)
@@ -459,117 +525,28 @@ func (r *NginxRepository) ListFactAccessLogs(sourceID uint, page, pageSize int, 
 }
 
 // ListFactAccessLogsWithDimensions 获取带维度信息的访问日志
-func (r *NginxRepository) ListFactAccessLogsWithDimensions(sourceID uint, page, pageSize int, startTime, endTime *time.Time, filters map[string]interface{}) ([]model.AccessLogView, int64, error) {
-	var views []model.AccessLogView
-	var total int64
-
-	// 检查新表是否存在
-	if r.tableExists("nginx_fact_access_logs") {
-		baseQuery := r.db.Table("nginx_fact_access_logs f").
-			Select(`f.id, f.timestamp, f.method, f.protocol, f.status, f.body_bytes_sent, f.request_time,
-				i.ip_address as remote_addr, i.country, i.city,
-				u.url_path as uri, u.host,
-				ref.referer_url as http_referer,
-				ua.browser, ua.os, ua.device_type, ua.is_bot`).
-			Joins("LEFT JOIN nginx_dim_ip i ON f.ip_id = i.id").
-			Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").
-			Joins("LEFT JOIN nginx_dim_referer ref ON f.referer_id = ref.id").
-			Joins("LEFT JOIN nginx_dim_user_agent ua ON f.ua_id = ua.id").
-			Where("f.source_id = ?", sourceID)
-
-		if startTime != nil {
-			baseQuery = baseQuery.Where("f.timestamp >= ?", startTime)
-		}
-		if endTime != nil {
-			baseQuery = baseQuery.Where("f.timestamp <= ?", endTime)
-		}
-
-		if filters != nil {
-			if ip, ok := filters["remoteAddr"]; ok && ip != "" {
-				baseQuery = baseQuery.Where("i.ip_address LIKE ?", "%"+ip.(string)+"%")
-			}
-			if uri, ok := filters["uri"]; ok && uri != "" {
-				baseQuery = baseQuery.Where("u.url_path LIKE ?", "%"+uri.(string)+"%")
-			}
-			if status, ok := filters["status"]; ok && status != 0 {
-				baseQuery = baseQuery.Where("f.status = ?", status)
-			}
-			if method, ok := filters["method"]; ok && method != "" {
-				baseQuery = baseQuery.Where("f.method = ?", method)
-			}
-			if host, ok := filters["host"]; ok && host != "" {
-				baseQuery = baseQuery.Where("u.host LIKE ?", "%"+host.(string)+"%")
-			}
-		}
-
-		countQuery := r.db.Table("(?) as sub", baseQuery).Count(&total)
-		if countQuery.Error == nil && total > 0 {
-			offset := (page - 1) * pageSize
-			err := baseQuery.Offset(offset).Limit(pageSize).Order("f.timestamp DESC").Find(&views).Error
-			if err == nil {
-				return views, total, nil
-			}
-		}
-	}
-
-	// 回退到旧表
-	var logs []model.NginxAccessLog
-	query := r.db.Model(&model.NginxAccessLog{}).Where("source_id = ?", sourceID)
-
-	if startTime != nil {
-		query = query.Where("timestamp >= ?", startTime)
-	}
-	if endTime != nil {
-		query = query.Where("timestamp <= ?", endTime)
-	}
-
-	if filters != nil {
-		if ip, ok := filters["remoteAddr"]; ok && ip != "" {
-			query = query.Where("remote_addr LIKE ?", "%"+ip.(string)+"%")
-		}
-		if uri, ok := filters["uri"]; ok && uri != "" {
-			query = query.Where("uri LIKE ?", "%"+uri.(string)+"%")
-		}
-		if status, ok := filters["status"]; ok && status != 0 {
-			query = query.Where("status = ?", status)
-		}
-		if method, ok := filters["method"]; ok && method != "" {
-			query = query.Where("method = ?", method)
-		}
-		if host, ok := filters["host"]; ok && host != "" {
-			query = query.Where("host LIKE ?", "%"+host.(string)+"%")
-		}
-	}
-
-	err := query.Count(&total).Error
+func (r *NginxRepository) ListFactAccessLogsWithDimensions(sourceID uint, page, pageSize int, startTime, endTime *time.Time, filters map[string]interface{}) ([]model.AccessLogView, int64, bool, error) {
+	logs, total, timing, err := r.ListAccessLogs(sourceID, page, pageSize, startTime, endTime, filters)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-
-	offset := (page - 1) * pageSize
-	err = query.Offset(offset).Limit(pageSize).Order("timestamp DESC").Find(&logs).Error
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// 转换为 AccessLogView
+	views := make([]model.AccessLogView, 0, len(logs))
 	for _, log := range logs {
-		views = append(views, model.AccessLogView{
-			ID:            log.ID,
-			Timestamp:     log.Timestamp,
-			RemoteAddr:    log.RemoteAddr,
-			Method:        log.Method,
-			URI:           log.URI,
-			Host:          log.Host,
-			Protocol:      log.Protocol,
-			Status:        log.Status,
-			BodyBytesSent: log.BodyBytesSent,
-			RequestTime:   log.RequestTime,
-			HTTPReferer:   log.HTTPReferer,
-		})
+		views = append(views, model.AccessLogView{ID: log.ID, Timestamp: log.Timestamp, RemoteAddr: log.RemoteAddr, OriginalRemoteAddr: log.OriginalRemoteAddr, RealIPSource: log.RealIPSource, Country: log.Country, City: log.City, Method: log.Method, URI: log.URI, Host: log.Host, Protocol: log.Protocol, Status: log.Status, BodyBytesSent: log.BodyBytesSent, RequestTime: log.RequestTime, HTTPReferer: log.HTTPReferer, Browser: log.Browser, OS: log.OS, DeviceType: log.DeviceType, IsBot: log.IsBot})
 	}
+	return views, total, timing, nil
+}
 
-	return views, total, nil
+func queryHasPositiveRequestTime(query *gorm.DB, idColumn, timeColumn string) (bool, error) {
+	var ids []uint
+	err := query.Session(&gorm.Session{}).
+		Where(timeColumn+" > ?", 0).
+		Limit(1).
+		Pluck(idColumn, &ids).Error
+	if err != nil {
+		return false, err
+	}
+	return len(ids) > 0, nil
 }
 
 // DeleteOldFactAccessLogs 删除过期访问日志事实
@@ -579,68 +556,9 @@ func (r *NginxRepository) DeleteOldFactAccessLogs(sourceID uint, beforeTime time
 
 // ============== 旧版访问日志操作 (兼容) ==============
 
-// CreateAccessLog 创建访问日志
-func (r *NginxRepository) CreateAccessLog(log *model.NginxAccessLog) error {
-	return r.db.Create(log).Error
-}
-
-// BatchCreateAccessLogs 批量创建访问日志
-func (r *NginxRepository) BatchCreateAccessLogs(logs []model.NginxAccessLog) error {
-	if len(logs) == 0 {
-		return nil
-	}
-	return r.db.CreateInBatches(logs, 1000).Error
-}
-
 // ListAccessLogs 获取访问日志列表
-func (r *NginxRepository) ListAccessLogs(sourceID uint, page, pageSize int, startTime, endTime *time.Time, filters map[string]interface{}) ([]model.NginxAccessLog, int64, error) {
-	var logs []model.NginxAccessLog
-	var total int64
-
-	query := r.db.Model(&model.NginxAccessLog{}).Where("source_id = ?", sourceID)
-
-	if startTime != nil {
-		query = query.Where("timestamp >= ?", startTime)
-	}
-	if endTime != nil {
-		query = query.Where("timestamp <= ?", endTime)
-	}
-
-	if filters != nil {
-		if ip, ok := filters["remoteAddr"]; ok && ip != "" {
-			query = query.Where("remote_addr LIKE ?", "%"+ip.(string)+"%")
-		}
-		if uri, ok := filters["uri"]; ok && uri != "" {
-			query = query.Where("uri LIKE ?", "%"+uri.(string)+"%")
-		}
-		if status, ok := filters["status"]; ok && status != 0 {
-			query = query.Where("status = ?", status)
-		}
-		if method, ok := filters["method"]; ok && method != "" {
-			query = query.Where("method = ?", method)
-		}
-		if host, ok := filters["host"]; ok && host != "" {
-			query = query.Where("host LIKE ?", "%"+host.(string)+"%")
-		}
-	}
-
-	err := query.Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-
-	offset := (page - 1) * pageSize
-	err = query.Offset(offset).Limit(pageSize).Order("timestamp DESC").Find(&logs).Error
-	if err != nil {
-		return nil, 0, err
-	}
-
-	return logs, total, nil
-}
-
-// DeleteOldAccessLogs 删除过期访问日志
-func (r *NginxRepository) DeleteOldAccessLogs(sourceID uint, beforeTime time.Time) error {
-	return r.db.Where("source_id = ? AND timestamp < ?", sourceID, beforeTime).Delete(&model.NginxAccessLog{}).Error
+func (r *NginxRepository) ListAccessLogs(sourceID uint, page, pageSize int, startTime, endTime *time.Time, filters map[string]interface{}) ([]model.NginxAccessLog, int64, bool, error) {
+	return r.listUnifiedAccessLogs(sourceID, page, pageSize, startTime, endTime, filters)
 }
 
 // ============== 新版聚合表操作 ==============
@@ -720,90 +638,26 @@ func (r *NginxRepository) ListAllAggDaily(startDate, endDate time.Time) ([]model
 
 // ============== 旧版统计操作 (兼容) ==============
 
-// CreateOrUpdateDailyStats 创建或更新日统计
-func (r *NginxRepository) CreateOrUpdateDailyStats(stats *model.NginxDailyStats) error {
-	return r.db.Save(stats).Error
-}
+// reportStatsColumns preserves the existing report payload while querying only new aggregates.
+const reportStatsColumns = "id,source_id,total_requests,unique_ips AS unique_visitors,total_bandwidth,avg_response_time,status_2xx,status_3xx,status_4xx,status_5xx,created_at"
 
-// GetDailyStats 获取日统计数据
-func (r *NginxRepository) GetDailyStats(sourceID uint, date time.Time) (*model.NginxDailyStats, error) {
-	var stats model.NginxDailyStats
-	err := r.db.Where("source_id = ? AND date = ?", sourceID, date).First(&stats).Error
-	if err != nil {
-		return nil, err
-	}
-	return &stats, nil
-}
-
-// ListDailyStats 获取日统计列表
+// ListDailyStats reads daily aggregate data using the existing report fields.
 func (r *NginxRepository) ListDailyStats(sourceID uint, startDate, endDate time.Time) ([]model.NginxDailyStats, error) {
 	var stats []model.NginxDailyStats
-	err := r.db.Where("source_id = ? AND date >= ? AND date <= ?", sourceID, startDate, endDate).
-		Order("date DESC").Find(&stats).Error
+	err := r.db.Table("nginx_agg_daily").Select(reportStatsColumns+",date,top_urls AS top_uris,top_ips,top_referers,updated_at").Where("source_id=? AND date>=? AND date<=?", sourceID, startDate, endDate).Order("date DESC").Scan(&stats).Error
 	return stats, err
 }
 
-// GetDailyStatsRange 获取日期范围内的统计数据
-func (r *NginxRepository) GetDailyStatsRange(startDate, endDate time.Time) ([]model.NginxDailyStats, error) {
-	var stats []model.NginxDailyStats
-	err := r.db.Where("date >= ? AND date <= ?", startDate, endDate).
-		Where("source_id IN (SELECT id FROM nginx_sources WHERE deleted_at IS NULL)").
-		Order("date DESC").Find(&stats).Error
-	return stats, err
-}
-
-// CreateOrUpdateHourlyStats 创建或更新小时统计
-func (r *NginxRepository) CreateOrUpdateHourlyStats(stats *model.NginxHourlyStats) error {
-	return r.db.Save(stats).Error
-}
-
-// GetHourlyStats 获取小时统计数据
-func (r *NginxRepository) GetHourlyStats(sourceID uint, hour time.Time) (*model.NginxHourlyStats, error) {
-	var stats model.NginxHourlyStats
-	err := r.db.Where("source_id = ? AND hour = ?", sourceID, hour).First(&stats).Error
-	if err != nil {
-		return nil, err
-	}
-	return &stats, nil
-}
-
-// ListHourlyStats 获取小时统计列表
+// ListHourlyStats reads the new hourly aggregates and preserves the recent-range fallback.
 func (r *NginxRepository) ListHourlyStats(sourceID uint, startHour, endHour time.Time) ([]model.NginxHourlyStats, error) {
 	var stats []model.NginxHourlyStats
-
-	// 确保使用本地时区
-	startHour = startHour.Local()
-	endHour = endHour.Local()
-
-	fmt.Printf("[DEBUG] ListHourlyStats: sourceID=%d, startHour=%s, endHour=%s\n",
-		sourceID, startHour.Format("2006-01-02 15:04:05"), endHour.Format("2006-01-02 15:04:05"))
-
-	// 首先尝试查询指定时间范围
-	if r.tableExists("nginx_hourly_stats") {
-		err := r.db.Where("source_id = ? AND hour >= ? AND hour <= ?", sourceID, startHour, endHour).
-			Order("hour DESC").Find(&stats).Error
-		fmt.Printf("[DEBUG] Query result: error=%v, count=%d\n", err, len(stats))
-		if err == nil && len(stats) > 0 {
-			return stats, nil
-		}
-
-		// 如果指定范围没数据，尝试查询最近7天的所有数据
-		sevenDaysAgo := time.Now().Local().AddDate(0, 0, -7)
-		fmt.Printf("[DEBUG] No data in range, trying fallback: 7 days ago = %s\n",
-			sevenDaysAgo.Format("2006-01-02 15:04:05"))
-		err = r.db.Where("source_id = ? AND hour >= ?", sourceID, sevenDaysAgo).
-			Order("hour DESC").Limit(24).Find(&stats).Error
-		fmt.Printf("[DEBUG] Fallback query result: error=%v, count=%d\n", err, len(stats))
+	query := func() *gorm.DB { return r.db.Table("nginx_agg_hourly").Select(reportStatsColumns + ",hour") }
+	err := query().Where("source_id=? AND hour>=? AND hour<=?", sourceID, startHour.Local(), endHour.Local()).Order("hour DESC").Scan(&stats).Error
+	if err != nil || len(stats) > 0 {
 		return stats, err
 	}
-
-	fmt.Printf("[DEBUG] Table nginx_hourly_stats does not exist\n")
-	return stats, nil
-}
-
-// DeleteOldHourlyStats 删除过期小时统计
-func (r *NginxRepository) DeleteOldHourlyStats(sourceID uint, beforeTime time.Time) error {
-	return r.db.Where("source_id = ? AND hour < ?", sourceID, beforeTime).Delete(&model.NginxHourlyStats{}).Error
+	err = query().Where("source_id=? AND hour>=?", sourceID, time.Now().Local().AddDate(0, 0, -7)).Order("hour DESC").Limit(24).Scan(&stats).Error
+	return stats, err
 }
 
 // ============== 统计查询 ==============
@@ -991,7 +845,7 @@ func (r *NginxRepository) GetRequestsTrend(sourceID *uint, hours int) ([]model.T
 }
 
 // GetTopURIs 获取 Top URI
-func (r *NginxRepository) GetTopURIs(sourceID uint, startTime, endTime time.Time, limit int) ([]map[string]interface{}, error) {
+func (r *NginxRepository) GetTopURIs(sourceID uint, startTime, endTime time.Time, limit int, scope string) ([]map[string]interface{}, error) {
 	var results []map[string]interface{}
 
 	type URICount struct {
@@ -1000,7 +854,28 @@ func (r *NginxRepository) GetTopURIs(sourceID uint, startTime, endTime time.Time
 	}
 	var uriCounts []URICount
 
-	err := r.db.Model(&model.NginxAccessLog{}).
+	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_url") {
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(NULLIF(COALESCE(u.url_normalized,f.legacy_uri) AS url_normalized, ''), COALESCE(u.url_path,f.legacy_uri) AS url_path, '') as uri, COUNT(*) as count").
+			Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp <= ?", sourceID, startTime, endTime).
+			Where("COALESCE(NULLIF(COALESCE(u.url_normalized,f.legacy_uri), ''), COALESCE(u.url_path,f.legacy_uri), '') <> ''")
+		query = applyFactScope(query, "f", scope)
+		err := query.Group("uri").Order("count DESC").Limit(limit).Find(&uriCounts).Error
+		if err == nil {
+			for _, uc := range uriCounts {
+				results = append(results, map[string]interface{}{
+					"uri":   uc.URI,
+					"count": uc.Count,
+				})
+			}
+			if len(results) > 0 || r.factRowsExist(sourceID, startTime, endTime) {
+				return results, nil
+			}
+		}
+	}
+
+	err := r.db.Table(AccessHistoryTable).
 		Select("uri, COUNT(*) as count").
 		Where("source_id = ? AND timestamp >= ? AND timestamp <= ?", sourceID, startTime, endTime).
 		Group("uri").
@@ -1023,7 +898,7 @@ func (r *NginxRepository) GetTopURIs(sourceID uint, startTime, endTime time.Time
 }
 
 // GetTopIPs 获取 Top IP
-func (r *NginxRepository) GetTopIPs(sourceID uint, startTime, endTime time.Time, limit int) ([]map[string]interface{}, error) {
+func (r *NginxRepository) GetTopIPs(sourceID uint, startTime, endTime time.Time, limit int, scope string) ([]map[string]interface{}, error) {
 	var results []map[string]interface{}
 
 	type IPCount struct {
@@ -1032,7 +907,28 @@ func (r *NginxRepository) GetTopIPs(sourceID uint, startTime, endTime time.Time,
 	}
 	var ipCounts []IPCount
 
-	err := r.db.Model(&model.NginxAccessLog{}).
+	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_ip") {
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(i.ip_address,f.legacy_remote_addr) as remote_addr, COUNT(*) as count").
+			Joins("LEFT JOIN nginx_dim_ip i ON f.ip_id = i.id").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp <= ?", sourceID, startTime, endTime).
+			Where("COALESCE(i.ip_address,f.legacy_remote_addr) IS NOT NULL AND COALESCE(i.ip_address,f.legacy_remote_addr) <> ''")
+		query = applyFactScope(query, "f", scope)
+		err := query.Group("COALESCE(i.ip_address,f.legacy_remote_addr)").Order("count DESC").Limit(limit).Find(&ipCounts).Error
+		if err == nil {
+			for _, ic := range ipCounts {
+				results = append(results, map[string]interface{}{
+					"ip":    ic.RemoteAddr,
+					"count": ic.Count,
+				})
+			}
+			if len(results) > 0 || r.factRowsExist(sourceID, startTime, endTime) {
+				return results, nil
+			}
+		}
+	}
+
+	err := r.db.Table(AccessHistoryTable).
 		Select("remote_addr, COUNT(*) as count").
 		Where("source_id = ? AND timestamp >= ? AND timestamp <= ?", sourceID, startTime, endTime).
 		Group("remote_addr").
@@ -1055,7 +951,7 @@ func (r *NginxRepository) GetTopIPs(sourceID uint, startTime, endTime time.Time,
 }
 
 // GetTopIPsWithGeo 获取带地理信息的 Top IP
-func (r *NginxRepository) GetTopIPsWithGeo(sourceID uint, startTime, endTime time.Time, limit int) ([]map[string]interface{}, error) {
+func (r *NginxRepository) GetTopIPsWithGeo(sourceID uint, startTime, endTime time.Time, limit int, scope string) ([]map[string]interface{}, error) {
 	var results []map[string]interface{}
 
 	// 检查新表是否存在
@@ -1069,11 +965,12 @@ func (r *NginxRepository) GetTopIPsWithGeo(sourceID uint, startTime, endTime tim
 		}
 		var ipCounts []IPGeoCount
 
-		err := r.db.Table("nginx_fact_access_logs f").
-			Select("i.ip_address, i.country, i.province, i.city, COUNT(*) as count").
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(i.ip_address,f.legacy_remote_addr) AS ip_address, COALESCE(i.country,f.legacy_country) AS country, COALESCE(i.province,f.legacy_province) AS province, COALESCE(i.city,f.legacy_city) AS city, COUNT(*) as count").
 			Joins("LEFT JOIN nginx_dim_ip i ON f.ip_id = i.id").
-			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp <= ?", sourceID, startTime, endTime).
-			Group("f.ip_id").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp <= ?", sourceID, startTime, endTime)
+		query = applyFactScope(query, "f", scope)
+		err := query.Group("f.ip_id").
 			Order("count DESC").
 			Limit(limit).
 			Find(&ipCounts).Error
@@ -1109,7 +1006,7 @@ func (r *NginxRepository) GetTopIPsWithGeo(sourceID uint, startTime, endTime tim
 		       COALESCE(MAX(CASE WHEN province != '' THEN province END), '') as province,
 		       COALESCE(MAX(CASE WHEN city != '' THEN city END), '') as city,
 		       COUNT(*) as count
-		FROM nginx_access_logs
+		FROM nginx_access_history_v1
 		WHERE source_id = ? AND timestamp >= ? AND timestamp <= ?
 		GROUP BY remote_addr
 		ORDER BY count DESC
@@ -1148,6 +1045,18 @@ func (r *NginxRepository) GetTopIPsWithGeo(sourceID uint, startTime, endTime tim
 	return results, nil
 }
 
+func (r *NginxRepository) factRowsExist(sourceID uint, startTime, endTime time.Time) bool {
+	if !r.tableExists("nginx_fact_access_logs") {
+		return false
+	}
+	var total int64
+	err := r.db.Table(FactHistoryTable).
+		Where("source_id = ? AND timestamp >= ? AND timestamp <= ?", sourceID, startTime, endTime).
+		Limit(1).
+		Count(&total).Error
+	return err == nil && total > 0
+}
+
 // GetGeoDistribution 获取地理分布统计
 func (r *NginxRepository) GetGeoDistribution(sourceID *uint, startTime, endTime time.Time, level string) ([]model.GeoStats, error) {
 	var stats []model.GeoStats
@@ -1157,17 +1066,18 @@ func (r *NginxRepository) GetGeoDistribution(sourceID *uint, startTime, endTime 
 		var selectField string
 		switch level {
 		case "country":
-			selectField = "i.country"
+			selectField = "COALESCE(i.country,f.legacy_country)"
 		case "province":
-			selectField = "i.country, i.province"
+			selectField = "COALESCE(i.country,f.legacy_country), COALESCE(i.province,f.legacy_province)"
 		default:
-			selectField = "i.country, i.province, i.city"
+			selectField = "COALESCE(i.country,f.legacy_country), COALESCE(i.province,f.legacy_province), COALESCE(i.city,f.legacy_city)"
 		}
 
-		query := r.db.Table("nginx_fact_access_logs f").
-			Select(selectField+", COUNT(DISTINCT f.ip_id) as count").
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select(historyProjectionAliases(selectField)+", COUNT(DISTINCT f.ip_id) as count").
 			Joins("LEFT JOIN nginx_dim_ip i ON f.ip_id = i.id").
-			Where("f.timestamp >= ? AND f.timestamp <= ?", startTime, endTime)
+			Where("f.timestamp >= ? AND f.timestamp <= ?", startTime, endTime).
+			Where("f.include_in_pv = ?", true)
 
 		if sourceID != nil {
 			query = query.Where("f.source_id = ?", *sourceID)
@@ -1221,7 +1131,7 @@ func (r *NginxRepository) GetGeoDistribution(sourceID *uint, startTime, endTime 
 			groupField = "country, province, city"
 		}
 
-		query := r.db.Model(&model.NginxAccessLog{}).
+		query := r.db.Table(AccessHistoryTable).
 			Select(selectField+", COUNT(DISTINCT remote_addr) as count").
 			Where("timestamp >= ? AND timestamp <= ?", startTime, endTime).
 			Where("country != '' AND country IS NOT NULL")
@@ -1270,17 +1180,18 @@ func (r *NginxRepository) GetBrowserDistribution(sourceID *uint, startTime, endT
 
 	// 优先使用新表
 	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_user_agent") {
-		query := r.db.Table("nginx_fact_access_logs f").
-			Select("ua.browser, COUNT(*) as count").
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(ua.browser,f.legacy_browser) AS browser, COUNT(*) as count").
 			Joins("LEFT JOIN nginx_dim_user_agent ua ON f.ua_id = ua.id").
 			Where("f.timestamp >= ? AND f.timestamp <= ?", startTime, endTime).
+			Where("f.include_in_pv = ?", true).
 			Where("ua.is_bot = ?", false)
 
 		if sourceID != nil {
 			query = query.Where("f.source_id = ?", *sourceID)
 		}
 
-		query = query.Group("ua.browser").Order("count DESC")
+		query = query.Group("COALESCE(ua.browser,f.legacy_browser)").Order("count DESC")
 
 		type Result struct {
 			Browser string
@@ -1310,7 +1221,7 @@ func (r *NginxRepository) GetBrowserDistribution(sourceID *uint, startTime, endT
 
 	// 回退到旧表 nginx_access_logs (现在有 browser 字段)
 	if r.tableExists("nginx_access_logs") {
-		query := r.db.Model(&model.NginxAccessLog{}).
+		query := r.db.Table(AccessHistoryTable).
 			Select("browser, COUNT(*) as count").
 			Where("timestamp >= ? AND timestamp <= ?", startTime, endTime).
 			Where("browser != '' AND browser IS NOT NULL")
@@ -1359,17 +1270,18 @@ func (r *NginxRepository) GetDeviceDistribution(sourceID *uint, startTime, endTi
 
 	// 优先使用新表
 	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_user_agent") {
-		query := r.db.Table("nginx_fact_access_logs f").
-			Select("ua.device_type, COUNT(DISTINCT f.ip_id) as count").
+		query := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(ua.device_type,f.legacy_device_type) AS device_type, COUNT(DISTINCT f.ip_id) as count").
 			Joins("LEFT JOIN nginx_dim_user_agent ua ON f.ua_id = ua.id").
 			Where("f.timestamp >= ? AND f.timestamp <= ?", startTime, endTime).
+			Where("f.include_in_pv = ?", true).
 			Where("ua.is_bot = ?", false)
 
 		if sourceID != nil {
 			query = query.Where("f.source_id = ?", *sourceID)
 		}
 
-		query = query.Group("ua.device_type").Order("count DESC")
+		query = query.Group("COALESCE(ua.device_type,f.legacy_device_type)").Order("count DESC")
 
 		type Result struct {
 			DeviceType string
@@ -1399,7 +1311,7 @@ func (r *NginxRepository) GetDeviceDistribution(sourceID *uint, startTime, endTi
 
 	// 回退到旧表 nginx_access_logs (现在有 device_type 字段)
 	if r.tableExists("nginx_access_logs") {
-		query := r.db.Model(&model.NginxAccessLog{}).
+		query := r.db.Table(AccessHistoryTable).
 			Select("device_type, COUNT(DISTINCT remote_addr) as count").
 			Where("timestamp >= ? AND timestamp <= ?", startTime, endTime).
 			Where("device_type != '' AND device_type IS NOT NULL")
@@ -1655,39 +1567,38 @@ func (r *NginxRepository) GetActiveVisitors(sourceID uint, minutes int) (int64, 
 	since := time.Now().Add(-time.Duration(minutes) * time.Minute)
 	var count int64
 
-	fmt.Printf("[DEBUG] GetActiveVisitors: sourceID=%d, minutes=%d, since=%s\n", sourceID, minutes, since.Format("2006-01-02 15:04:05"))
+	if r.tableExists("nginx_sessions") {
+		err := r.db.Model(&model.NginxSession{}).
+			Where("source_id = ? AND last_seen_at >= ?", sourceID, since).
+			Distinct("visitor_key_hash").
+			Count(&count).Error
+		if err == nil && count > 0 {
+			return count, nil
+		}
+	}
 
 	// 优先使用新表，但如果结果为0则继续尝试旧表
 	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_ip") {
-		err := r.db.Table("nginx_fact_access_logs").
+		err := r.db.Table(FactHistoryTable).
 			Where("source_id = ? AND timestamp >= ?", sourceID, since).
 			Distinct("ip_id").
 			Count(&count).Error
 		if err == nil && count > 0 {
-			fmt.Printf("[DEBUG] GetActiveVisitors: from new table, count=%d\n", count)
 			return count, nil
-		}
-		if err != nil {
-			fmt.Printf("[DEBUG] GetActiveVisitors: new table query error: %v\n", err)
-		} else {
-			fmt.Printf("[DEBUG] GetActiveVisitors: new table returned 0, trying old table\n")
 		}
 	}
 
 	// 回退到旧表
 	if r.tableExists("nginx_access_logs") {
-		err := r.db.Model(&model.NginxAccessLog{}).
+		err := r.db.Table(AccessHistoryTable).
 			Where("source_id = ? AND timestamp >= ?", sourceID, since).
 			Distinct("remote_addr").
 			Count(&count).Error
 		if err == nil {
-			fmt.Printf("[DEBUG] GetActiveVisitors: from old table, count=%d\n", count)
 			return count, nil
 		}
-		fmt.Printf("[DEBUG] GetActiveVisitors: old table query error: %v\n", err)
 	}
 
-	fmt.Printf("[DEBUG] GetActiveVisitors: no data found, returning 0\n")
 	return 0, nil
 }
 
@@ -1756,13 +1667,13 @@ func (r *NginxRepository) GetCoreMetrics(sourceID uint) (*model.CoreMetrics, err
 
 	// 优先使用新表，但如果结果为0则继续尝试旧表
 	if r.tableExists("nginx_fact_access_logs") {
-		r.db.Table("nginx_fact_access_logs").
+		r.db.Table(FactHistoryTable).
 			Where("source_id = ? AND timestamp >= ?", sourceID, oneMinuteAgo).
 			Count(&recentCount)
 	}
 	// 如果新表没有数据或不存在，尝试旧表
 	if recentCount == 0 && r.tableExists("nginx_access_logs") {
-		r.db.Model(&model.NginxAccessLog{}).
+		r.db.Table(AccessHistoryTable).
 			Where("source_id = ? AND timestamp >= ?", sourceID, oneMinuteAgo).
 			Count(&recentCount)
 	}
@@ -1816,7 +1727,7 @@ func (r *NginxRepository) GetCoreMetrics(sourceID uint) (*model.CoreMetrics, err
 	if metrics.Today.PV == 0 {
 		if r.tableExists("nginx_access_logs") {
 			var pvCount int64
-			r.db.Model(&model.NginxAccessLog{}).
+			r.db.Table(AccessHistoryTable).
 				Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, todayStart, tomorrowStart).
 				Count(&pvCount)
 			if pvCount > 0 {
@@ -1998,7 +1909,8 @@ func (r *NginxRepository) GetOverviewTrend(sourceID uint, mode string, date stri
 				var results []RawHourResult
 				err := r.db.Raw(
 					"SELECT DATE_FORMAT(timestamp, '%H:00') as hour_str, COUNT(*) as pv, COUNT(DISTINCT remote_addr) as uv "+
-						"FROM nginx_access_logs WHERE source_id = ? AND timestamp >= ? AND timestamp < ? "+
+						"FROM nginx_access_history_v1 WHERE source_id = ? AND timestamp >= ? AND timestamp < ? "+
+						"AND status >= 200 AND status < 400 AND request_type = 'page' AND is_static_asset = 0 AND is_api_request = 0 AND is_health_check = 0 AND is_bot = 0 "+
 						"GROUP BY hour_str ORDER BY hour_str",
 					sourceID, dateTime, endTime,
 				).Scan(&results).Error
@@ -2016,9 +1928,9 @@ func (r *NginxRepository) GetOverviewTrend(sourceID uint, mode string, date stri
 			if len(dataMap) == 0 && r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_ip") {
 				var results []RawHourResult
 				err := r.db.Raw(
-					"SELECT DATE_FORMAT(f.timestamp, '%H:00') as hour_str, COUNT(*) as pv, COUNT(DISTINCT d.ip) as uv "+
-						"FROM nginx_fact_access_logs f LEFT JOIN nginx_dim_ip d ON f.ip_id = d.id "+
-						"WHERE f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? "+
+					"SELECT DATE_FORMAT(f.timestamp, '%H:00') as hour_str, COUNT(*) as pv, COUNT(DISTINCT d.ip_address) as uv "+
+						"FROM nginx_fact_history_v1 f LEFT JOIN nginx_dim_ip d ON f.ip_id = d.id "+
+						"WHERE f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? AND f.include_in_pv = 1 "+
 						"GROUP BY hour_str ORDER BY hour_str",
 					sourceID, dateTime, endTime,
 				).Scan(&results).Error
@@ -2130,7 +2042,8 @@ func (r *NginxRepository) GetOverviewTrend(sourceID uint, mode string, date stri
 				var results []RawDayResult
 				err := r.db.Raw(
 					"SELECT DATE_FORMAT(timestamp, '%m-%d') as date_str, COUNT(*) as pv, COUNT(DISTINCT remote_addr) as uv "+
-						"FROM nginx_access_logs WHERE source_id = ? AND timestamp >= ? "+
+						"FROM nginx_access_history_v1 WHERE source_id = ? AND timestamp >= ? "+
+						"AND status >= 200 AND status < 400 AND request_type = 'page' AND is_static_asset = 0 AND is_api_request = 0 AND is_health_check = 0 AND is_bot = 0 "+
 						"GROUP BY date_str ORDER BY date_str",
 					sourceID, startDate,
 				).Scan(&results).Error
@@ -2149,9 +2062,9 @@ func (r *NginxRepository) GetOverviewTrend(sourceID uint, mode string, date stri
 			if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_ip") {
 				var results []RawDayResult
 				err := r.db.Raw(
-					"SELECT DATE_FORMAT(f.timestamp, '%m-%d') as date_str, COUNT(*) as pv, COUNT(DISTINCT d.ip) as uv "+
-						"FROM nginx_fact_access_logs f LEFT JOIN nginx_dim_ip d ON f.ip_id = d.id "+
-						"WHERE f.source_id = ? AND f.timestamp >= ? "+
+					"SELECT DATE_FORMAT(f.timestamp, '%m-%d') as date_str, COUNT(*) as pv, COUNT(DISTINCT d.ip_address) as uv "+
+						"FROM nginx_fact_history_v1 f LEFT JOIN nginx_dim_ip d ON f.ip_id = d.id "+
+						"WHERE f.source_id = ? AND f.timestamp >= ? AND f.include_in_pv = 1 "+
 						"GROUP BY date_str ORDER BY date_str",
 					sourceID, startDate,
 				).Scan(&results).Error
@@ -2180,6 +2093,22 @@ func (r *NginxRepository) GetNewVsReturningVisitors(sourceID uint) (*model.Visit
 	yesterdayStart := todayStart.AddDate(0, 0, -1)
 
 	vc := &model.VisitorComparison{}
+
+	if r.tableExists("nginx_sessions") && r.tableExists("nginx_visitors") {
+		todaySummary, todayErr := r.GetSessionSummary(sourceID, todayStart, todayEnd)
+		yesterdaySummary, yestErr := r.GetSessionSummary(sourceID, yesterdayStart, todayStart)
+		if todayErr == nil && yestErr == nil && (todaySummary.SessionCount > 0 || yesterdaySummary.SessionCount > 0) {
+			vc.TodayNew = todaySummary.NewVisitorCount
+			vc.TodayReturning = todaySummary.ReturningVisitorCount
+			vc.TodayNewPct = todaySummary.NewVisitorRate
+			vc.TodayRetPct = todaySummary.ReturningVisitorRate
+			vc.YestNew = yesterdaySummary.NewVisitorCount
+			vc.YestReturning = yesterdaySummary.ReturningVisitorCount
+			vc.YestNewPct = yesterdaySummary.NewVisitorRate
+			vc.YestRetPct = yesterdaySummary.ReturningVisitorRate
+			return vc, nil
+		}
+	}
 
 	// 简化的计算函数：只统计总UV，新老访客按比例估算（避免慢查询）
 	calcForDate := func(dateStart, dateEnd time.Time) (newCount, retCount int64) {
@@ -2213,7 +2142,7 @@ func (r *NginxRepository) GetNewVsReturningVisitors(sourceID uint) (*model.Visit
 
 		// 如果还是没数据，快速 COUNT DISTINCT（限制扫描范围）
 		if totalUV == 0 && r.tableExists("nginx_access_logs") {
-			r.db.Model(&model.NginxAccessLog{}).
+			r.db.Table(AccessHistoryTable).
 				Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, dateStart, dateEnd).
 				Distinct("remote_addr").
 				Count(&totalUV)
@@ -2264,12 +2193,13 @@ func (r *NginxRepository) GetTopReferersByVisitors(sourceID uint, start, end tim
 			Visitors      int64
 		}
 		var results []RefResult
-		err := r.db.Table("nginx_fact_access_logs f").
-			Select("ref.referer_domain, COUNT(DISTINCT f.ip_id) as visitors").
+		err := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1)) AS referer_domain, COUNT(DISTINCT f.ip_id) as visitors").
 			Joins("LEFT JOIN nginx_dim_referer ref ON f.referer_id = ref.id").
 			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ?", sourceID, start, end).
-			Where("ref.referer_domain != '' AND ref.referer_domain IS NOT NULL AND ref.referer_domain != '-'").
-			Group("ref.referer_domain").
+			Where("f.include_in_pv = ?", true).
+			Where("COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1)) != '' AND COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1)) IS NOT NULL AND COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1)) != '-'").
+			Group("COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1))").
 			Order("visitors DESC").
 			Limit(limit).
 			Find(&results).Error
@@ -2291,7 +2221,7 @@ func (r *NginxRepository) GetTopReferersByVisitors(sourceID uint, start, end tim
 			Visitors    int64
 		}
 		var results []RefResult
-		err := r.db.Model(&model.NginxAccessLog{}).
+		err := r.db.Table(AccessHistoryTable).
 			Select("http_referer, COUNT(DISTINCT remote_addr) as visitors").
 			Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, start, end).
 			Where("http_referer != '' AND http_referer != '-' AND http_referer IS NOT NULL").
@@ -2350,11 +2280,11 @@ func (r *NginxRepository) GetTopVisitedPages(sourceID uint, start, end time.Time
 			Count         int64
 		}
 		var results []PageResult
-		err := r.db.Table("nginx_fact_access_logs f").
-			Select("u.url_normalized, COUNT(*) as count").
+		err := r.db.Table("nginx_fact_history_v1 f").
+			Select("COALESCE(u.url_normalized,f.legacy_uri) AS url_normalized, COUNT(*) as count").
 			Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").
-			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? AND f.is_pv = ?", sourceID, start, end, true).
-			Group("u.url_normalized").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? AND f.include_in_pv = ?", sourceID, start, end, true).
+			Group("COALESCE(u.url_normalized,f.legacy_uri)").
 			Order("count DESC").
 			Limit(limit).
 			Find(&results).Error
@@ -2367,6 +2297,14 @@ func (r *NginxRepository) GetTopVisitedPages(sourceID uint, start, end time.Time
 			}
 			return items, nil
 		}
+		if err == nil {
+			var factRows int64
+			if countErr := r.db.Table(FactHistoryTable).
+				Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, start, end).
+				Count(&factRows).Error; countErr == nil && factRows > 0 {
+				return items, nil
+			}
+		}
 	}
 
 	// 回退到旧表
@@ -2376,9 +2314,10 @@ func (r *NginxRepository) GetTopVisitedPages(sourceID uint, start, end time.Time
 			Count int64
 		}
 		var results []PageResult
-		err := r.db.Model(&model.NginxAccessLog{}).
+		err := r.db.Table(AccessHistoryTable).
 			Select("uri, COUNT(*) as count").
 			Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, start, end).
+			Where("status >= ? AND status < ? AND request_type = ? AND is_static_asset = ? AND is_api_request = ? AND is_health_check = ? AND is_bot = ?", 200, 400, "page", false, false, false, false).
 			Group("uri").
 			Order("count DESC").
 			Limit(limit).
@@ -2400,32 +2339,20 @@ func (r *NginxRepository) GetTopVisitedPages(sourceID uint, start, end time.Time
 func (r *NginxRepository) GetTopEntryPages(sourceID uint, start, end time.Time, limit int) ([]model.PageItem, error) {
 	var items []model.PageItem
 
-	// 优先使用新表: 每个IP第一次PV请求的url
-	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_url") {
+	if r.tableExists("nginx_sessions") && r.tableExists("nginx_dim_url") {
 		type EntryResult struct {
 			URLNormalized string
 			Count         int64
 		}
 		var results []EntryResult
-		// 子查询：每个ip_id最早的PV请求
-		err := r.db.Raw(`
-			SELECT u.url_normalized, COUNT(*) as count
-			FROM nginx_dim_url u
-			INNER JOIN (
-				SELECT f.url_id
-				FROM nginx_fact_access_logs f
-				INNER JOIN (
-					SELECT ip_id, MIN(timestamp) as min_ts
-					FROM nginx_fact_access_logs
-					WHERE source_id = ? AND timestamp >= ? AND timestamp < ? AND is_pv = 1
-					GROUP BY ip_id
-				) first_pv ON f.ip_id = first_pv.ip_id AND f.timestamp = first_pv.min_ts
-				WHERE f.source_id = ? AND f.is_pv = 1
-			) entries ON u.id = entries.url_id
-			GROUP BY u.url_normalized
-			ORDER BY count DESC
-			LIMIT ?
-		`, sourceID, start, end, sourceID, limit).Find(&results).Error
+		err := r.db.Table("nginx_sessions s").
+			Select("COALESCE(COALESCE(u.url_normalized,f.legacy_uri) AS url_normalized, COALESCE(u.url_path,f.legacy_uri) AS url_path, '') AS url_normalized, COUNT(*) AS count").
+			Joins("LEFT JOIN nginx_dim_url u ON u.id = s.entry_url_id").
+			Where("s.source_id = ? AND s.started_at >= ? AND s.started_at < ? AND s.entry_url_id <> 0", sourceID, start, end).
+			Group("url_normalized").
+			Order("count DESC").
+			Limit(limit).
+			Scan(&results).Error
 		if err == nil && len(results) > 0 {
 			for _, r := range results {
 				items = append(items, model.PageItem{
@@ -2434,6 +2361,40 @@ func (r *NginxRepository) GetTopEntryPages(sourceID uint, start, end time.Time, 
 				})
 			}
 			return items, nil
+		}
+	}
+
+	// 优先使用新表: 每个IP第一次PV请求的url
+	if r.tableExists("nginx_fact_access_logs") && r.tableExists("nginx_dim_url") {
+		type EntryResult struct {
+			URLNormalized string
+			Count         int64
+		}
+		var results []EntryResult
+		// 子查询：每个ip_id最早的PV请求
+		err := r.db.Raw(`SELECT COALESCE(u.url_normalized,f.legacy_uri) AS url_normalized,COUNT(*) AS count
+   FROM nginx_fact_history_v1 f LEFT JOIN nginx_dim_url u ON u.id=f.url_id
+   INNER JOIN (SELECT ip_id,MIN(timestamp) AS min_ts FROM nginx_fact_history_v1
+    WHERE source_id=? AND timestamp>=? AND timestamp<? AND include_in_pv=1 GROUP BY ip_id) first_pv
+    ON first_pv.ip_id=f.ip_id AND first_pv.min_ts=f.timestamp
+   WHERE f.source_id=? AND f.include_in_pv=1 GROUP BY COALESCE(u.url_normalized,f.legacy_uri)
+   ORDER BY count DESC LIMIT ?`, sourceID, start, end, sourceID, limit).Find(&results).Error
+		if err == nil && len(results) > 0 {
+			for _, r := range results {
+				items = append(items, model.PageItem{
+					Path:  r.URLNormalized,
+					Count: r.Count,
+				})
+			}
+			return items, nil
+		}
+		if err == nil {
+			var factRows int64
+			if countErr := r.db.Table(FactHistoryTable).
+				Where("source_id = ? AND timestamp >= ? AND timestamp < ?", sourceID, start, end).
+				Count(&factRows).Error; countErr == nil && factRows > 0 {
+				return items, nil
+			}
 		}
 	}
 
@@ -2448,10 +2409,10 @@ func (r *NginxRepository) GetTopEntryPages(sourceID uint, start, end time.Time, 
 			SELECT sub.uri, COUNT(*) as count
 			FROM (
 				SELECT a.uri
-				FROM nginx_access_logs a
+				FROM nginx_access_history_v1 a
 				INNER JOIN (
 					SELECT remote_addr, MIN(timestamp) as min_ts
-					FROM nginx_access_logs
+					FROM nginx_access_history_v1
 					WHERE source_id = ? AND timestamp >= ? AND timestamp < ?
 					GROUP BY remote_addr
 				) first_req ON a.remote_addr = first_req.remote_addr AND a.timestamp = first_req.min_ts
@@ -2513,4 +2474,11 @@ func extractDomain(rawURL string) string {
 // DeleteOldAggDaily 删除过期日聚合
 func (r *NginxRepository) DeleteOldAggDaily(sourceID uint, beforeTime time.Time) error {
 	return r.db.Where("source_id = ? AND date < ?", sourceID, beforeTime).Delete(&model.NginxAggDaily{}).Error
+}
+
+func historyProjectionAliases(expr string) string {
+	for _, field := range []string{"country", "province", "city"} {
+		expr = strings.ReplaceAll(expr, "COALESCE(i."+field+",f.legacy_"+field+")", "COALESCE(i."+field+",f.legacy_"+field+") AS "+field)
+	}
+	return expr
 }

@@ -2,7 +2,10 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
 
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/model"
 	"gorm.io/gorm"
@@ -20,12 +23,35 @@ func NewCertificateRepository(db *gorm.DB) *CertificateRepository {
 
 // Create 创建证书
 func (r *CertificateRepository) Create(ctx context.Context, cert *model.SSLCertificate) error {
-	return r.db.WithContext(ctx).Create(cert).Error
+	if cert.PrivateKey == "" {
+		return r.db.WithContext(ctx).Create(cert).Error
+	}
+	stored := *cert
+	plaintext := stored.PrivateKey
+	stored.PrivateKey = ""
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&stored).Error; err != nil {
+			return err
+		}
+		key, err := assetdata.EncryptCompatibleResourceSecret(ctx, tx, assetdata.SSLCertificatePrivateKeyScope, stored.ID, plaintext)
+		if err != nil {
+			return errors.New("证书私钥加密失败")
+		}
+		return tx.Model(&stored).UpdateColumn("private_key", key).Error
+	})
+	if err != nil {
+		return err
+	}
+	stored.PrivateKey = plaintext
+	*cert = stored
+	return nil
 }
 
 // Update 更新证书
 func (r *CertificateRepository) Update(ctx context.Context, cert *model.SSLCertificate) error {
-	return r.db.WithContext(ctx).Save(cert).Error
+	return r.db.WithContext(ctx).Model(cert).
+		Select("name", "auto_renew", "renew_days_before", "dns_provider_id", "acme_email").
+		Updates(cert).Error
 }
 
 // Delete 删除证书
@@ -40,14 +66,19 @@ func (r *CertificateRepository) GetByID(ctx context.Context, id uint) (*model.SS
 	if err != nil {
 		return nil, err
 	}
+	key, err := assetdata.ReadCompatibleResourceSecret(ctx, r.db, assetdata.SSLCertificatePrivateKeyScope, cert.ID, cert.PrivateKey)
+	if err != nil {
+		return nil, errors.New("证书私钥解密失败")
+	}
+	cert.PrivateKey = key
 	return &cert, nil
 }
 
 // GetByIDWithRelations 根据ID获取证书(含关联)
 func (r *CertificateRepository) GetByIDWithRelations(ctx context.Context, id uint) (*model.SSLCertificate, error) {
 	var cert model.SSLCertificate
-	err := r.db.WithContext(ctx).
-		Preload("DNSProvider").
+	err := r.db.WithContext(ctx).Omit("private_key").
+		Preload("DNSProvider", func(db *gorm.DB) *gorm.DB { return db.Omit("config") }).
 		Preload("DeployConfigs").
 		First(&cert, id).Error
 	if err != nil {
@@ -59,7 +90,7 @@ func (r *CertificateRepository) GetByIDWithRelations(ctx context.Context, id uin
 // GetByDomain 根据域名获取证书
 func (r *CertificateRepository) GetByDomain(ctx context.Context, domain string) (*model.SSLCertificate, error) {
 	var cert model.SSLCertificate
-	err := r.db.WithContext(ctx).Where("domain = ?", domain).First(&cert).Error
+	err := r.db.WithContext(ctx).Omit("private_key").Where("domain = ?", domain).First(&cert).Error
 	if err != nil {
 		return nil, err
 	}
@@ -91,9 +122,9 @@ func (r *CertificateRepository) List(ctx context.Context, page, pageSize int, fi
 
 	// 分页查询
 	offset := (page - 1) * pageSize
-	err := query.Offset(offset).Limit(pageSize).
+	err := query.Offset(offset).Limit(pageSize).Omit("private_key").
 		Order("created_at DESC").
-		Preload("DNSProvider").
+		Preload("DNSProvider", func(db *gorm.DB) *gorm.DB { return db.Omit("config") }).
 		Find(&certs).Error
 	if err != nil {
 		return nil, 0, err
@@ -105,7 +136,7 @@ func (r *CertificateRepository) List(ctx context.Context, page, pageSize int, fi
 // ListExpiring 获取即将过期的证书
 func (r *CertificateRepository) ListExpiring(ctx context.Context) ([]model.SSLCertificate, error) {
 	var certs []model.SSLCertificate
-	err := r.db.WithContext(ctx).
+	err := r.db.WithContext(ctx).Omit("private_key").
 		Where("auto_renew = ? AND status != ?", true, model.CertStatusError).
 		Where("not_after IS NOT NULL").
 		Where("not_after <= DATE_ADD(NOW(), INTERVAL renew_days_before DAY)").
@@ -120,7 +151,7 @@ func (r *CertificateRepository) ListExpiring(ctx context.Context) ([]model.SSLCe
 func (r *CertificateRepository) ListExpiringCustom(ctx context.Context, beforeDays int) ([]model.SSLCertificate, error) {
 	var certs []model.SSLCertificate
 	expireTime := time.Now().AddDate(0, 0, beforeDays)
-	err := r.db.WithContext(ctx).
+	err := r.db.WithContext(ctx).Omit("private_key").
 		Where("auto_renew = ?", true).
 		Where("status IN ?", []string{model.CertStatusActive, model.CertStatusExpiring}).
 		Where("not_after IS NOT NULL AND not_after <= ?", expireTime).
@@ -142,9 +173,13 @@ func (r *CertificateRepository) UpdateStatus(ctx context.Context, id uint, statu
 
 // UpdateCertContent 更新证书内容
 func (r *CertificateRepository) UpdateCertContent(ctx context.Context, id uint, cert, key, chain string, notBefore, notAfter *time.Time, fingerprint string) error {
+	encryptedKey, err := assetdata.EncryptCompatibleResourceSecret(ctx, r.db, assetdata.SSLCertificatePrivateKeyScope, id, key)
+	if err != nil {
+		return errors.New("证书私钥加密失败")
+	}
 	updates := map[string]interface{}{
 		"certificate":   cert,
-		"private_key":   key,
+		"private_key":   encryptedKey,
 		"cert_chain":    chain,
 		"not_before":    notBefore,
 		"not_after":     notAfter,

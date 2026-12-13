@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
 	"github.com/ydcloud-dy/opshub/pkg/logger"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/deployer"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/model"
@@ -231,9 +232,15 @@ func (s *Scheduler) syncCloudCertificate(ctx context.Context, cert *model.SSLCer
 		AccessKey string
 		SecretKey string
 	}
-	if err := s.db.Table("cloud_accounts").Where("id = ?", *cert.CloudAccountID).First(&cloudAccount).Error; err != nil {
+	if err := s.db.Table("cloud_accounts").Where("id = ? AND deleted_at IS NULL", *cert.CloudAccountID).First(&cloudAccount).Error; err != nil {
 		logger.Error("获取云账号失败", zap.Uint("cert_id", cert.ID), zap.Error(err))
 		return
+	}
+	if secretKey, decErr := assetdata.ReadCompatibleResourceSecret(ctx, s.db, assetdata.CloudAccountSecretKeyScope, cloudAccount.ID, cloudAccount.SecretKey); decErr != nil {
+		logger.Error("解密云账号密钥失败", zap.Uint("cert_id", cert.ID), zap.Error(decErr))
+		return
+	} else {
+		cloudAccount.SecretKey = secretKey
 	}
 
 	// 创建云证书Provider

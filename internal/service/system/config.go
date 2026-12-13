@@ -33,6 +33,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-ldap/ldap/v3"
+	dbbiz "github.com/ydcloud-dy/opshub/internal/biz/database"
 	"github.com/ydcloud-dy/opshub/internal/biz/system"
 	"github.com/ydcloud-dy/opshub/internal/conf"
 	"github.com/ydcloud-dy/opshub/pkg/response"
@@ -44,7 +45,7 @@ type ConfigService struct {
 	uploadDir     string
 }
 
-const defaultPrometheusRetentionDays = 15
+const defaultPrometheusRetentionDays = 30
 
 // NewConfigService 创建系统配置服务
 func NewConfigService(configUseCase *system.ConfigUseCase, uploadDir string) *ConfigService {
@@ -69,7 +70,45 @@ func (s *ConfigService) GetAllConfig(c *gin.Context) {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取配置失败: "+err.Error())
 		return
 	}
+	if config.LDAP != nil {
+		ldapConfig := *config.LDAP
+		if ldapConfig.BindPassword != "" {
+			ldapConfig.BindPassword = "******"
+		}
+		config.LDAP = &ldapConfig
+	}
 	response.Success(c, config)
+}
+
+// GetMFAPolicy exposes the login policy needed by the authenticated router.
+func (s *ConfigService) GetMFAPolicy(c *gin.Context) {
+	config, err := s.configUseCase.GetSecurityConfig(c.Request.Context())
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "获取多因素认证策略失败")
+		return
+	}
+	response.Success(c, gin.H{"mfaEnforced": config.MFAEnforced})
+}
+
+// GetDatabaseRuntimePolicy returns the flags needed by the database workbench.
+func (s *ConfigService) GetDatabaseRuntimePolicy(c *gin.Context) {
+	config, err := s.configUseCase.GetDatabaseConfig(c.Request.Context())
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "获取数据库操作策略失败")
+		return
+	}
+	response.Success(c, gin.H{
+		"writeEnabled":               config.WriteEnabled,
+		"writeExplainEnabled":        config.WriteExplainEnabled,
+		"ddlEnabled":                 config.DDLEnabled,
+		"ddlHighRiskRequiresConfirm": config.DDLHighRiskRequiresConfirm,
+		"ddlReasonRequired":          config.DDLReasonRequired,
+		"ddlRequireBackupHint":       config.DDLRequireBackupHint,
+		"highRiskRequiresConfirm":    config.HighRiskRequiresConfirm,
+		"operationReasonRequired":    config.OperationReasonRequired,
+		"maxAffectedRows":            config.MaxAffectedRows,
+		"instancePermissionMode":     config.InstancePermissionMode,
+	})
 }
 
 // GetBasicConfig 获取基础配置
@@ -224,26 +263,32 @@ type SaveMonitoringConfigRequest struct {
 
 // SaveAuditLogConfigRequest 保存操作日志策略配置请求
 type SaveAuditLogConfigRequest struct {
-	Enabled              bool     `json:"enabled"`
-	RetentionDays        int      `json:"retentionDays"`
-	AutoCleanupEnabled   bool     `json:"autoCleanupEnabled"`
-	ExcludedPathPrefixes []string `json:"excludedPathPrefixes"`
+	Enabled                bool     `json:"enabled"`
+	RetentionDays          int      `json:"retentionDays"`
+	CriticalRetentionDays  *int     `json:"criticalRetentionDays"`
+	TransportRetentionDays *int     `json:"transportRetentionDays"`
+	AutoCleanupEnabled     bool     `json:"autoCleanupEnabled"`
+	ExcludedPathPrefixes   []string `json:"excludedPathPrefixes"`
 }
 
 // SaveDatabaseConfigRequest 保存数据库配置请求
 type SaveDatabaseConfigRequest struct {
-	WriteEnabled               bool   `json:"writeEnabled"`
-	WriteExplainEnabled        bool   `json:"writeExplainEnabled"`
-	DDLEnabled                 bool   `json:"ddlEnabled"`
-	DDLHighRiskRequiresConfirm bool   `json:"ddlHighRiskRequiresConfirm"`
-	DDLReasonRequired          bool   `json:"ddlReasonRequired"`
-	DDLRequireBackupHint       bool   `json:"ddlRequireBackupHint"`
-	HighRiskRequiresConfirm    bool   `json:"highRiskRequiresConfirm"`
-	OperationReasonRequired    bool   `json:"operationReasonRequired"`
-	MaxAffectedRows            int    `json:"maxAffectedRows"`
-	DefaultBackupRetentionDays int    `json:"defaultBackupRetentionDays"`
-	BackupStoragePath          string `json:"backupStoragePath"`
-	InstancePermissionMode     string `json:"instancePermissionMode"`
+	WriteEnabled                         bool   `json:"writeEnabled"`
+	WriteExplainEnabled                  bool   `json:"writeExplainEnabled"`
+	DDLEnabled                           bool   `json:"ddlEnabled"`
+	DDLHighRiskRequiresConfirm           bool   `json:"ddlHighRiskRequiresConfirm"`
+	DDLReasonRequired                    bool   `json:"ddlReasonRequired"`
+	DDLRequireBackupHint                 bool   `json:"ddlRequireBackupHint"`
+	HighRiskRequiresConfirm              bool   `json:"highRiskRequiresConfirm"`
+	OperationReasonRequired              bool   `json:"operationReasonRequired"`
+	MaxAffectedRows                      int    `json:"maxAffectedRows"`
+	DefaultBackupRetentionDays           int    `json:"defaultBackupRetentionDays"`
+	BackupStoragePath                    string `json:"backupStoragePath"`
+	InstancePermissionMode               string `json:"instancePermissionMode"`
+	ReplicationCheckCleanupEnabled       *bool  `json:"replicationCheckCleanupEnabled"`
+	ReplicationCheckRoutineRetentionDays *int   `json:"replicationCheckRoutineRetentionDays"`
+	ReplicationCheckCleanupBatchSize     *int   `json:"replicationCheckCleanupBatchSize"`
+	ReplicationCheckCleanupMaxBatches    *int   `json:"replicationCheckCleanupMaxBatches"`
 }
 
 // SaveSecurityConfig 保存安全配置
@@ -348,6 +393,23 @@ func (s *ConfigService) SaveAuditLogConfig(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "操作日志保留天数必须在1-3650之间")
 		return
 	}
+	current, err := s.configUseCase.GetAuditLogConfig(c.Request.Context())
+	if err != nil {
+		response.ErrorCode(c, 500, "读取审计策略失败")
+		return
+	}
+	critical, transport := current.CriticalRetentionDays, current.TransportRetentionDays
+	if req.CriticalRetentionDays != nil {
+		critical = *req.CriticalRetentionDays
+	}
+	if req.TransportRetentionDays != nil {
+		transport = *req.TransportRetentionDays
+	}
+	if critical < req.RetentionDays || critical > 3650 || transport < 1 || transport > 3650 {
+		response.ErrorCode(c, 400, "关键审计保留期不能少于普通审计，保留天数须在1-3650之间")
+		return
+	}
+
 	prefixes := make([]string, 0, len(req.ExcludedPathPrefixes))
 	for _, prefix := range req.ExcludedPathPrefixes {
 		item := strings.TrimSpace(prefix)
@@ -366,8 +428,9 @@ func (s *ConfigService) SaveAuditLogConfig(c *gin.Context) {
 	}
 
 	config := &system.AuditLogConfig{
-		Enabled:              req.Enabled,
-		RetentionDays:        req.RetentionDays,
+		Enabled:               req.Enabled,
+		RetentionDays:         req.RetentionDays,
+		CriticalRetentionDays: critical, TransportRetentionDays: transport,
 		AutoCleanupEnabled:   req.AutoCleanupEnabled,
 		ExcludedPathPrefixes: prefixes,
 	}
@@ -404,13 +467,47 @@ func (s *ConfigService) SaveDatabaseConfig(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "默认备份保留天数必须在1-3650之间")
 		return
 	}
-	instancePermissionMode := strings.ToLower(strings.TrimSpace(req.InstancePermissionMode))
-	if instancePermissionMode == "" {
-		instancePermissionMode = "compat"
-	}
-	if instancePermissionMode != "compat" && instancePermissionMode != "whitelist" {
-		response.ErrorCode(c, http.StatusBadRequest, "实例对象权限模式仅支持 compat 或 whitelist")
+	current, err := s.configUseCase.GetDatabaseConfig(c.Request.Context())
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "读取数据库现有配置失败: "+err.Error())
 		return
+	}
+	cleanupEnabled := current.ReplicationCheckCleanupEnabled
+	routineRetentionDays := current.ReplicationCheckRoutineRetentionDays
+	cleanupBatchSize := current.ReplicationCheckCleanupBatchSize
+	cleanupMaxBatches := current.ReplicationCheckCleanupMaxBatches
+	if req.ReplicationCheckCleanupEnabled != nil {
+		cleanupEnabled = *req.ReplicationCheckCleanupEnabled
+	}
+	if req.ReplicationCheckRoutineRetentionDays != nil {
+		routineRetentionDays = *req.ReplicationCheckRoutineRetentionDays
+	}
+	if req.ReplicationCheckCleanupBatchSize != nil {
+		cleanupBatchSize = *req.ReplicationCheckCleanupBatchSize
+	}
+	if req.ReplicationCheckCleanupMaxBatches != nil {
+		cleanupMaxBatches = *req.ReplicationCheckCleanupMaxBatches
+	}
+	if routineRetentionDays < 1 || routineRetentionDays > 365 {
+		response.ErrorCode(c, http.StatusBadRequest, "复制状态正常采集记录保留天数必须在1-365之间")
+		return
+	}
+	if cleanupBatchSize < 100 || cleanupBatchSize > 5000 {
+		response.ErrorCode(c, http.StatusBadRequest, "复制状态清理批大小必须在100-5000之间")
+		return
+	}
+	if cleanupMaxBatches < 1 || cleanupMaxBatches > 100 {
+		response.ErrorCode(c, http.StatusBadRequest, "复制状态单轮清理批次数必须在1-100之间")
+		return
+	}
+	// Legacy clients may still send the mode with the wider config form.
+	// Persist mode changes independently through the admin-only route.
+	if value := strings.TrimSpace(req.InstancePermissionMode); value != "" {
+		mode, valid := dbbiz.ParseDatabasePermissionMode(value)
+		if !valid || mode != current.InstancePermissionMode {
+			response.ErrorCode(c, http.StatusBadRequest, "请在数据库权限预演中单独切换授权模式")
+			return
+		}
 	}
 
 	backupStoragePath := strings.TrimSpace(req.BackupStoragePath)
@@ -419,18 +516,21 @@ func (s *ConfigService) SaveDatabaseConfig(c *gin.Context) {
 	}
 
 	config := &system.DatabaseConfig{
-		WriteEnabled:               req.WriteEnabled,
-		WriteExplainEnabled:        req.WriteExplainEnabled,
-		DDLEnabled:                 req.DDLEnabled,
-		DDLHighRiskRequiresConfirm: req.DDLHighRiskRequiresConfirm,
-		DDLReasonRequired:          req.DDLReasonRequired,
-		DDLRequireBackupHint:       req.DDLRequireBackupHint,
-		HighRiskRequiresConfirm:    req.HighRiskRequiresConfirm,
-		OperationReasonRequired:    req.OperationReasonRequired,
-		MaxAffectedRows:            req.MaxAffectedRows,
-		DefaultBackupRetentionDays: req.DefaultBackupRetentionDays,
-		BackupStoragePath:          backupStoragePath,
-		InstancePermissionMode:     instancePermissionMode,
+		WriteEnabled:                         req.WriteEnabled,
+		WriteExplainEnabled:                  req.WriteExplainEnabled,
+		DDLEnabled:                           req.DDLEnabled,
+		DDLHighRiskRequiresConfirm:           req.DDLHighRiskRequiresConfirm,
+		DDLReasonRequired:                    req.DDLReasonRequired,
+		DDLRequireBackupHint:                 req.DDLRequireBackupHint,
+		HighRiskRequiresConfirm:              req.HighRiskRequiresConfirm,
+		OperationReasonRequired:              req.OperationReasonRequired,
+		MaxAffectedRows:                      req.MaxAffectedRows,
+		DefaultBackupRetentionDays:           req.DefaultBackupRetentionDays,
+		BackupStoragePath:                    backupStoragePath,
+		ReplicationCheckCleanupEnabled:       cleanupEnabled,
+		ReplicationCheckRoutineRetentionDays: routineRetentionDays,
+		ReplicationCheckCleanupBatchSize:     cleanupBatchSize,
+		ReplicationCheckCleanupMaxBatches:    cleanupMaxBatches,
 	}
 	if err := s.configUseCase.SaveDatabaseConfig(c.Request.Context(), config); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "保存数据库配置失败: "+err.Error())
@@ -438,6 +538,26 @@ func (s *ConfigService) SaveDatabaseConfig(c *gin.Context) {
 	}
 
 	response.SuccessWithMessage(c, "数据库配置保存成功", nil)
+}
+
+func (s *ConfigService) SaveDatabasePermissionMode(c *gin.Context) {
+	var req struct {
+		Mode string `json:"mode" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "请选择数据库权限模式")
+		return
+	}
+	mode, valid := dbbiz.ParseDatabasePermissionMode(req.Mode)
+	if !valid {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的数据库权限模式")
+		return
+	}
+	if err := s.configUseCase.SaveDatabasePermissionMode(c.Request.Context(), mode); err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "数据库权限模式保存失败")
+		return
+	}
+	response.Success(c, gin.H{"mode": mode})
 }
 
 // UploadLogo 上传系统Logo
@@ -451,6 +571,9 @@ func (s *ConfigService) SaveDatabaseConfig(c *gin.Context) {
 // @Success 200 {object} response.Response{} "上传成功"
 // @Router /api/v1/system/config/logo [post]
 func (s *ConfigService) UploadLogo(c *gin.Context) {
+	const maxLogoBytes = 2 * 1024 * 1024
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxLogoBytes+64*1024)
+
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "获取文件失败: "+err.Error())
@@ -458,17 +581,48 @@ func (s *ConfigService) UploadLogo(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// 验证文件类型
+	// 验证文件类型（禁止上传可执行脚本的 SVG/HTML）
 	ext := strings.ToLower(filepath.Ext(header.Filename))
-	allowedExts := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".ico": true, ".svg": true}
+	allowedExts := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".ico": true}
 	if !allowedExts[ext] {
-		response.ErrorCode(c, http.StatusBadRequest, "不支持的文件格式，仅支持 png/jpg/jpeg/ico/svg")
+		response.ErrorCode(c, http.StatusBadRequest, "不支持的文件格式，仅支持 png/jpg/jpeg/gif/webp/ico")
 		return
 	}
 
 	// 验证文件大小 (最大2MB)
-	if header.Size > 2*1024*1024 {
+	if header.Size > maxLogoBytes {
 		response.ErrorCode(c, http.StatusBadRequest, "文件大小不能超过2MB")
+		return
+	}
+
+	head := make([]byte, 512)
+	n, readErr := io.ReadFull(file, head)
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		response.ErrorCode(c, http.StatusBadRequest, "读取图片内容失败")
+		return
+	}
+	if n == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "图片内容不能为空")
+		return
+	}
+	head = head[:n]
+	mimeType := http.DetectContentType(head)
+	validMagic := false
+	switch ext {
+	case ".png":
+		validMagic = mimeType == "image/png"
+	case ".jpg", ".jpeg":
+		validMagic = mimeType == "image/jpeg"
+	case ".gif":
+		validMagic = mimeType == "image/gif"
+	case ".webp":
+		validMagic = mimeType == "image/webp"
+	case ".ico":
+		validMagic = mimeType == "image/x-icon" || mimeType == "image/vnd.microsoft.icon" ||
+			(len(head) >= 4 && head[0] == 0x00 && head[1] == 0x00 && head[2] == 0x01 && head[3] == 0x00)
+	}
+	if !validMagic {
+		response.ErrorCode(c, http.StatusBadRequest, "文件内容与图片格式不匹配")
 		return
 	}
 
@@ -491,7 +645,14 @@ func (s *ConfigService) UploadLogo(c *gin.Context) {
 	}
 	defer dst.Close()
 
-	if _, err := io.Copy(dst, file); err != nil {
+	written, err := io.Copy(dst, io.LimitReader(io.MultiReader(strings.NewReader(string(head)), file), maxLogoBytes+1))
+	if err != nil || written > maxLogoBytes {
+		_ = dst.Close()
+		_ = os.Remove(filePath)
+		if written > maxLogoBytes {
+			response.ErrorCode(c, http.StatusBadRequest, "文件大小不能超过2MB")
+			return
+		}
 		response.ErrorCode(c, http.StatusInternalServerError, "保存文件失败")
 		return
 	}
@@ -566,22 +727,69 @@ func (s *ConfigService) getPrometheusBaseURL() string {
 
 func (s *ConfigService) getCurrentPrometheusRetention(ctx context.Context) string {
 	baseURL := s.getPrometheusBaseURL()
+
+	if retention, err := s.getPrometheusRuntimeRetention(ctx, baseURL); err == nil && retention != "" {
+		return retention
+	}
+	retention, err := s.getPrometheusFlagsRetention(ctx, baseURL)
+	if err != nil {
+		return fmt.Sprintf("%dd（%s）", defaultPrometheusRetentionDays, err.Error())
+	}
+	return retention
+}
+
+func (s *ConfigService) getPrometheusRuntimeRetention(ctx context.Context, baseURL string) (string, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, baseURL+"/api/v1/status/runtimeinfo", nil)
+	if err != nil {
+		return "", fmt.Errorf("未能读取运行时状态")
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("未能连接 Prometheus")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		return "", fmt.Errorf("Prometheus 返回 %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Status string `json:"status"`
+		Data   struct {
+			StorageRetention string `json:"storageRetention"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", fmt.Errorf("状态解析失败")
+	}
+	retention := strings.TrimSpace(payload.Data.StorageRetention)
+	if retention == "" {
+		return "", fmt.Errorf("运行时状态未返回 retention")
+	}
+	return retention, nil
+}
+
+func (s *ConfigService) getPrometheusFlagsRetention(ctx context.Context, baseURL string) (string, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, baseURL+"/api/v1/status/flags", nil)
 	if err != nil {
-		return fmt.Sprintf("%dd（未能读取运行时状态）", defaultPrometheusRetentionDays)
+		return "", fmt.Errorf("未能读取运行时状态")
 	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Sprintf("%dd（未能连接 Prometheus）", defaultPrometheusRetentionDays)
+		return "", fmt.Errorf("未能连接 Prometheus")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Sprintf("%dd（Prometheus 返回 %d）", defaultPrometheusRetentionDays, resp.StatusCode)
+		return "", fmt.Errorf("Prometheus 返回 %d", resp.StatusCode)
 	}
 
 	var payload struct {
@@ -589,7 +797,7 @@ func (s *ConfigService) getCurrentPrometheusRetention(ctx context.Context) strin
 		Data   map[string]interface{} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return fmt.Sprintf("%dd（状态解析失败）", defaultPrometheusRetentionDays)
+		return "", fmt.Errorf("状态解析失败")
 	}
 
 	retentionTime := strings.TrimSpace(fmt.Sprint(payload.Data["storage.tsdb.retention.time"]))
@@ -598,9 +806,9 @@ func (s *ConfigService) getCurrentPrometheusRetention(ctx context.Context) strin
 		retentionTime = fmt.Sprintf("%dd", defaultPrometheusRetentionDays)
 	}
 	if retentionSize != "" && retentionSize != "<nil>" && retentionSize != "0B" && retentionSize != "0" {
-		return fmt.Sprintf("%s（同时受 %s 限制）", retentionTime, retentionSize)
+		return fmt.Sprintf("%s（同时受 %s 限制）", retentionTime, retentionSize), nil
 	}
-	return retentionTime
+	return retentionTime, nil
 }
 
 // GetLDAPConfig 获取LDAP配置
@@ -626,6 +834,26 @@ func (s *ConfigService) GetLDAPConfig(c *gin.Context) {
 	response.Success(c, safeCfg)
 }
 
+// A masked password may only be reused with the saved bind identity and
+// transport. Changing the destination requires the caller to enter a password.
+func (s *ConfigService) resolveSavedLDAPPassword(ctx context.Context, target *system.LDAPConfig) error {
+	if target.BindPassword != "******" {
+		return nil
+	}
+	saved, err := s.configUseCase.GetLDAPConfig(ctx)
+	if err != nil || saved == nil || saved.BindPassword == "" {
+		return fmt.Errorf("没有可用的已保存 LDAP 密码，请重新输入")
+	}
+	if !strings.EqualFold(strings.TrimSpace(saved.Host), strings.TrimSpace(target.Host)) ||
+		saved.Port != target.Port || saved.BindDN != target.BindDN ||
+		saved.UseTLS != target.UseTLS || saved.StartTLS != target.StartTLS ||
+		saved.SkipVerify != target.SkipVerify {
+		return fmt.Errorf("LDAP 连接目标或认证设置已变化，请重新输入 Bind 密码")
+	}
+	target.BindPassword = saved.BindPassword
+	return nil
+}
+
 // SaveLDAPConfig 保存LDAP配置
 // @Summary 保存LDAP配置
 // @Description 保存LDAP认证配置
@@ -641,14 +869,6 @@ func (s *ConfigService) SaveLDAPConfig(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
-	}
-
-	// 如果密码是掩码，保留原密码
-	if req.BindPassword == "******" {
-		oldCfg, _ := s.configUseCase.GetLDAPConfig(c.Request.Context())
-		if oldCfg != nil {
-			req.BindPassword = oldCfg.BindPassword
-		}
 	}
 
 	// 参数验证
@@ -674,6 +894,10 @@ func (s *ConfigService) SaveLDAPConfig(c *gin.Context) {
 		} else {
 			req.Port = 389
 		}
+	}
+	if err := s.resolveSavedLDAPPassword(c.Request.Context(), &req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, err.Error())
+		return
 	}
 	if req.UserFilter == "" {
 		req.UserFilter = "(uid=%s)"
@@ -716,14 +940,6 @@ func (s *ConfigService) TestLDAPConnection(c *gin.Context) {
 		return
 	}
 
-	// 如果密码是掩码，使用已保存的密码
-	if req.BindPassword == "******" {
-		oldCfg, _ := s.configUseCase.GetLDAPConfig(c.Request.Context())
-		if oldCfg != nil {
-			req.BindPassword = oldCfg.BindPassword
-		}
-	}
-
 	if req.Host == "" || req.BindDN == "" || req.BaseDN == "" {
 		response.ErrorCode(c, http.StatusBadRequest, "服务器地址、Bind DN、Base DN不能为空")
 		return
@@ -735,6 +951,10 @@ func (s *ConfigService) TestLDAPConnection(c *gin.Context) {
 		} else {
 			req.Port = 389
 		}
+	}
+	if err := s.resolveSavedLDAPPassword(c.Request.Context(), &req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// 测试连接
@@ -754,14 +974,17 @@ func (s *ConfigService) TestLDAPConnection(c *gin.Context) {
 	}
 
 	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "连接LDAP服务器失败: "+err.Error())
+		if conn != nil {
+			conn.Close()
+		}
+		response.ErrorCode(c, http.StatusBadRequest, "连接LDAP服务器失败，请检查服务器地址和TLS设置")
 		return
 	}
 	defer conn.Close()
 
 	// 测试绑定
 	if err := conn.Bind(req.BindDN, req.BindPassword); err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "LDAP绑定失败（请检查Bind DN和密码）: "+err.Error())
+		response.ErrorCode(c, http.StatusBadRequest, "LDAP绑定失败，请检查Bind DN和密码")
 		return
 	}
 
@@ -776,7 +999,7 @@ func (s *ConfigService) TestLDAPConnection(c *gin.Context) {
 		nil,
 	)
 	if _, err := conn.Search(searchReq); err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "Base DN搜索失败（请检查Base DN是否正确）: "+err.Error())
+		response.ErrorCode(c, http.StatusBadRequest, "Base DN搜索失败，请检查Base DN")
 		return
 	}
 

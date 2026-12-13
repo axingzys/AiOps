@@ -427,6 +427,7 @@ type DatabaseRunnerJobListRequest struct {
 	Status           string `form:"status"`
 	SourceInstanceID uint   `form:"sourceInstanceId"`
 	TargetInstanceID uint   `form:"targetInstanceId"`
+	PolicyID         uint   `form:"policyId"`
 }
 
 func (uc *UseCase) CreateStorageProfile(ctx context.Context, req *DatabaseStorageProfileRequest) (*DatabaseStorageProfileVO, error) {
@@ -484,9 +485,9 @@ func (uc *UseCase) CreateSecretProfile(ctx context.Context, req *DatabaseSecretP
 	if req == nil || strings.TrimSpace(req.Name) == "" {
 		return nil, fmt.Errorf("密钥配置名称不能为空")
 	}
-	if req.CredentialID > 0 && uc.credentialIDExists != nil {
-		if err := uc.credentialIDExists(ctx, req.CredentialID); err != nil {
-			return nil, fmt.Errorf("连接凭据不存在")
+	if req.CredentialID > 0 {
+		if err := uc.validateCredentialForBinding(ctx, req.CredentialID, normalizeSecretProfileType(req.SecretType), "backup.secret", ""); err != nil {
+			return nil, fmt.Errorf("连接凭据不可用: %w", err)
 		}
 	}
 	item := &DatabaseSecretProfile{
@@ -1325,7 +1326,7 @@ func normalizePostgreSQLRestoreTarget(targetType, value, timelineID string) (pos
 		}
 		return postgreSQLRestoreTarget{
 			Type:       "time",
-			Value:      targetTime.Format("2006-01-02 15:04:05"),
+			Value:      formatDatabaseTimeValue(*targetTime),
 			Time:       targetTime,
 			TimelineID: timelineID,
 		}, nil
@@ -3392,7 +3393,10 @@ func parseDatabaseTime(value string) (*time.Time, error) {
 		return nil, nil
 	}
 	layouts := []string{
+		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
 		"2006-01-02",
@@ -3414,6 +3418,22 @@ func parseDatabaseTime(value string) (*time.Time, error) {
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+func formatDatabaseTimeValue(t time.Time) string {
+	if t.Nanosecond() == 0 {
+		return t.Format("2006-01-02 15:04:05")
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%09d", t.Nanosecond()), "0")
+	return t.Format("2006-01-02 15:04:05") + "." + frac
+}
+
+func formatDatabaseTimeValueWithOffset(t time.Time) string {
+	if t.Nanosecond() == 0 {
+		return t.Format("2006-01-02 15:04:05-07:00")
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%09d", t.Nanosecond()), "0")
+	return t.Format("2006-01-02 15:04:05") + "." + frac + t.Format("-07:00")
 }
 
 func marshalUintList(values []uint) string {
@@ -3585,6 +3605,8 @@ func LogChainStatusText(value string) string {
 	switch strings.TrimSpace(value) {
 	case DatabaseLogChainStatusComplete:
 		return "日志链完整"
+	case DatabaseLogChainStatusWaitingBaseBackup:
+		return "等待首次 Base Backup"
 	case DatabaseLogChainStatusMissingWAL:
 		return "缺少 WAL"
 	case DatabaseLogChainStatusMissingBinlog:

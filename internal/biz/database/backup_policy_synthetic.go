@@ -171,6 +171,7 @@ func buildMySQLSyntheticFullScript(policy *DatabaseBackupPolicyConfig, record *D
 		`printf 'OPSHUB_BACKUP_BINLOG_POS=%s\n' "$binlog_pos"`,
 		`printf 'OPSHUB_BACKUP_GTID_SET=%s\n' "$binlog_gtid"`,
 		`step "package_backup" "success"`,
+		`rm -rf "$BASE_DIR" "$INC_ROOT"`,
 	)
 	return strings.Join(lines, "\n")
 }

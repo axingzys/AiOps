@@ -174,7 +174,7 @@ func (s *BackupScheduler) runOnce(ctx context.Context) {
 		appLogger.Warn("读取数据库备份策略失败", zap.Error(err))
 	} else {
 		for _, policy := range policies {
-			fullDue, fullNext, fullErr := duePolicyRunAt(policy.FullSchedule, policy.LastFullAt, policy.CreatedAt, now)
+			fullDue, fullNext, fullErr := duePolicyRunAtAfterAttempt(policy.FullSchedule, policy.LastFullAt, policy.LastRunAt, policy.CreatedAt, now)
 			if fullErr != nil {
 				appLogger.Warn("数据库备份策略全量 Cron 表达式无效",
 					zap.Uint("policyID", policy.ID),
@@ -183,7 +183,7 @@ func (s *BackupScheduler) runOnce(ctx context.Context) {
 					zap.Error(fullErr),
 				)
 			}
-			incrementalDue, incrementalNext, incrementalErr := duePolicyRunAt(policy.IncrementalSchedule, policy.LastIncrementalAt, policy.CreatedAt, now)
+			incrementalDue, incrementalNext, incrementalErr := duePolicyRunAtAfterAttempt(policy.IncrementalSchedule, policy.LastIncrementalAt, policy.LastRunAt, policy.CreatedAt, now)
 			if incrementalErr != nil {
 				appLogger.Warn("数据库备份策略增量 Cron 表达式无效",
 					zap.Uint("policyID", policy.ID),

@@ -1,6 +1,7 @@
 package asset
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -14,11 +15,19 @@ import (
 )
 
 type DesktopService struct {
-	useCase *asset.DesktopSessionUseCase
+	validateSession func(context.Context, *rbacService.JwtClaims) error
+	useCase         *asset.DesktopSessionUseCase
+	fileSessions    desktopFileSessionReader
+	files           DesktopFileOperations
+	filePermissions DesktopFilePermissionChecker
 }
 
-func NewDesktopService(useCase *asset.DesktopSessionUseCase) *DesktopService {
-	return &DesktopService{useCase: useCase}
+func NewDesktopService(useCase *asset.DesktopSessionUseCase, files DesktopFileOperations, permissions DesktopFilePermissionChecker) *DesktopService {
+	return &DesktopService{useCase: useCase, fileSessions: useCase, files: files, filePermissions: permissions}
+}
+
+func (s *DesktopService) SetSessionValidator(validate func(context.Context, *rbacService.JwtClaims) error) {
+	s.validateSession = validate
 }
 
 func (s *DesktopService) CreateDesktopSession(c *gin.Context) {
@@ -82,7 +91,7 @@ func (s *DesktopService) ListDesktopSessions(c *gin.Context) {
 func (s *DesktopService) DownloadDesktopSessionRecording(c *gin.Context) {
 	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "无效的会话ID")
+		desktopFileErrorResponse(c, http.StatusBadRequest, "无效的会话ID")
 		return
 	}
 
@@ -90,20 +99,22 @@ func (s *DesktopService) DownloadDesktopSessionRecording(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			response.ErrorCode(c, http.StatusNotFound, err.Error())
+			desktopFileErrorResponse(c, http.StatusNotFound, err.Error())
 		default:
-			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			desktopFileErrorResponse(c, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
 
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
 	c.FileAttachment(filePath, fileName)
 }
 
 func (s *DesktopService) PlayDesktopSessionRecording(c *gin.Context) {
 	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "无效的会话ID")
+		desktopFileErrorResponse(c, http.StatusBadRequest, "无效的会话ID")
 		return
 	}
 
@@ -111,14 +122,20 @@ func (s *DesktopService) PlayDesktopSessionRecording(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			response.ErrorCode(c, http.StatusNotFound, err.Error())
+			desktopFileErrorResponse(c, http.StatusNotFound, err.Error())
 		default:
-			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			desktopFileErrorResponse(c, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
 
-	c.Header("Content-Type", "application/octet-stream")
+	if strings.HasSuffix(filePath, ".webm") {
+		c.Header("Content-Type", "video/webm")
+	} else {
+		c.Header("Content-Type", "application/octet-stream")
+	}
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, no-store")
 	c.File(filePath)
 }
 
@@ -176,50 +193,17 @@ func (s *DesktopService) CloseDesktopSession(c *gin.Context) {
 }
 
 func (s *DesktopService) HeartbeatDesktopSession(c *gin.Context) {
-	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
-	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "无效的会话ID")
+	session, ok := s.authorizeDesktop(c, true)
+	if !ok {
 		return
 	}
-
-	userID := rbacService.GetUserID(c)
-	if err := s.useCase.Heartbeat(c.Request.Context(), uint(id64), userID); err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, err.Error())
+	if session.Status != "active" && session.Status != "creating" {
+		desktopFileErrorResponse(c, http.StatusConflict, "桌面会话已关闭")
 		return
 	}
-
+	if err := s.useCase.Heartbeat(c.Request.Context(), session.ID, session.UserID); err != nil {
+		desktopGatewayError(c, err)
+		return
+	}
 	response.Success(c, nil)
-}
-
-func (s *DesktopService) UploadDesktopSessionFile(c *gin.Context) {
-	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
-	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "无效的会话ID")
-		return
-	}
-
-	file, err := c.FormFile("file")
-	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "请选择要上传的文件")
-		return
-	}
-
-	src, err := file.Open()
-	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "打开文件失败")
-		return
-	}
-	defer src.Close()
-
-	userID := rbacService.GetUserID(c)
-	savedName, err := s.useCase.UploadFile(c.Request.Context(), uint(id64), userID, src, file.Filename)
-	if err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	response.SuccessWithMessage(c, "文件已上传到桌面映射盘根目录", gin.H{
-		"name": savedName,
-		"size": file.Size,
-	})
 }

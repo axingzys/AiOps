@@ -28,9 +28,9 @@ type SSLCertificate struct {
 	CloudCertID    string `gorm:"type:varchar(100)" json:"cloud_cert_id"` // 云厂商证书ID
 
 	// 证书内容(加密存储)
-	Certificate string `gorm:"type:text" json:"-"` // 证书PEM
-	PrivateKey  string `gorm:"type:text" json:"-"` // 私钥PEM(加密)
-	CertChain   string `gorm:"type:text" json:"-"` // 证书链
+	Certificate string `gorm:"type:text" json:"-"`     // 证书PEM
+	PrivateKey  string `gorm:"type:longtext" json:"-"` // 私钥PEM(加密)
+	CertChain   string `gorm:"type:text" json:"-"`     // 证书链
 
 	// 证书信息
 	Issuer      string     `gorm:"type:varchar(255)" json:"issuer"`

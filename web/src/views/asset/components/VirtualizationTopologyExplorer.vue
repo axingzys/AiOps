@@ -164,6 +164,15 @@
                 {{ item.label }}：{{ item.value }}
               </el-tag>
               <el-tag :type="objectStatusType" effect="plain">{{ objectStatusText }}</el-tag>
+              <el-button
+                v-if="selectedTopologyHost && !selectedTopologyGuest"
+                class="reset-btn"
+                :type="selectedTopologyHost.assetIdentityConflict ? 'danger' : 'primary'"
+                plain
+                @click="emit('bind-asset-host', selectedTopologyHost)"
+              >
+                {{ selectedTopologyHost.assetHostId ? '调整资产关联' : '关联资产主机' }}
+              </el-button>
               <el-button class="reset-btn" @click="openGuestsFromTopology">
                 查看虚机
               </el-button>
@@ -636,6 +645,13 @@ interface TopologyHostNode {
   clusterId?: number
   externalId?: string
   managementIp?: string
+  assetHostId?: number
+  assetHostName?: string
+  assetHostIp?: string
+  assetBindingType?: string
+  assetBindingConfidence?: number
+  assetMachineType?: string
+  assetIdentityConflict?: boolean
   cpuModel?: string
   cpuCores?: number
   memoryTotalMb?: number
@@ -739,6 +755,7 @@ const emit = defineEmits<{
   (e: 'change-trend-metrics', value: TrendMetricKey[]): void
   (e: 'open-guests', value: { platformId: number; clusterId?: number }): void
   (e: 'load-sync-jobs', value?: number): void
+  (e: 'bind-asset-host', value: TopologyHostNode): void
 }>()
 
 const viewMode = ref<TopologyViewMode>('server')
@@ -1192,6 +1209,9 @@ const detailRows = computed(() => {
       { label: '节点', value: host.name },
       { label: '状态', value: hostStatusText(host.status) },
       { label: '管理 IP', value: host.managementIp || '-' },
+      { label: '资产主机', value: host.assetHostName ? `${host.assetHostName} (${host.assetHostIp || '-'})` : '未关联' },
+      { label: '关联方式', value: host.assetHostId ? `${host.assetBindingType === 'manual' ? '人工' : '自动'} · ${host.assetBindingConfidence || 0}%` : '-' },
+      { label: '身份状态', value: host.assetIdentityConflict ? '存在冲突，需人工确认' : (host.assetMachineType === 'physical' ? '物理机' : '-') },
       { label: 'CPU', value: host.cpuCores ? `${host.cpuCores} Core` : '-' },
       { label: 'CPU 型号', value: host.cpuModel || '-' },
       { label: '内存', value: formatMemoryPair(host.memoryUsedMb, host.memoryTotalMb) },

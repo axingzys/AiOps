@@ -1,0 +1,14 @@
+ARG SEED_IMAGE
+FROM ${SEED_IMAGE} AS seed
+USER root
+RUN rm -rf /app && mkdir -p /app && \
+    printf 'backend-v1\n' > /etc/opshub-runtime-kind
+
+# Copy the merged OS filesystem once; application layers from the seed are not
+# inherited by this image or by subsequent releases.
+FROM scratch
+COPY --from=seed / /
+LABEL org.opshub.runtime.kind=backend-v1
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    TZ=Asia/Shanghai
+WORKDIR /app

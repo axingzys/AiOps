@@ -20,8 +20,8 @@
 package audit
 
 import (
-	"time"
 	"gorm.io/gorm"
+	"time"
 )
 
 // SysOperationLog 操作日志表
@@ -31,25 +31,27 @@ type SysOperationLog struct {
 	UpdatedAt time.Time      `json:"updatedAt"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"deletedAt,omitempty"`
 
+	RetentionClass string `gorm:"type:varchar(20);not null;default:legacy" json:"retentionClass"`
+
 	// 用户信息
 	UserID   uint   `gorm:"index;comment:用户ID" json:"userId"`
 	Username string `gorm:"type:varchar(50);comment:用户名" json:"username"`
 	RealName string `gorm:"type:varchar(50);comment:真实姓名" json:"realName"`
 
 	// 操作信息
-	Module      string `gorm:"type:varchar(50);comment:模块名称" json:"module"`         // 模块：用户管理、角色管理、主机管理等
-	Action      string `gorm:"type:varchar(50);comment:操作类型" json:"action"`         // 操作：登录、查询、创建、更新、删除
-	Description string `gorm:"type:varchar(200);comment:操作描述" json:"description"`   // 操作描述
+	Module      string `gorm:"type:varchar(50);comment:模块名称" json:"module"`       // 模块：用户管理、角色管理、主机管理等
+	Action      string `gorm:"type:varchar(50);comment:操作类型" json:"action"`       // 操作：登录、查询、创建、更新、删除
+	Description string `gorm:"type:varchar(200);comment:操作描述" json:"description"` // 操作描述
 
 	// 请求信息
 	Method string `gorm:"type:varchar(10);comment:请求方法" json:"method"` // GET, POST, PUT, DELETE
-	Path   string `gorm:"type:varchar(200);comment:请求路径" json:"path"` // /api/v1/users
-	Params string `gorm:"type:text;comment:请求参数" json:"params"`       // JSON格式的请求参数
+	Path   string `gorm:"type:varchar(200);comment:请求路径" json:"path"`  // /api/v1/users
+	Params string `gorm:"type:text;comment:请求参数" json:"params"`        // JSON格式的请求参数
 
 	// 响应信息
-	Status   int    `gorm:"type:int;comment:状态码" json:"status"`                 // 200, 400, 500等
-	ErrorMsg string `gorm:"type:text;comment:错误信息" json:"errorMsg"`            // 错误信息
-	CostTime int64  `gorm:"type:bigint;comment:耗时(毫秒)" json:"costTime"`        // 请求耗时
+	Status   int    `gorm:"type:int;comment:状态码" json:"status"`         // 200, 400, 500等
+	ErrorMsg string `gorm:"type:text;comment:错误信息" json:"errorMsg"`     // 错误信息
+	CostTime int64  `gorm:"type:bigint;comment:耗时(毫秒)" json:"costTime"` // 请求耗时
 
 	// 环境信息
 	IP        string `gorm:"type:varchar(50);comment:IP地址" json:"ip"`
@@ -69,9 +71,9 @@ type SysLoginLog struct {
 	RealName string `gorm:"type:varchar(50);comment:真实姓名" json:"realName"`
 
 	// 登录信息
-	LoginType   string    `gorm:"type:varchar(20);comment:登录类型" json:"loginType"`   // web, ssh, api
-	LoginStatus string    `gorm:"type:varchar(20);comment:登录状态" json:"loginStatus"` // success, failed
-	LoginTime   time.Time `gorm:"comment:登录时间" json:"loginTime"`
+	LoginType   string     `gorm:"type:varchar(20);comment:登录类型" json:"loginType"`   // web, ssh, api
+	LoginStatus string     `gorm:"type:varchar(20);comment:登录状态" json:"loginStatus"` // success, failed
+	LoginTime   time.Time  `gorm:"comment:登录时间" json:"loginTime"`
 	LogoutTime  *time.Time `gorm:"comment:登出时间" json:"logoutTime,omitempty"`
 
 	// 环境信息
@@ -96,12 +98,12 @@ type SysDataLog struct {
 	RealName string `gorm:"type:varchar(50);comment:真实姓名" json:"realName"`
 
 	// 数据信息
-	TableName  string `gorm:"column:table_name;type:varchar(50);comment:表名" json:"tableName"`   // sys_user, sys_role等
-	RecordID   uint   `gorm:"index;comment:记录ID" json:"recordId"`             // 数据记录的主键ID
-	Action     string `gorm:"type:varchar(20);comment:操作类型" json:"action"`   // create, update, delete
-	OldData    string `gorm:"type:longtext;comment:原始数据" json:"oldData"`     // JSON格式的原始数据
-	NewData    string `gorm:"type:longtext;comment:新数据" json:"newData"`       // JSON格式的新数据
-	DiffFields string `gorm:"type:text;comment:差异字段" json:"diffFields"`     // 变更的字段列表
+	TableName  string `gorm:"column:table_name;type:varchar(50);comment:表名" json:"tableName"` // sys_user, sys_role等
+	RecordID   uint   `gorm:"index;comment:记录ID" json:"recordId"`                             // 数据记录的主键ID
+	Action     string `gorm:"type:varchar(20);comment:操作类型" json:"action"`                    // create, update, delete
+	OldData    string `gorm:"type:longtext;comment:原始数据" json:"oldData"`                      // JSON格式的原始数据
+	NewData    string `gorm:"type:longtext;comment:新数据" json:"newData"`                       // JSON格式的新数据
+	DiffFields string `gorm:"type:text;comment:差异字段" json:"diffFields"`                       // 变更的字段列表
 
 	// 环境信息
 	IP        string `gorm:"type:varchar(50);comment:IP地址" json:"ip"`

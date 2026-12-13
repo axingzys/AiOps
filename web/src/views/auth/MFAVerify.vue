@@ -14,7 +14,7 @@
           <el-input
             v-model="form.code"
             placeholder="请输入6位验证码"
-            maxlength="6"
+            maxlength="8"
             size="large"
             class="code-input"
             @keyup.enter="handleVerify"
@@ -75,7 +75,7 @@ const form = reactive({
 const rules = {
   code: [
     { required: true, message: '请输入验证码', trigger: 'blur' },
-    { len: 6, message: '验证码必须是6位', trigger: 'blur' }
+    { pattern: /^(?:[0-9]{6}|[A-Z0-9]{8})$/, message: '请输入 6 位验证码或 8 位备用码', trigger: 'blur' }
   ]
 }
 
@@ -140,8 +140,8 @@ const handleVerify = async () => {
 }
 
 onMounted(() => {
-  // 从sessionStorage或URL query中获取mfaToken
-  const token = sessionStorage.getItem('mfaToken') || (route.query.mfaToken as string)
+  // 从 sessionStorage 获取验证令牌
+  const token = sessionStorage.getItem('mfaToken')
   if (!token) {
     ElMessage.warning('请先登录后再进行MFA验证')
     router.replace('/login')

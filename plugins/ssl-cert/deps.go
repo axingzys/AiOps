@@ -2,27 +2,21 @@ package sslcert
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
-	"errors"
 	"fmt"
 	"time"
 
 	"gorm.io/gorm"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
+	k8sbiz "github.com/ydcloud-dy/opshub/plugins/kubernetes/biz"
+	k8sservice "github.com/ydcloud-dy/opshub/plugins/kubernetes/service"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/deployer"
 )
-
-// 凭证加密密钥（与 internal/data/asset/host.go 保持一致）
-var encryptionKey = []byte("opshub-enc-key-32-bytes-long!!!!")
-
-// kubeconfig 加密密钥（与 kubernetes 插件保持一致）
-const kubeConfigEncryptionKey = "opshub-k8s-encrypt-key-32bytes!!"
 
 // HostGetter 主机信息获取器
 type HostGetter struct {
@@ -49,61 +43,10 @@ func (Host) TableName() string {
 	return "hosts"
 }
 
-// Credential 凭证模型
-type Credential struct {
-	ID         uint   `gorm:"primarykey"`
-	Name       string `gorm:"type:varchar(100)"`
-	Type       string `gorm:"type:varchar(20)"` // password/key
-	Username   string `gorm:"type:varchar(100)"`
-	Password   string `gorm:"type:text"`
-	PrivateKey string `gorm:"type:text"`
-	Passphrase string `gorm:"type:varchar(255)"`
-}
-
-// TableName 表名
-func (Credential) TableName() string {
-	return "credentials"
-}
-
-// decrypt 解密凭证数据
-func decrypt(ciphertext string) (string, error) {
-	if ciphertext == "" {
-		return "", nil
-	}
-
-	data, err := base64.StdEncoding.DecodeString(ciphertext)
-	if err != nil {
-		return "", err
-	}
-
-	block, err := aes.NewCipher(encryptionKey)
-	if err != nil {
-		return "", err
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(data) < nonceSize {
-		return "", fmt.Errorf("ciphertext too short")
-	}
-
-	nonce, ciphertextBytes := data[:nonceSize], data[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertextBytes, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plaintext), nil
-}
-
 // GetHost 获取主机信息
 func (g *HostGetter) GetHost(ctx context.Context, hostID uint) (*deployer.HostInfo, error) {
 	var host Host
-	if err := g.db.WithContext(ctx).First(&host, hostID).Error; err != nil {
+	if err := g.db.WithContext(ctx).Where("id = ? AND deleted_at IS NULL", hostID).First(&host).Error; err != nil {
 		return nil, fmt.Errorf("host not found: %w", err)
 	}
 
@@ -116,35 +59,19 @@ func (g *HostGetter) GetHost(ctx context.Context, hostID uint) (*deployer.HostIn
 
 	// 获取凭证信息
 	if host.CredentialID > 0 {
-		var cred Credential
-		if err := g.db.WithContext(ctx).First(&cred, host.CredentialID).Error; err == nil {
-			if cred.Type == "password" {
-				// 解密密码
-				password, err := decrypt(cred.Password)
-				if err != nil {
-					return nil, fmt.Errorf("decrypt password failed: %w", err)
-				}
-				info.Password = password
-			} else if cred.Type == "key" {
-				// 解密私钥
-				privateKey, err := decrypt(cred.PrivateKey)
-				if err != nil {
-					return nil, fmt.Errorf("decrypt private key failed: %w", err)
-				}
-				info.PrivateKey = []byte(privateKey)
-				// 解密私钥密码
-				if cred.Passphrase != "" {
-					passphrase, err := decrypt(cred.Passphrase)
-					if err != nil {
-						return nil, fmt.Errorf("decrypt passphrase failed: %w", err)
-					}
-					info.Passphrase = passphrase
-				}
-			}
-			// 如果凭证中有用户名，优先使用凭证的用户名
-			if cred.Username != "" {
-				info.Username = cred.Username
-			}
+		cred, err := assetdata.NewCredentialRepo(g.db).GetByIDDecrypted(ctx, host.CredentialID)
+		if err != nil {
+			return nil, fmt.Errorf("resolve credential failed: %w", err)
+		}
+		if cred.Type == "password" {
+			info.Password = cred.Password
+		} else if cred.Type == "key" || cred.Type == "private_key" {
+			info.PrivateKey = []byte(cred.PrivateKey)
+			info.Passphrase = cred.Passphrase
+		}
+		// 如果凭证中有用户名，优先使用凭证的用户名
+		if cred.Username != "" {
+			info.Username = cred.Username
 		}
 	}
 
@@ -175,40 +102,20 @@ func (Cluster) TableName() string {
 
 // decryptKubeConfig 解密 kubeconfig
 func decryptKubeConfig(cipherText string) (string, error) {
-	key := []byte(kubeConfigEncryptionKey)
-	ciphertext, err := base64.StdEncoding.DecodeString(cipherText)
-	if err != nil {
-		return "", err
-	}
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return "", errors.New("ciphertext too short")
-	}
-
-	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plaintext), nil
+	return k8sbiz.DecryptKubeConfig(cipherText)
 }
 
 // GetClusterClient 获取K8s客户端
 func (g *ClusterGetter) GetClusterClient(ctx context.Context, clusterID uint) (deployer.K8sClient, error) {
+	if actor := deployer.DeploymentActor(ctx); actor != 0 {
+		client, err := k8sservice.NewClusterService(g.db).GetClientsetForUser(ctx, clusterID, actor)
+		if err != nil {
+			return nil, err
+		}
+		return &K8sClientWrapper{clientset: client}, nil
+	}
 	var cluster Cluster
-	if err := g.db.WithContext(ctx).First(&cluster, clusterID).Error; err != nil {
+	if err := g.db.WithContext(ctx).Where("id = ? AND is_deleted = 0", clusterID).First(&cluster).Error; err != nil {
 		return nil, fmt.Errorf("cluster not found: %w", err)
 	}
 
@@ -237,6 +144,24 @@ type K8sClientWrapper struct {
 	clientset *kubernetes.Clientset
 }
 
+func mergeExistingSecretFields(existing *corev1.Secret, data map[string][]byte, labels map[string]string) {
+	if existing == nil {
+		return
+	}
+	if existing.Data == nil && len(data) > 0 {
+		existing.Data = make(map[string][]byte, len(data))
+	}
+	for k, v := range data {
+		existing.Data[k] = v
+	}
+	if existing.Labels == nil && len(labels) > 0 {
+		existing.Labels = make(map[string]string, len(labels))
+	}
+	for k, v := range labels {
+		existing.Labels[k] = v
+	}
+}
+
 // CreateOrUpdateSecret 创建或更新Secret
 func (c *K8sClientWrapper) CreateOrUpdateSecret(ctx context.Context, namespace, name string, data map[string][]byte, labels map[string]string) error {
 	secret := &corev1.Secret{
@@ -252,10 +177,13 @@ func (c *K8sClientWrapper) CreateOrUpdateSecret(ctx context.Context, namespace, 
 	// 尝试获取已存在的Secret
 	existing, err := c.clientset.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err == nil {
-		// Secret存在,更新
-		existing.Data = data
-		existing.Labels = labels
+		// Secret存在，仅增量更新证书相关键和标签，保留其余已有数据项和标签
+		mergeExistingSecretFields(existing, data, labels)
 		_, err = c.clientset.CoreV1().Secrets(namespace).Update(ctx, existing, metav1.UpdateOptions{})
+		return err
+	}
+
+	if !apierrors.IsNotFound(err) {
 		return err
 	}
 

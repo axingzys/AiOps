@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	dbbiz "github.com/ydcloud-dy/opshub/internal/biz/database"
 )
 
 // ConfigRepoInterface 系统配置仓库接口
@@ -96,27 +98,33 @@ func (uc *ConfigUseCase) GetAllConfig(ctx context.Context) (*AllConfig, error) {
 			MFASkipDuration: getIntValue(configMap, ConfigKeyMFASkipDuration, 2592000),
 		},
 		Monitoring: MonitoringConfig{
-			PrometheusRetentionDays: getIntValue(configMap, ConfigKeyPrometheusRetentionDays, 15),
+			PrometheusRetentionDays: getIntValue(configMap, ConfigKeyPrometheusRetentionDays, 30),
 		},
 		AuditLog: AuditLogConfig{
-			Enabled:              getBoolValue(configMap, ConfigKeyAuditLogEnabled, true),
-			RetentionDays:        normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogRetentionDays, 30)),
-			AutoCleanupEnabled:   getBoolValue(configMap, ConfigKeyAuditLogAutoCleanupEnabled, true),
-			ExcludedPathPrefixes: parseAuditLogExcludedPathPrefixes(configMap),
+			Enabled:                getBoolValue(configMap, ConfigKeyAuditLogEnabled, true),
+			RetentionDays:          normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogRetentionDays, 30)),
+			CriticalRetentionDays:  normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogCriticalRetentionDays, 90)),
+			TransportRetentionDays: normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogTransportRetentionDays, 7)),
+			AutoCleanupEnabled:     getBoolValue(configMap, ConfigKeyAuditLogAutoCleanupEnabled, true),
+			ExcludedPathPrefixes:   parseAuditLogExcludedPathPrefixes(configMap),
 		},
 		Database: DatabaseConfig{
-			WriteEnabled:               getBoolValue(configMap, ConfigKeyDatabaseWriteEnabled, false),
-			WriteExplainEnabled:        getBoolValue(configMap, ConfigKeyDatabaseWriteExplainEnabled, false),
-			DDLEnabled:                 getBoolValue(configMap, ConfigKeyDatabaseDDLEnabled, false),
-			DDLHighRiskRequiresConfirm: getBoolValue(configMap, ConfigKeyDatabaseDDLHighRiskRequiresConfirm, true),
-			DDLReasonRequired:          getBoolValue(configMap, ConfigKeyDatabaseDDLReasonRequired, true),
-			DDLRequireBackupHint:       getBoolValue(configMap, ConfigKeyDatabaseDDLRequireBackupHint, true),
-			HighRiskRequiresConfirm:    getBoolValue(configMap, ConfigKeyDatabaseHighRiskRequiresConfirm, true),
-			OperationReasonRequired:    getBoolValue(configMap, ConfigKeyDatabaseOperationReasonRequired, true),
-			MaxAffectedRows:            getIntValue(configMap, ConfigKeyDatabaseMaxAffectedRows, 1000),
-			DefaultBackupRetentionDays: getIntValue(configMap, ConfigKeyDatabaseDefaultBackupRetentionDays, 7),
-			BackupStoragePath:          getStringValue(configMap, ConfigKeyDatabaseBackupStoragePath, "./data/database-backups"),
-			InstancePermissionMode:     normalizeDatabaseInstancePermissionMode(getStringValue(configMap, ConfigKeyDatabaseInstancePermissionMode, "compat")),
+			WriteEnabled:                         getBoolValue(configMap, ConfigKeyDatabaseWriteEnabled, false),
+			WriteExplainEnabled:                  getBoolValue(configMap, ConfigKeyDatabaseWriteExplainEnabled, false),
+			DDLEnabled:                           getBoolValue(configMap, ConfigKeyDatabaseDDLEnabled, false),
+			DDLHighRiskRequiresConfirm:           getBoolValue(configMap, ConfigKeyDatabaseDDLHighRiskRequiresConfirm, true),
+			DDLReasonRequired:                    getBoolValue(configMap, ConfigKeyDatabaseDDLReasonRequired, true),
+			DDLRequireBackupHint:                 getBoolValue(configMap, ConfigKeyDatabaseDDLRequireBackupHint, true),
+			HighRiskRequiresConfirm:              getBoolValue(configMap, ConfigKeyDatabaseHighRiskRequiresConfirm, true),
+			OperationReasonRequired:              getBoolValue(configMap, ConfigKeyDatabaseOperationReasonRequired, true),
+			MaxAffectedRows:                      getIntValue(configMap, ConfigKeyDatabaseMaxAffectedRows, 1000),
+			DefaultBackupRetentionDays:           getIntValue(configMap, ConfigKeyDatabaseDefaultBackupRetentionDays, 7),
+			BackupStoragePath:                    getStringValue(configMap, ConfigKeyDatabaseBackupStoragePath, "./data/database-backups"),
+			InstancePermissionMode:               normalizeDatabaseInstancePermissionMode(getStringValue(configMap, ConfigKeyDatabaseInstancePermissionMode, dbbiz.DatabasePermissionModeAutoCompat)),
+			ReplicationCheckCleanupEnabled:       getBoolValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupEnabled, false),
+			ReplicationCheckRoutineRetentionDays: normalizeReplicationCheckRoutineRetentionDays(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckRoutineRetentionDays, 3)),
+			ReplicationCheckCleanupBatchSize:     normalizeReplicationCheckCleanupBatchSize(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupBatchSize, 500)),
+			ReplicationCheckCleanupMaxBatches:    normalizeReplicationCheckCleanupMaxBatches(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupMaxBatches, 20)),
 		},
 		LDAP: ldapConfig,
 	}
@@ -137,7 +145,7 @@ func (uc *ConfigUseCase) GetMonitoringConfig(ctx context.Context) (*MonitoringCo
 	}
 
 	return &MonitoringConfig{
-		PrometheusRetentionDays: getIntValue(configMap, ConfigKeyPrometheusRetentionDays, 15),
+		PrometheusRetentionDays: getIntValue(configMap, ConfigKeyPrometheusRetentionDays, 30),
 	}, nil
 }
 
@@ -154,10 +162,12 @@ func (uc *ConfigUseCase) GetAuditLogConfig(ctx context.Context) (*AuditLogConfig
 	}
 
 	return &AuditLogConfig{
-		Enabled:              getBoolValue(configMap, ConfigKeyAuditLogEnabled, true),
-		RetentionDays:        normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogRetentionDays, 30)),
-		AutoCleanupEnabled:   getBoolValue(configMap, ConfigKeyAuditLogAutoCleanupEnabled, true),
-		ExcludedPathPrefixes: parseAuditLogExcludedPathPrefixes(configMap),
+		Enabled:                getBoolValue(configMap, ConfigKeyAuditLogEnabled, true),
+		RetentionDays:          normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogRetentionDays, 30)),
+		CriticalRetentionDays:  normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogCriticalRetentionDays, 90)),
+		TransportRetentionDays: normalizeAuditLogRetentionDays(getIntValue(configMap, ConfigKeyAuditLogTransportRetentionDays, 7)),
+		AutoCleanupEnabled:     getBoolValue(configMap, ConfigKeyAuditLogAutoCleanupEnabled, true),
+		ExcludedPathPrefixes:   parseAuditLogExcludedPathPrefixes(configMap),
 	}, nil
 }
 
@@ -174,18 +184,22 @@ func (uc *ConfigUseCase) GetDatabaseConfig(ctx context.Context) (*DatabaseConfig
 	}
 
 	return &DatabaseConfig{
-		WriteEnabled:               getBoolValue(configMap, ConfigKeyDatabaseWriteEnabled, false),
-		WriteExplainEnabled:        getBoolValue(configMap, ConfigKeyDatabaseWriteExplainEnabled, false),
-		DDLEnabled:                 getBoolValue(configMap, ConfigKeyDatabaseDDLEnabled, false),
-		DDLHighRiskRequiresConfirm: getBoolValue(configMap, ConfigKeyDatabaseDDLHighRiskRequiresConfirm, true),
-		DDLReasonRequired:          getBoolValue(configMap, ConfigKeyDatabaseDDLReasonRequired, true),
-		DDLRequireBackupHint:       getBoolValue(configMap, ConfigKeyDatabaseDDLRequireBackupHint, true),
-		HighRiskRequiresConfirm:    getBoolValue(configMap, ConfigKeyDatabaseHighRiskRequiresConfirm, true),
-		OperationReasonRequired:    getBoolValue(configMap, ConfigKeyDatabaseOperationReasonRequired, true),
-		MaxAffectedRows:            getIntValue(configMap, ConfigKeyDatabaseMaxAffectedRows, 1000),
-		DefaultBackupRetentionDays: getIntValue(configMap, ConfigKeyDatabaseDefaultBackupRetentionDays, 7),
-		BackupStoragePath:          getStringValue(configMap, ConfigKeyDatabaseBackupStoragePath, "./data/database-backups"),
-		InstancePermissionMode:     normalizeDatabaseInstancePermissionMode(getStringValue(configMap, ConfigKeyDatabaseInstancePermissionMode, "compat")),
+		WriteEnabled:                         getBoolValue(configMap, ConfigKeyDatabaseWriteEnabled, false),
+		WriteExplainEnabled:                  getBoolValue(configMap, ConfigKeyDatabaseWriteExplainEnabled, false),
+		DDLEnabled:                           getBoolValue(configMap, ConfigKeyDatabaseDDLEnabled, false),
+		DDLHighRiskRequiresConfirm:           getBoolValue(configMap, ConfigKeyDatabaseDDLHighRiskRequiresConfirm, true),
+		DDLReasonRequired:                    getBoolValue(configMap, ConfigKeyDatabaseDDLReasonRequired, true),
+		DDLRequireBackupHint:                 getBoolValue(configMap, ConfigKeyDatabaseDDLRequireBackupHint, true),
+		HighRiskRequiresConfirm:              getBoolValue(configMap, ConfigKeyDatabaseHighRiskRequiresConfirm, true),
+		OperationReasonRequired:              getBoolValue(configMap, ConfigKeyDatabaseOperationReasonRequired, true),
+		MaxAffectedRows:                      getIntValue(configMap, ConfigKeyDatabaseMaxAffectedRows, 1000),
+		DefaultBackupRetentionDays:           getIntValue(configMap, ConfigKeyDatabaseDefaultBackupRetentionDays, 7),
+		BackupStoragePath:                    getStringValue(configMap, ConfigKeyDatabaseBackupStoragePath, "./data/database-backups"),
+		InstancePermissionMode:               normalizeDatabaseInstancePermissionMode(getStringValue(configMap, ConfigKeyDatabaseInstancePermissionMode, dbbiz.DatabasePermissionModeAutoCompat)),
+		ReplicationCheckCleanupEnabled:       getBoolValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupEnabled, false),
+		ReplicationCheckRoutineRetentionDays: normalizeReplicationCheckRoutineRetentionDays(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckRoutineRetentionDays, 3)),
+		ReplicationCheckCleanupBatchSize:     normalizeReplicationCheckCleanupBatchSize(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupBatchSize, 500)),
+		ReplicationCheckCleanupMaxBatches:    normalizeReplicationCheckCleanupMaxBatches(getIntValue(configMap, ConfigKeyDatabaseReplicationCheckCleanupMaxBatches, 20)),
 	}, nil
 }
 
@@ -277,40 +291,76 @@ func (uc *ConfigUseCase) SaveAuditLogConfig(ctx context.Context, config *AuditLo
 		return err
 	}
 	configs := map[string]string{
-		ConfigKeyAuditLogEnabled:              strconv.FormatBool(config.Enabled),
-		ConfigKeyAuditLogRetentionDays:        strconv.Itoa(normalizeAuditLogRetentionDays(config.RetentionDays)),
-		ConfigKeyAuditLogAutoCleanupEnabled:   strconv.FormatBool(config.AutoCleanupEnabled),
-		ConfigKeyAuditLogExcludedPathPrefixes: string(data),
+		ConfigKeyAuditLogCriticalRetentionDays:  strconv.Itoa(max(config.RetentionDays, normalizeAuditDays(config.CriticalRetentionDays, 90))),
+		ConfigKeyAuditLogTransportRetentionDays: strconv.Itoa(normalizeAuditDays(config.TransportRetentionDays, 7)),
+		ConfigKeyAuditLogEnabled:                strconv.FormatBool(config.Enabled),
+		ConfigKeyAuditLogRetentionDays:          strconv.Itoa(normalizeAuditLogRetentionDays(config.RetentionDays)),
+		ConfigKeyAuditLogAutoCleanupEnabled:     strconv.FormatBool(config.AutoCleanupEnabled),
+		ConfigKeyAuditLogExcludedPathPrefixes:   string(data),
 	}
 	return uc.configRepo.BatchSaveOrUpdate(ctx, configs)
 }
 
 // SaveDatabaseConfig 保存数据库配置
 func (uc *ConfigUseCase) SaveDatabaseConfig(ctx context.Context, config *DatabaseConfig) error {
+	routineRetentionDays := normalizeReplicationCheckRoutineRetentionDays(config.ReplicationCheckRoutineRetentionDays)
 	configs := map[string]string{
-		ConfigKeyDatabaseWriteEnabled:               strconv.FormatBool(config.WriteEnabled),
-		ConfigKeyDatabaseWriteExplainEnabled:        strconv.FormatBool(config.WriteExplainEnabled),
-		ConfigKeyDatabaseDDLEnabled:                 strconv.FormatBool(config.DDLEnabled),
-		ConfigKeyDatabaseDDLHighRiskRequiresConfirm: strconv.FormatBool(config.DDLHighRiskRequiresConfirm),
-		ConfigKeyDatabaseDDLReasonRequired:          strconv.FormatBool(config.DDLReasonRequired),
-		ConfigKeyDatabaseDDLRequireBackupHint:       strconv.FormatBool(config.DDLRequireBackupHint),
-		ConfigKeyDatabaseHighRiskRequiresConfirm:    strconv.FormatBool(config.HighRiskRequiresConfirm),
-		ConfigKeyDatabaseOperationReasonRequired:    strconv.FormatBool(config.OperationReasonRequired),
-		ConfigKeyDatabaseMaxAffectedRows:            strconv.Itoa(config.MaxAffectedRows),
-		ConfigKeyDatabaseDefaultBackupRetentionDays: strconv.Itoa(config.DefaultBackupRetentionDays),
-		ConfigKeyDatabaseBackupStoragePath:          config.BackupStoragePath,
-		ConfigKeyDatabaseInstancePermissionMode:     normalizeDatabaseInstancePermissionMode(config.InstancePermissionMode),
+		ConfigKeyDatabaseWriteEnabled:                         strconv.FormatBool(config.WriteEnabled),
+		ConfigKeyDatabaseWriteExplainEnabled:                  strconv.FormatBool(config.WriteExplainEnabled),
+		ConfigKeyDatabaseDDLEnabled:                           strconv.FormatBool(config.DDLEnabled),
+		ConfigKeyDatabaseDDLHighRiskRequiresConfirm:           strconv.FormatBool(config.DDLHighRiskRequiresConfirm),
+		ConfigKeyDatabaseDDLReasonRequired:                    strconv.FormatBool(config.DDLReasonRequired),
+		ConfigKeyDatabaseDDLRequireBackupHint:                 strconv.FormatBool(config.DDLRequireBackupHint),
+		ConfigKeyDatabaseHighRiskRequiresConfirm:              strconv.FormatBool(config.HighRiskRequiresConfirm),
+		ConfigKeyDatabaseOperationReasonRequired:              strconv.FormatBool(config.OperationReasonRequired),
+		ConfigKeyDatabaseMaxAffectedRows:                      strconv.Itoa(config.MaxAffectedRows),
+		ConfigKeyDatabaseDefaultBackupRetentionDays:           strconv.Itoa(config.DefaultBackupRetentionDays),
+		ConfigKeyDatabaseBackupStoragePath:                    config.BackupStoragePath,
+		ConfigKeyDatabaseReplicationCheckCleanupEnabled:       strconv.FormatBool(config.ReplicationCheckCleanupEnabled),
+		ConfigKeyDatabaseReplicationCheckRoutineRetentionDays: strconv.Itoa(routineRetentionDays),
+		ConfigKeyDatabaseReplicationCheckCleanupBatchSize:     strconv.Itoa(normalizeReplicationCheckCleanupBatchSize(config.ReplicationCheckCleanupBatchSize)),
+		ConfigKeyDatabaseReplicationCheckCleanupMaxBatches:    strconv.Itoa(normalizeReplicationCheckCleanupMaxBatches(config.ReplicationCheckCleanupMaxBatches)),
 	}
 	return uc.configRepo.BatchSaveOrUpdate(ctx, configs)
 }
 
 func normalizeDatabaseInstancePermissionMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "whitelist":
-		return "whitelist"
-	default:
-		return "compat"
+	normalized, _ := dbbiz.ParseDatabasePermissionMode(mode)
+	return normalized
+}
+
+func (uc *ConfigUseCase) SaveDatabasePermissionMode(ctx context.Context, mode string) error {
+	return uc.configRepo.SaveOrUpdate(ctx, ConfigKeyDatabaseInstancePermissionMode, mode)
+}
+
+func normalizeReplicationCheckRoutineRetentionDays(days int) int {
+	if days < 1 {
+		return 3
 	}
+	if days > 365 {
+		return 365
+	}
+	return days
+}
+
+func normalizeReplicationCheckCleanupBatchSize(size int) int {
+	if size < 100 {
+		return 500
+	}
+	if size > 5000 {
+		return 5000
+	}
+	return size
+}
+
+func normalizeReplicationCheckCleanupMaxBatches(batches int) int {
+	if batches < 1 {
+		return 20
+	}
+	if batches > 100 {
+		return 100
+	}
+	return batches
 }
 
 func normalizeAuditLogRetentionDays(days int) int {
@@ -522,4 +572,11 @@ func getBoolValue(m map[string]string, key string, defaultValue bool) bool {
 		return v == "true" || v == "1"
 	}
 	return defaultValue
+}
+
+func normalizeAuditDays(n, d int) int {
+	if n < 1 {
+		return d
+	}
+	return min(n, 3650)
 }

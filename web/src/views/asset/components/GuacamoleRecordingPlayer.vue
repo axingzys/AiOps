@@ -136,6 +136,7 @@ let display: GuacamoleDisplay | null = null
 let resizeObserver: ResizeObserver | null = null
 let fullscreenChangeHandler: (() => void) | null = null
 let autoPlayTriggered = false
+let recordingLoaded = false
 let isDraggingSlider = false
 let positionTimer: number | null = null
 
@@ -241,7 +242,7 @@ const loadGuacamoleLibrary = async () => {
   if (!guacamoleScriptPromise) {
     guacamoleScriptPromise = new Promise<void>((resolve, reject) => {
       const script = document.createElement('script')
-      script.src = '/guacamole/guacamole-common-js/all.min.js'
+      script.src = '/legacy-desktop/guacamole-common-js-1.6.0/all.min.js'
       script.onload = () => resolve()
       script.onerror = () => reject(new Error('加载 Guacamole 播放器失败'))
       document.head.appendChild(script)
@@ -285,14 +286,6 @@ const fitDisplay = () => {
   const availableHeight = Math.max(displayViewportRef.value.clientHeight - 24, 1)
   const scale = Math.max(Math.min(availableWidth / width, availableHeight / height), 0.1)
   display.scale(scale)
-}
-
-const hasRenderableDisplay = () => {
-  if (!display) {
-    return false
-  }
-
-  return display.getWidth() > 0 && display.getHeight() > 0
 }
 
 const stopPositionTimer = () => {
@@ -345,7 +338,9 @@ const cleanupPlayer = () => {
 }
 
 const attemptAutoplay = () => {
-  if (!props.autoplay || autoPlayTriggered || !recording || durationMs.value <= 0 || !hasRenderableDisplay()) {
+  // StaticHTTPTunnel commits its final instruction buffer when loading ends.
+  // Starting during onprogress can replay an empty first frame in short files.
+  if (!props.autoplay || !recordingLoaded || autoPlayTriggered || !recording || durationMs.value <= 0) {
     return
   }
 
@@ -365,6 +360,7 @@ const initializePlayer = async () => {
   loadedBytes.value = 0
   totalBytes.value = null
   autoPlayTriggered = false
+  recordingLoaded = false
   isDraggingSlider = false
 
   if (!props.src || !displayHostRef.value) {
@@ -421,6 +417,7 @@ const initializePlayer = async () => {
     }
 
     recording.onload = () => {
+      recordingLoaded = true
       loading.value = false
       durationMs.value = Math.max(durationMs.value, recording?.getDuration() || 0)
       syncPosition(recording?.getPosition() || 0)

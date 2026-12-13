@@ -181,12 +181,25 @@ func (uc *UseCase) runBackupPolicy(ctx context.Context, id uint, backupLevel str
 	if err := uc.acquireBackupPolicyRun(policy.ID, policy.InstanceID); err != nil {
 		return nil, err
 	}
+	lockKey := fmt.Sprintf("database:backup-policy:%d", policy.ID)
+	lockOwner := uc.operationLockOwner("backup-policy")
+	lockAcquired := false
 	releaseOnError := true
 	defer func() {
 		if releaseOnError {
 			uc.releaseBackupPolicyRun(policy.ID, policy.InstanceID)
+			if lockAcquired {
+				_ = uc.releaseOperationLock(context.Background(), lockKey, lockOwner)
+			}
 		}
 	}()
+	if acquired, lockErr := uc.acquireOperationLock(ctx, lockKey, lockOwner, 24*time.Hour); lockErr != nil {
+		return nil, fmt.Errorf("获取备份策略执行锁失败: %w", lockErr)
+	} else if !acquired {
+		return nil, fmt.Errorf("备份策略正在其他 OpsHub 后端执行中，请稍后重试")
+	} else {
+		lockAcquired = true
+	}
 	if uc.credentialResolver == nil {
 		return nil, fmt.Errorf("连接凭据解析器未配置")
 	}
@@ -295,6 +308,7 @@ func (uc *UseCase) runBackupPolicy(ctx context.Context, id uint, backupLevel str
 		RunnerHostID:     host.ID,
 		RunnerID:         runnerIDForHost(host),
 		SourceInstanceID: sourceInstance.ID,
+		PolicyID:         policy.ID,
 		Status:           DatabaseRunnerJobStatusQueued,
 		AllowedCommand:   DatabaseRunnerAllowedCommandMySQLPhysicalBackup,
 		CommandSummary:   fmt.Sprintf("%s %s %s", policy.BackupEngine, instance.Name, BackupLevelText(level)),
@@ -313,8 +327,9 @@ func (uc *UseCase) runBackupPolicy(ctx context.Context, id uint, backupLevel str
 	}
 	releaseOnError = false
 	go func() {
+		defer uc.releaseBackupPolicyRun(policy.ID, policy.InstanceID)
+		defer uc.releaseOperationLock(context.Background(), lockKey, lockOwner)
 		uc.executeMySQLPhysicalBackupPolicyJob(context.Background(), policy.ID, record.ID, job.ID, parentRecordID, audit, credential)
-		uc.releaseBackupPolicyRun(policy.ID, policy.InstanceID)
 		if level == DatabaseBackupLevelIncremental {
 			uc.maybeRunBackupPolicySyntheticAfterSuccess(context.Background(), policy.ID, record.ID, "auto_after_incremental")
 		}
@@ -447,6 +462,38 @@ func buildMySQLPhysicalBackupPolicyScript(policy *DatabaseBackupPolicyConfig, re
 		`  run_tool_backup() { sh -lc "$1"; }`,
 		`fi`,
 		`printf 'OPSHUB_TOOL_VERSION=%s\n' "$TOOL_VERSION"`,
+		`MYSQL_BIN="$(command -v mysql || true)"`,
+		`SOURCE_DATADIR=""`,
+		`SOURCE_LOG_BIN_BASENAME=""`,
+		`SOURCE_LOG_BIN_INDEX=""`,
+		`if [ -n "$MYSQL_BIN" ]; then SOURCE_DATADIR="$("$MYSQL_BIN" --defaults-extra-file="$MYSQL_CNF" --batch --raw --skip-column-names -e "SELECT @@datadir" 2>>"$LOG_FILE" | head -n 1 || true)"; fi`,
+		`if [ -n "$MYSQL_BIN" ]; then SOURCE_LOG_BIN_BASENAME="$("$MYSQL_BIN" --defaults-extra-file="$MYSQL_CNF" --batch --raw --skip-column-names -e "SELECT @@log_bin_basename" 2>>"$LOG_FILE" | head -n 1 || true)"; fi`,
+		`if [ -n "$MYSQL_BIN" ]; then SOURCE_LOG_BIN_INDEX="$("$MYSQL_BIN" --defaults-extra-file="$MYSQL_CNF" --batch --raw --skip-column-names -e "SELECT @@log_bin_index" 2>>"$LOG_FILE" | head -n 1 || true)"; fi`,
+		`normalize_path() { value="$1"; while [ "${value%/}" != "$value" ] && [ "$value" != "/" ]; do value="${value%/}"; done; printf '%s' "$value"; }`,
+		`HOST_DATADIR="$SOURCE_DATADIR"`,
+		`SOURCE_DATADIR_NORM="$(normalize_path "$SOURCE_DATADIR")"`,
+		`if [ "$TOOL_EXECUTION_MODE" = "host_tools" ] && [ -n "$SOURCE_DATADIR" ] && [ ! -d "$HOST_DATADIR" ] && command -v docker >/dev/null 2>&1; then`,
+		`  for cid in $(docker ps -q 2>/dev/null); do`,
+		`    docker inspect -f '{{json .NetworkSettings.Ports}}' "$cid" 2>/dev/null | grep -q "\"$DB_PORT_VALUE\"" || continue`,
+		`    docker inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}{{println}}{{end}}' "$cid" 2>/dev/null > "$WORK_DIR/docker-mounts.txt" || true`,
+		`    while IFS='|' read -r mount_src mount_dst; do`,
+		`      [ -n "$mount_src" ] || continue`,
+		`      mount_dst_norm="$(normalize_path "$mount_dst")"`,
+		`      if [ "$mount_dst_norm" = "$SOURCE_DATADIR_NORM" ] && [ -d "$mount_src" ]; then HOST_DATADIR="$mount_src"; break; fi`,
+		`    done < "$WORK_DIR/docker-mounts.txt"`,
+		`    [ -d "$HOST_DATADIR" ] && break`,
+		`  done`,
+		`fi`,
+		`HOST_DATADIR_NORM="$(normalize_path "$HOST_DATADIR")"`,
+		`map_mysql_path_to_host() { mysql_path="$1"; mysql_path_norm="$(normalize_path "$mysql_path")"; if [ -n "$SOURCE_DATADIR_NORM" ] && [ -n "$HOST_DATADIR_NORM" ] && [ "$mysql_path_norm" = "$SOURCE_DATADIR_NORM" ]; then printf '%s' "$HOST_DATADIR_NORM"; elif [ -n "$SOURCE_DATADIR_NORM" ] && [ -n "$HOST_DATADIR_NORM" ] && [ "${mysql_path_norm#"$SOURCE_DATADIR_NORM"/}" != "$mysql_path_norm" ]; then printf '%s/%s' "$HOST_DATADIR_NORM" "${mysql_path_norm#"$SOURCE_DATADIR_NORM"/}"; else printf '%s' "$mysql_path"; fi; }`,
+		`HOST_LOG_BIN_BASENAME="$(map_mysql_path_to_host "$SOURCE_LOG_BIN_BASENAME")"`,
+		`HOST_LOG_BIN_INDEX="$(map_mysql_path_to_host "$SOURCE_LOG_BIN_INDEX")"`,
+		`printf 'OPSHUB_SOURCE_DATADIR=%s\n' "$SOURCE_DATADIR"`,
+		`printf 'OPSHUB_HOST_DATADIR=%s\n' "$HOST_DATADIR"`,
+		`printf 'OPSHUB_HOST_LOG_BIN_BASENAME=%s\n' "$HOST_LOG_BIN_BASENAME"`,
+		`printf 'OPSHUB_HOST_LOG_BIN_INDEX=%s\n' "$HOST_LOG_BIN_INDEX"`,
+		`if [ "$TOOL_EXECUTION_MODE" = "host_tools" ] && { [ -z "$HOST_DATADIR" ] || [ ! -d "$HOST_DATADIR" ]; }; then fail_step "datadir_check" "source datadir $SOURCE_DATADIR is not visible on Runner host; for container MySQL, expose the datadir volume or use container tools"; fi`,
+		`host_xtrabackup() { if [ -n "$HOST_LOG_BIN_BASENAME" ] && [ -n "$HOST_LOG_BIN_INDEX" ] && [ -f "$HOST_LOG_BIN_INDEX" ]; then "$TOOL_PATH" --defaults-extra-file="$MYSQL_CNF" --backup --datadir="$HOST_DATADIR" --log-bin="$HOST_LOG_BIN_BASENAME" --log-bin-index="$HOST_LOG_BIN_INDEX" "$@"; else "$TOOL_PATH" --defaults-extra-file="$MYSQL_CNF" --backup --datadir="$HOST_DATADIR" "$@"; fi; }`,
 		`step "physical_backup" "running"`,
 		`if [ "$BACKUP_LEVEL" = "incremental" ]; then`,
 		`  if [ -z "$PARENT_ARTIFACT" ] || [ ! -f "$PARENT_ARTIFACT" ]; then fail_step "prepare_parent" "parent artifact not found"; fi`,
@@ -458,13 +505,13 @@ func buildMySQLPhysicalBackupPolicyScript(policy *DatabaseBackupPolicyConfig, re
 		`  if [ "$TOOL_EXECUTION_MODE" = "container_tools" ]; then`,
 		`    run_tool_backup "$TOOL_NAME --defaults-extra-file=/work/mysql-client.cnf --backup --datadir=/var/lib/mysql --target-dir=/work/backup --incremental-basedir=/work/parent" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "incremental physical backup failed"`,
 		`  else`,
-		`    "$TOOL_PATH" --defaults-extra-file="$MYSQL_CNF" --backup --target-dir="$TARGET_DIR" --incremental-basedir="$PARENT_DIR" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "incremental physical backup failed"`,
+		`    host_xtrabackup --target-dir="$TARGET_DIR" --incremental-basedir="$PARENT_DIR" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "incremental physical backup failed"`,
 		`  fi`,
 		`else`,
 		`  if [ "$TOOL_EXECUTION_MODE" = "container_tools" ]; then`,
 		`    run_tool_backup "$TOOL_NAME --defaults-extra-file=/work/mysql-client.cnf --backup --datadir=/var/lib/mysql --target-dir=/work/backup" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "full physical backup failed"`,
 		`  else`,
-		`    "$TOOL_PATH" --defaults-extra-file="$MYSQL_CNF" --backup --target-dir="$TARGET_DIR" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "full physical backup failed"`,
+		`    host_xtrabackup --target-dir="$TARGET_DIR" >> "$LOG_FILE" 2>&1 || fail_step "physical_backup" "full physical backup failed"`,
 		`  fi`,
 		`fi`,
 		`step "physical_backup" "success"`,
@@ -491,6 +538,7 @@ func buildMySQLPhysicalBackupPolicyScript(policy *DatabaseBackupPolicyConfig, re
 		`printf 'OPSHUB_BACKUP_GTID_SET=%s\n' "$binlog_gtid"`,
 		`printf 'OPSHUB_PARENT_ARTIFACT_PATH=%s\n' "$PARENT_ARTIFACT"`,
 		`step "package_backup" "success"`,
+		`rm -rf "$TARGET_DIR" "$PARENT_DIR"`,
 	)
 	return strings.Join(lines, "\n")
 }
@@ -1036,6 +1084,24 @@ func (uc *UseCase) releaseBackupPolicyRun(policyID, instanceID uint) {
 	uc.backupRunMu.Unlock()
 }
 
+func (uc *UseCase) operationLockOwner(scope string) string {
+	return trimText(fmt.Sprintf("%s:%p:%d", strings.TrimSpace(scope), uc, time.Now().UnixNano()), 180)
+}
+
+func (uc *UseCase) acquireOperationLock(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	if uc == nil || uc.operationLockRepo == nil {
+		return true, nil
+	}
+	return uc.operationLockRepo.TryAcquire(ctx, key, owner, ttl)
+}
+
+func (uc *UseCase) releaseOperationLock(ctx context.Context, key, owner string) error {
+	if uc == nil || uc.operationLockRepo == nil {
+		return nil
+	}
+	return uc.operationLockRepo.Release(ctx, key, owner)
+}
+
 func backupOriginForLevel(level string) string {
 	if normalizeBackupLevel(level) == DatabaseBackupLevelIncremental {
 		return DatabaseBackupOriginNativeIncremental
@@ -1281,4 +1347,20 @@ func duePolicyRunAt(scheduleText string, lastRunAt *time.Time, createdAt time.Ti
 	}
 	next := schedule.Next(baseTime)
 	return !next.IsZero() && !now.Before(next), next, nil
+}
+
+// duePolicyRunAtAfterAttempt keeps a failed scheduled execution from being
+// re-enqueued on every scheduler tick. Last successful execution still drives
+// the schedule, while the latest attempt suppresses retries until the next
+// cron occurrence.
+func duePolicyRunAtAfterAttempt(scheduleText string, lastSuccessAt, lastAttemptAt *time.Time, createdAt time.Time, now time.Time) (bool, time.Time, error) {
+	due, scheduledAt, err := duePolicyRunAt(scheduleText, lastSuccessAt, createdAt, now)
+	if err != nil || !due || lastAttemptAt == nil || lastAttemptAt.IsZero() || lastAttemptAt.Before(scheduledAt) {
+		return due, scheduledAt, err
+	}
+	nextRun, err := upcomingPolicyRunAt(scheduleText, lastAttemptAt, createdAt, now)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	return false, nextRun, nil
 }

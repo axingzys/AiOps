@@ -1,0 +1,233 @@
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index 6189013..b627022 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1,4 +1,4 @@
+-use core::cell::RefCell;
++use core::cell::{Cell, RefCell};
+ use core::net::{Ipv4Addr, SocketAddrV4};
+ use core::num::NonZeroU32;
+ use core::time::Duration;
+@@ -68,6 +68,7 @@ struct SessionBuilderInner {
+     desktop_size: DesktopSize,
+ 
+     render_canvas: Option<HtmlCanvasElement>,
++    canvas_resized_callback: Option<js_sys::Function>,
+     set_cursor_style_callback: Option<js_sys::Function>,
+     set_cursor_style_callback_context: Option<JsValue>,
+     remote_clipboard_changed_callback: Option<js_sys::Function>,
+@@ -88,6 +89,8 @@ struct SessionBuilderInner {
+     printer_driver_name: Option<String>,
+ 
+     use_display_control: bool,
++    performance_flags: PerformanceFlags,
++    invalid_performance_flags: bool,
+     enable_credssp: bool,
+     outbound_message_size_limit: Option<usize>,
+ }
+@@ -110,6 +113,7 @@ impl Default for SessionBuilderInner {
+             },
+ 
+             render_canvas: None,
++            canvas_resized_callback: None,
+             set_cursor_style_callback: None,
+             set_cursor_style_callback_context: None,
+             remote_clipboard_changed_callback: None,
+@@ -128,6 +132,8 @@ impl Default for SessionBuilderInner {
+             printer_driver_name: None,
+ 
+             use_display_control: false,
++            performance_flags: PerformanceFlags::default(),
++            invalid_performance_flags: false,
+             enable_credssp: true,
+             outbound_message_size_limit: None,
+         }
+@@ -234,8 +240,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+         self.clone()
+     }
+ 
+-    /// Because the server does not resize the framebuffer in the RDP protocol, this feature is unused in IronRDP.
+-    fn canvas_resized_callback(&self, _callback: js_sys::Function) -> Self {
++    /// Notify the UI after the server confirms the desktop size during reactivation.
++    fn canvas_resized_callback(&self, callback: js_sys::Function) -> Self {
++        self.0.borrow_mut().canvas_resized_callback = Some(callback);
+         self.clone()
+     }
+ 
+@@ -245,6 +252,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
+             |kdc_proxy_url: String| { self.0.borrow_mut().kdc_proxy_url = Some(kdc_proxy_url) };
+             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
++            // MS-RDPBCGR TS_EXTENDED_INFO_PACKET performanceFlags; session-local.
++            |performance_flags: f64| {
++                let mut inner = self.0.borrow_mut();
++                if performance_flags.is_finite()
++                    && (0.0..=511.0).contains(&performance_flags)
++                    && performance_flags.fract() == 0.0
++                {
++                    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
++                    let bits = performance_flags as u32;
++                    // Bit 0x10 is reserved and MUST be zero.
++                    inner.invalid_performance_flags = bits & 0x10 != 0;
++                    inner.performance_flags = PerformanceFlags::from_bits_truncate(bits);
++                } else {
++                    inner.invalid_performance_flags = true;
++                }
++            };
+             |enable_credssp: bool| { self.0.borrow_mut().enable_credssp = enable_credssp };
+             |outbound_message_size_limit: f64| {
+                 let limit = if outbound_message_size_limit >= 0.0 && outbound_message_size_limit <= f64::from(u32::MAX) {
+@@ -331,6 +354,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             client_name,
+             desktop_size,
+             render_canvas,
++            canvas_resized_callback,
+             set_cursor_style_callback,
+             set_cursor_style_callback_context,
+             remote_clipboard_changed_callback,
+@@ -364,6 +388,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             desktop_size = inner.desktop_size;
+ 
+             render_canvas = inner.render_canvas.clone().context("render_canvas missing")?;
++            canvas_resized_callback = inner.canvas_resized_callback.clone();
+ 
+             set_cursor_style_callback = inner
+                 .set_cursor_style_callback
+@@ -395,6 +420,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+ 
+         let enable_credssp = self.0.borrow().enable_credssp;
+         config.enable_credssp = enable_credssp;
++        if self.0.borrow().invalid_performance_flags {
++            return Err(IronError::from(anyhow::anyhow!("invalid RDP performance flags")));
++        }
++        config.performance_flags = self.0.borrow().performance_flags;
+ 
+         let (input_events_tx, input_events_rx) = mpsc::unbounded();
+ 
+@@ -492,12 +521,13 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+         spawn_local(writer_task(writer_rx, rdp_writer, outbound_message_size_limit));
+ 
+         Ok(Session {
+-            desktop_size: connection_result.desktop_size,
++            desktop_size: Cell::new(connection_result.desktop_size),
+             input_database: RefCell::new(ironrdp::input::Database::new()),
+             writer_tx,
+             input_events_tx,
+ 
+             render_canvas,
++            canvas_resized_callback,
+             set_cursor_style_callback,
+             set_cursor_style_callback_context,
+ 
+@@ -540,12 +570,13 @@ impl iron_remote_desktop::SessionTerminationInfo for SessionTerminationInfo {
+ }
+ 
+ pub(crate) struct Session {
+-    desktop_size: connector::DesktopSize,
++    desktop_size: Cell<connector::DesktopSize>,
+     input_database: RefCell<ironrdp::input::Database>,
+     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
+     input_events_tx: mpsc::UnboundedSender<RdpInputEvent>,
+ 
+     render_canvas: HtmlCanvasElement,
++    canvas_resized_callback: Option<js_sys::Function>,
+     set_cursor_style_callback: js_sys::Function,
+     set_cursor_style_callback_context: JsValue,
+ 
+@@ -647,8 +678,6 @@ impl iron_remote_desktop::Session for Session {
+             connection_result.desktop_size.height,
+         );
+ 
+-        let mut requested_resize = None;
+-
+         let mut active_stage = ActiveStage::new(connection_result);
+ 
+         // Timer interval for driving clipboard lock timeouts (5 second interval)
+@@ -808,10 +837,6 @@ impl iron_remote_desktop::Session for Session {
+                                 warn!("Resize event ignored: width or height is zero");
+                                 Vec::new()
+                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
+-                                let width = NonZeroU32::new(width).expect("width is guaranteed to be non-zero due to the prior check");
+-                                let height = NonZeroU32::new(height).expect("height is guaranteed to be non-zero due to the prior check");
+-
+-                                requested_resize = Some((width, height));
+                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                             } else {
+                                 debug!("Resize event ignored");
+@@ -976,15 +1001,6 @@ impl iron_remote_desktop::Session for Session {
+                         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+                         debug!("Received Server Deactivate All PDU, executing Deactivation-Reactivation Sequence");
+ 
+-                        // We need to perform resize after receiving the Deactivate All PDU, because there may be frames
+-                        // with the previous dimensions arriving between the resize request and this message.
+-                        if let Some((width, height)) = requested_resize {
+-                            self.render_canvas.set_width(width.get());
+-                            self.render_canvas.set_height(height.get());
+-                            gui.resize(width, height);
+-                            requested_resize = None;
+-                        }
+-
+                         let mut buf = WriteBuf::new();
+                         'activation_seq: loop {
+                             let written =
+@@ -1007,6 +1023,16 @@ impl iron_remote_desktop::Session for Session {
+                             } = box_connection_activation.connection_activation_state()
+                             {
+                                 debug!("Deactivation-Reactivation Sequence completed");
++                                // Requests may be clamped, delayed, or superseded. Use only the
++                                // size confirmed by the server, including unsolicited resizes.
++                                let width = NonZeroU32::new(u32::from(desktop_size.width))
++                                    .context("desktop width is zero")?;
++                                let height = NonZeroU32::new(u32::from(desktop_size.height))
++                                    .context("desktop height is zero")?;
++                                self.render_canvas.set_width(width.get());
++                                self.render_canvas.set_height(height.get());
++                                gui.resize(width, height);
++                                self.desktop_size.set(desktop_size);
+                                 image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                                 // Create a new [`FastPathProcessor`] with potentially updated
+                                 // io/user channel ids.
+@@ -1023,6 +1049,11 @@ impl iron_remote_desktop::Session for Session {
+                                 );
+                                 active_stage.set_share_id(share_id);
+                                 active_stage.set_enable_server_pointer(enable_server_pointer);
++                                if let Some(callback) = &self.canvas_resized_callback {
++                                    if let Err(error) = callback.call0(&JsValue::NULL) {
++                                        warn!(?error, "canvas resized callback failed");
++                                    }
++                                }
+                                 break 'activation_seq;
+                             }
+                         }
+@@ -1050,9 +1081,10 @@ impl iron_remote_desktop::Session for Session {
+     }
+ 
+     fn desktop_size(&self) -> DesktopSize {
++        let size = self.desktop_size.get();
+         DesktopSize {
+-            width: self.desktop_size.width,
+-            height: self.desktop_size.height,
++            width: size.width,
++            height: size.height,
+         }
+     }
+ 
+diff --git a/web-client/iron-remote-desktop-rdp/src/main.ts b/web-client/iron-remote-desktop-rdp/src/main.ts
+index 761f151..14660c4 100644
+--- a/web-client/iron-remote-desktop-rdp/src/main.ts
++++ b/web-client/iron-remote-desktop-rdp/src/main.ts
+@@ -34,6 +34,14 @@ export function displayControl(enable: boolean): Extension {
+     return new Extension('display_control', enable);
+ }
+ 
++/** Per-session MS-RDPBCGR performance flags, negotiated when connecting. */
++export function performanceFlags(flags: number): Extension {
++    if (!Number.isInteger(flags) || flags < 0 || flags > 0x1ff || (flags & 0x10) !== 0) {
++        throw new RangeError('invalid RDP performance flags');
++    }
++    return new Extension('performance_flags', flags);
++}
++
+ export function kdcProxyUrl(url: string): Extension {
+     return new Extension('kdc_proxy_url', url);
+ }

@@ -71,13 +71,13 @@ type ClusterInfoResult struct {
 
 // NodeHealthResult 节点健康检查结果
 type NodeHealthResult struct {
-	TotalNodes       int            `json:"totalNodes"`
-	ReadyNodes       int            `json:"readyNodes"`
-	NotReadyNodes    int            `json:"notReadyNodes"`
-	PressureNodes    int            `json:"pressureNodes"`  // 有资源压力的节点数
-	TaintedNodes     int            `json:"taintedNodes"`   // 有污点的节点数
-	NodeUtilization  []NodeResource `json:"nodeUtilization"`
-	Items            []CheckItem    `json:"items"`
+	TotalNodes      int            `json:"totalNodes"`
+	ReadyNodes      int            `json:"readyNodes"`
+	NotReadyNodes   int            `json:"notReadyNodes"`
+	PressureNodes   int            `json:"pressureNodes"` // 有资源压力的节点数
+	TaintedNodes    int            `json:"taintedNodes"`  // 有污点的节点数
+	NodeUtilization []NodeResource `json:"nodeUtilization"`
+	Items           []CheckItem    `json:"items"`
 }
 
 // NodeResource 节点资源使用情况
@@ -113,21 +113,21 @@ type ComponentStatus struct {
 
 // WorkloadsResult 工作负载检查结果
 type WorkloadsResult struct {
-	TotalDeployments  int             `json:"totalDeployments"`
-	HealthyDeployments int            `json:"healthyDeployments"`
-	TotalDaemonSets   int             `json:"totalDaemonSets"`
-	HealthyDaemonSets int             `json:"healthyDaemonSets"`
-	TotalStatefulSets int             `json:"totalStatefulSets"`
-	HealthyStatefulSets int           `json:"healthyStatefulSets"`
-	TotalPods         int             `json:"totalPods"`
-	RunningPods       int             `json:"runningPods"`
-	PendingPods       int             `json:"pendingPods"`
-	FailedPods        int             `json:"failedPods"`
-	HighRestartPods   int             `json:"highRestartPods"` // 重启次数>5的Pod数
-	ImagePullErrors   int             `json:"imagePullErrors"` // 镜像拉取错误数
-	PodsByPhase       map[string]int  `json:"podsByPhase"`
-	Items             []CheckItem     `json:"items"`
-	UnhealthyWorkloads []WorkloadInfo `json:"unhealthyWorkloads"`
+	TotalDeployments    int            `json:"totalDeployments"`
+	HealthyDeployments  int            `json:"healthyDeployments"`
+	TotalDaemonSets     int            `json:"totalDaemonSets"`
+	HealthyDaemonSets   int            `json:"healthyDaemonSets"`
+	TotalStatefulSets   int            `json:"totalStatefulSets"`
+	HealthyStatefulSets int            `json:"healthyStatefulSets"`
+	TotalPods           int            `json:"totalPods"`
+	RunningPods         int            `json:"runningPods"`
+	PendingPods         int            `json:"pendingPods"`
+	FailedPods          int            `json:"failedPods"`
+	HighRestartPods     int            `json:"highRestartPods"` // 重启次数>5的Pod数
+	ImagePullErrors     int            `json:"imagePullErrors"` // 镜像拉取错误数
+	PodsByPhase         map[string]int `json:"podsByPhase"`
+	Items               []CheckItem    `json:"items"`
+	UnhealthyWorkloads  []WorkloadInfo `json:"unhealthyWorkloads"`
 }
 
 // WorkloadInfo 工作负载信息
@@ -169,50 +169,50 @@ type StorageResult struct {
 
 // SecurityResult 安全检查结果
 type SecurityResult struct {
-	ServiceAccounts     int         `json:"serviceAccounts"`
-	Roles               int         `json:"roles"`
-	ClusterRoles        int         `json:"clusterRoles"`
-	RoleBindings        int         `json:"roleBindings"`
-	ClusterRoleBindings int         `json:"clusterRoleBindings"`
-	PrivilegedPods      int         `json:"privilegedPods"`   // 特权Pod数
-	HostNetworkPods     int         `json:"hostNetworkPods"`  // 使用hostNetwork的Pod数
-	RootUserContainers  int         `json:"rootUserContainers"` // 以root用户运行的容器数
-	ClusterAdminBindings int        `json:"clusterAdminBindings"` // cluster-admin绑定数
-	Items               []CheckItem `json:"items"`
+	ServiceAccounts      int         `json:"serviceAccounts"`
+	Roles                int         `json:"roles"`
+	ClusterRoles         int         `json:"clusterRoles"`
+	RoleBindings         int         `json:"roleBindings"`
+	ClusterRoleBindings  int         `json:"clusterRoleBindings"`
+	PrivilegedPods       int         `json:"privilegedPods"`       // 特权Pod数
+	HostNetworkPods      int         `json:"hostNetworkPods"`      // 使用hostNetwork的Pod数
+	RootUserContainers   int         `json:"rootUserContainers"`   // 以root用户运行的容器数
+	ClusterAdminBindings int         `json:"clusterAdminBindings"` // cluster-admin绑定数
+	Items                []CheckItem `json:"items"`
 }
 
 // ConfigResult 配置检查结果
 type ConfigResult struct {
-	TotalConfigMaps      int         `json:"totalConfigMaps"`
-	TotalSecrets         int         `json:"totalSecrets"`
-	NamespaceCount       int         `json:"namespaceCount"`
-	ResourceQuotaCount   int         `json:"resourceQuotaCount"`
-	LimitRangeCount      int         `json:"limitRangeCount"`
-	NoRequestLimitPods   int         `json:"noRequestLimitPods"`   // 未设置资源限制的Pod数
-	Items                []CheckItem `json:"items"`
+	TotalConfigMaps    int         `json:"totalConfigMaps"`
+	TotalSecrets       int         `json:"totalSecrets"`
+	NamespaceCount     int         `json:"namespaceCount"`
+	ResourceQuotaCount int         `json:"resourceQuotaCount"`
+	LimitRangeCount    int         `json:"limitRangeCount"`
+	NoRequestLimitPods int         `json:"noRequestLimitPods"` // 未设置资源限制的Pod数
+	Items              []CheckItem `json:"items"`
 }
 
 // CapacityResult 容量检查结果
 type CapacityResult struct {
-	TotalCPU          string  `json:"totalCPU"`          // 总CPU
-	AllocatedCPU      string  `json:"allocatedCPU"`      // 已分配CPU
-	CPUAllocatePercent float64 `json:"cpuAllocatePercent"` // CPU分配比例
-	TotalMemory       string  `json:"totalMemory"`       // 总内存
-	AllocatedMemory   string  `json:"allocatedMemory"`   // 已分配内存
-	MemoryAllocatePercent float64 `json:"memoryAllocatePercent"` // 内存分配比例
-	TotalPodCapacity  int     `json:"totalPodCapacity"`  // 总Pod容量
-	CurrentPodCount   int     `json:"currentPodCount"`   // 当前Pod数
-	PodDensityPercent float64 `json:"podDensityPercent"` // Pod密度
-	Items             []CheckItem `json:"items"`
+	TotalCPU              string      `json:"totalCPU"`              // 总CPU
+	AllocatedCPU          string      `json:"allocatedCPU"`          // 已分配CPU
+	CPUAllocatePercent    float64     `json:"cpuAllocatePercent"`    // CPU分配比例
+	TotalMemory           string      `json:"totalMemory"`           // 总内存
+	AllocatedMemory       string      `json:"allocatedMemory"`       // 已分配内存
+	MemoryAllocatePercent float64     `json:"memoryAllocatePercent"` // 内存分配比例
+	TotalPodCapacity      int         `json:"totalPodCapacity"`      // 总Pod容量
+	CurrentPodCount       int         `json:"currentPodCount"`       // 当前Pod数
+	PodDensityPercent     float64     `json:"podDensityPercent"`     // Pod密度
+	Items                 []CheckItem `json:"items"`
 }
 
 // EventsResult 事件检查结果
 type EventsResult struct {
-	WarningEvents    int           `json:"warningEvents"`
-	ErrorEvents      int           `json:"errorEvents"`
-	RecentEvents     []EventInfo   `json:"recentEvents"`
-	HighFreqEvents   []EventInfo   `json:"highFreqEvents"` // 高频事件
-	Items            []CheckItem   `json:"items"`
+	WarningEvents  int         `json:"warningEvents"`
+	ErrorEvents    int         `json:"errorEvents"`
+	RecentEvents   []EventInfo `json:"recentEvents"`
+	HighFreqEvents []EventInfo `json:"highFreqEvents"` // 高频事件
+	Items          []CheckItem `json:"items"`
 }
 
 // EventInfo 事件信息
@@ -258,15 +258,15 @@ type InspectionProgress struct {
 
 // InspectionHistoryItem 巡检历史记录项
 type InspectionHistoryItem struct {
-	ID          uint64 `json:"id"`
-	ClusterID   uint64 `json:"clusterId"`
-	ClusterName string `json:"clusterName"`
-	Score       int    `json:"score"`
-	Status      string `json:"status"`
-	CheckCount  int    `json:"checkCount"`
-	PassCount   int    `json:"passCount"`
-	WarningCount int   `json:"warningCount"`
-	FailCount   int    `json:"failCount"`
-	Duration    int    `json:"duration"`
-	CreatedAt   string `json:"createdAt"`
+	ID           uint64 `json:"id"`
+	ClusterID    uint64 `json:"clusterId"`
+	ClusterName  string `json:"clusterName"`
+	Score        int    `json:"score"`
+	Status       string `json:"status"`
+	CheckCount   int    `json:"checkCount"`
+	PassCount    int    `json:"passCount"`
+	WarningCount int    `json:"warningCount"`
+	FailCount    int    `json:"failCount"`
+	Duration     int    `json:"duration"`
+	CreatedAt    string `json:"createdAt"`
 }

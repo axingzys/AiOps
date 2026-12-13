@@ -90,6 +90,25 @@ func (r *DeployConfigRepository) List(ctx context.Context, page, pageSize int, f
 	return configs, total, nil
 }
 
+// ListAll 获取满足过滤条件的全部部署配置
+func (r *DeployConfigRepository) ListAll(ctx context.Context, filters map[string]interface{}) ([]model.DeployConfig, error) {
+	var configs []model.DeployConfig
+	query := r.db.WithContext(ctx).Model(&model.DeployConfig{})
+	if certID, ok := filters["certificate_id"].(uint); ok && certID > 0 {
+		query = query.Where("certificate_id = ?", certID)
+	}
+	if deployType, ok := filters["deploy_type"].(string); ok && deployType != "" {
+		query = query.Where("deploy_type = ?", deployType)
+	}
+	if enabled, ok := filters["enabled"].(bool); ok {
+		query = query.Where("enabled = ?", enabled)
+	}
+	if err := query.Order("created_at DESC").Preload("Certificate").Find(&configs).Error; err != nil {
+		return nil, err
+	}
+	return configs, nil
+}
+
 // ListByCertificateID 根据证书ID获取部署配置列表
 func (r *DeployConfigRepository) ListByCertificateID(ctx context.Context, certID uint) ([]model.DeployConfig, error) {
 	var configs []model.DeployConfig

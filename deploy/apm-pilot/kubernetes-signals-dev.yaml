@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opscenter-apm-signals-dev
+  namespace: ids-service-dev
+spec:
+  # Pair the two sides of each request on the same collector.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: &signals {app.kubernetes.io/name: opscenter-apm-signals-dev}
+  template:
+    metadata: {labels: *signals}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: kubernetes.io/hostname, operator: In, values: [192.168.169.82, 192.168.169.93, 192.168.169.94]}
+      containers:
+        - name: collector
+          image: docker.m.daocloud.io/otel/opentelemetry-collector-contrib@sha256:9742116fb9441d82900be0f35be168e14714fa64ff1f0f7aa182cfcf676832b1
+          args: [--config=/etc/signals/collector.yaml]
+          env:
+            - {name: APM_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: APM_CLUSTER_UID, value: e2de6ed7-7a6c-4e6a-9ed3-2757e09331c3}
+            - {name: GOMEMLIMIT, value: 480MiB}
+          ports:
+            - {name: otlp-https, containerPort: 4318}
+            - {name: browser, containerPort: 9464}
+            - {name: graph, containerPort: 9465}
+            - {name: health, containerPort: 13133}
+          readinessProbe: {httpGet: {path: /, port: health}, periodSeconds: 5, timeoutSeconds: 2}
+          resources: {requests: {cpu: 100m, memory: 160Mi}, limits: {cpu: "1", memory: 640Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/signals, readOnly: true}
+            - {name: authorization, mountPath: /run/apm, readOnly: true}
+      volumes:
+        - {name: config, configMap: {name: opscenter-apm-signals-dev}}
+        - {name: authorization, secret: {secretName: opscenter-apm-signals-dev-ingest, defaultMode: 288}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: opscenter-apm-signals-dev-otlp, namespace: ids-service-dev}
+spec:
+  selector: &signals {app.kubernetes.io/name: opscenter-apm-signals-dev}
+  ports: [{name: https-otlp, port: 4318, targetPort: otlp-https}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: opscenter-apm-signals-dev-metrics, namespace: ids-service-dev}
+spec:
+  selector: &signals {app.kubernetes.io/name: opscenter-apm-signals-dev}
+  ports:
+    - {name: browser, port: 9464, targetPort: browser}
+    - {name: graph, port: 9465, targetPort: graph}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: opscenter-apm-signals-dev, namespace: ids-service-dev}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: opscenter-apm-signals-dev}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ids-monitoring}}
+          podSelector: {matchLabels: {app: otel-gateway}}
+      ports: [{protocol: TCP, port: 4318}]
+    - from:
+        # Calico API proxy source IPs for the registered dev workload cluster.
+        - ipBlock: {cidr: 172.20.170.128/32}
+        - ipBlock: {cidr: 172.20.68.192/32}
+        - ipBlock: {cidr: 172.20.164.128/32}
+      ports: [{protocol: TCP, port: 9464}, {protocol: TCP, port: 9465}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: opscenter-apm-signals-dev-scrape, namespace: ids-service-dev}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: opscenter-apm-signals-dev-scrape, namespace: ids-service-dev}
+rules:
+  - apiGroups: [""]
+    resources: ["services/proxy"]
+    resourceNames: ["http:opscenter-apm-signals-dev-metrics:browser", "http:opscenter-apm-signals-dev-metrics:graph"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: opscenter-apm-signals-dev-scrape, namespace: ids-service-dev}
+subjects: [{kind: ServiceAccount, name: opscenter-apm-signals-dev-scrape, namespace: ids-service-dev}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: opscenter-apm-signals-dev-scrape}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opscenter-apm-signals-dev-scrape
+  namespace: ids-service-dev
+  annotations: {kubernetes.io/service-account.name: opscenter-apm-signals-dev-scrape}
+type: kubernetes.io/service-account-token

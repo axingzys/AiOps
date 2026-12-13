@@ -1,0 +1,12 @@
+{
+  "centralUrl": "https://opscenter.example.com",
+  "listen": "192.168.170.10:443",
+  "certFile": "/etc/opshub-site-gateway/site.crt",
+  "keyFile": "/etc/opshub-site-gateway/site.key",
+  "centralCaFile": "",
+  "identityFile": "/var/lib/opshub-site-gateway/identity.json",
+  "nodeNetworks": ["192.168.170.0/24"],
+  "knownHostsFile": "/etc/opshub-site-gateway/known_hosts",
+  "winrmCaFile": "",
+  "metricsListen": "127.0.0.1:9191"
+}

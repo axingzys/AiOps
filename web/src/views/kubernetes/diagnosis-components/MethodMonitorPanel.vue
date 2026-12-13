@@ -95,7 +95,7 @@
           </el-button>
           <el-button
             @click="stopMonitor"
-            :disabled="!monitoring"
+            :disabled="!monitoring && !starting"
             type="danger"
           >
             <el-icon><VideoPause /></el-icon> 停止监控
@@ -199,7 +199,7 @@
           </el-table-column>
           <el-table-column label="RT范围(ms)" width="140" align="center">
             <template #default="{ row }">
-              <span class="rt-range">{{ row.minRt }} ~ {{ row.maxRt }}</span>
+              <span class="rt-range">{{ row.minRt == null ? '—' : row.minRt }} ~ {{ row.maxRt == null ? '—' : row.maxRt }}</span>
             </template>
           </el-table-column>
         </el-table>
@@ -221,7 +221,7 @@
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, VideoPlay, VideoPause, Delete, Folder, Promotion, Filter, Loading } from '@element-plus/icons-vue'
-import { createArthasWebSocket, type ArthasWSMessage } from '@/api/arthas'
+import { useArthasCommand } from './composables/useArthasCommand'
 
 const props = defineProps<{
   clusterId: number | null
@@ -229,6 +229,7 @@ const props = defineProps<{
   pod: string
   container: string
   processId: string
+  podUid?: string
   attached: boolean
 }>()
 
@@ -240,41 +241,16 @@ const maxCycles = ref(20)
 const condition = ref('')
 
 // 状态
-const monitoring = ref(false)
-const starting = ref(false)
+const command = useArthasCommand(props, 'monitor')
+const monitoring = command.running
+const starting = command.starting
 const showHelp = ref<string[]>([])
 const showRawOutput = ref<string[]>([])
-const rawOutput = ref('')  // 使用原始字符串
+const rawOutput = command.rawOutput
 
-// 统计数据
-interface MonitorRecord {
-  timestamp: string
-  class: string
-  method: string
-  total: number
-  success: number
-  fail: number
-  failRate: string
-  avgRt: number
-  minRt: number
-  maxRt: number
-}
+const monitorData = command.records
 
-const monitorData = ref<MonitorRecord[]>([])
-
-// WebSocket 连接
-let ws: WebSocket | null = null
-
-// 清理输出中的 ANSI 转义码
-const cleanOutput = computed(() => {
-  return rawOutput.value
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\[\d+;\d+m/g, '')
-    .replace(/\[\d+m/g, '')
-    .replace(/\[0m/g, '')
-    .replace(/\[m/g, '')
-})
+const cleanOutput = command.cleanOutput
 
 // 获取失败率标签类型
 const getFailRateType = (rate: string): string => {
@@ -284,196 +260,10 @@ const getFailRateType = (rate: string): string => {
   return 'danger'
 }
 
-// 构建 monitor 命令
-const buildMonitorCommand = (): string => {
-  let cmd = `monitor ${classPattern.value} ${methodPattern.value}`
+const startMonitor = () => command.start({ classPattern: classPattern.value, methodPattern: methodPattern.value, condition: condition.value, interval: interval.value, maxCycles: maxCycles.value, maxCount: maxCycles.value })
+const stopMonitor = command.stop
+const clearData = command.clear
 
-  // 添加条件表达式
-  if (condition.value) {
-    cmd += ` '${condition.value}'`
-  }
-
-  // 添加选项
-  cmd += ` -c ${interval.value}` // 统计周期
-  cmd += ` -n ${maxCycles.value}` // 最大周期数
-
-  return cmd
-}
-
-// 解析 monitor 输出
-const parseMonitorOutput = (content: string) => {
-  // monitor 输出格式:
-  // timestamp    class           method  total  success  fail  avg-rt(ms)  fail-rate  rt-min  rt-max
-  // 2024-01-01 12:00:00  com.example.Service  method  100    99       1     10.5        1%       5      100
-
-  const lines = content.split('\n')
-  for (const line of lines) {
-    const trimmedLine = line.trim()
-      .replace(/\x1b\[[0-9;]*m/g, '')
-      .replace(/\x1b\[[0-9;]*m/g, '')
-
-    // 跳过表头和空行
-    if (!trimmedLine || trimmedLine.startsWith('timestamp') ||
-        trimmedLine.startsWith('[INFO]') || trimmedLine.startsWith('[arthas@') ||
-        trimmedLine.includes('Affect(') || trimmedLine.includes('Press Q')) {
-      continue
-    }
-
-    // 尝试解析数据行
-    // 格式: 时间戳(2部分) 类名 方法名 total success fail avg-rt fail-rate
-    const parts = trimmedLine.split(/\s+/)
-    if (parts.length >= 8) {
-      // 检查第一部分是否像日期
-      if (/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
-        const record: MonitorRecord = {
-          timestamp: `${parts[0]} ${parts[1]}`,
-          class: parts[2] || '',
-          method: parts[3] || '',
-          total: parseInt(parts[4]) || 0,
-          success: parseInt(parts[5]) || 0,
-          fail: parseInt(parts[6]) || 0,
-          avgRt: parseFloat(parts[7]) || 0,
-          failRate: (parts[8] || '0%').replace('%', ''),
-          minRt: 0,
-          maxRt: 0
-        }
-
-        // 如果有更多字段，尝试解析 rt 范围
-        if (parts.length >= 10) {
-          record.minRt = parseFloat(parts[9]) || 0
-          record.maxRt = parseFloat(parts[10]) || 0
-        }
-
-        // 计算失败率（如果没有提供）
-        if (record.total > 0 && record.failRate === '0') {
-          record.failRate = ((record.fail / record.total) * 100).toFixed(2)
-        }
-
-        monitorData.value.push(record)
-      }
-    }
-  }
-}
-
-// 开始监控
-const startMonitor = async () => {
-  if (!classPattern.value || !methodPattern.value) {
-    ElMessage.warning('请输入类名和方法名')
-    return
-  }
-
-  if (!props.clusterId || !props.namespace || !props.pod || !props.container) {
-    ElMessage.warning('请先选择 Pod 和容器')
-    return
-  }
-
-  starting.value = true
-  monitorData.value = []
-  rawOutput.value = ''
-
-  try {
-    // 创建 WebSocket 连接
-    ws = createArthasWebSocket({
-      clusterId: props.clusterId,
-      namespace: props.namespace,
-      pod: props.pod,
-      container: props.container,
-      processId: props.processId
-    })
-
-    ws.onopen = () => {
-      // 发送 monitor 命令
-      const command = buildMonitorCommand()
-      rawOutput.value = `[INFO] 执行命令: ${command}\n\n`
-
-      const msg: ArthasWSMessage = {
-        type: 'command',
-        command: command
-      }
-      ws?.send(JSON.stringify(msg))
-      monitoring.value = true
-      starting.value = false
-      ElMessage.success('开始监控')
-    }
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data)
-        if (data.type === 'output') {
-          // 监控输出 - 直接追加到原始输出
-          const content = data.content
-          rawOutput.value += content
-
-          // 解析并添加监控数据
-          parseMonitorOutput(content)
-        } else if (data.type === 'error') {
-          rawOutput.value += `\n[ERROR] ${data.content}\n`
-          ElMessage.error(data.content)
-        } else if (data.type === 'info') {
-          rawOutput.value += `[INFO] ${data.content}\n`
-        }
-      } catch (e) {
-        // 如果不是 JSON，直接追加原始数据
-        rawOutput.value += event.data
-      }
-    }
-
-    ws.onerror = (error) => {
-      rawOutput.value += '\n[ERROR] WebSocket 连接错误\n'
-      monitoring.value = false
-      starting.value = false
-      ElMessage.error('WebSocket 连接失败')
-    }
-
-    ws.onclose = () => {
-      monitoring.value = false
-      starting.value = false
-      rawOutput.value += '\n[INFO] 监控已停止\n'
-    }
-
-  } catch (error: any) {
-    ElMessage.error('启动监控失败: ' + (error.message || '未知错误'))
-    starting.value = false
-  }
-}
-
-// 停止监控
-const stopMonitor = () => {
-  if (ws) {
-    const msg: ArthasWSMessage = {
-      type: 'stop'
-    }
-    ws.send(JSON.stringify(msg))
-    ws.close()
-    ws = null
-  }
-  monitoring.value = false
-  rawOutput.value += '\n[INFO] 用户停止监控\n'
-  ElMessage.info('已停止监控')
-}
-
-// 清空数据
-const clearData = () => {
-  monitorData.value = []
-  rawOutput.value = ''
-}
-
-// 组件卸载时清理
-onUnmounted(() => {
-  if (ws) {
-    ws.close()
-    ws = null
-  }
-})
-
-// 监听 attached 状态变化
-watch(() => props.attached, (newVal) => {
-  if (!newVal && ws) {
-    ws.close()
-    ws = null
-    monitoring.value = false
-  }
-})
 </script>
 
 <style scoped>

@@ -151,6 +151,8 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Document, Connection, Delete } from '@element-plus/icons-vue'
@@ -159,16 +161,18 @@ import { load, dump } from 'js-yaml'
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
   namespace?: string
 }>()
 
-const emit = defineEmits(['refresh', 'count-update'])
+const emit = defineEmits(['yaml', 'refresh', 'count-update'])
 
 const loading = ref(false)
 const endpointsList = ref<EndpointsInfo[]>([])
 const namespaces = ref<any[]>([])
 const searchName = ref('')
 const filterNamespace = ref('')
+const pagePreferences = useKubernetesPreferences({ page: 'network-EndpointsList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }) }, active: () => props.preferenceActive !== false })
 const detailDialogVisible = ref(false)
 const selectedEndpoint = ref<EndpointsInfo | null>(null)
 
@@ -216,19 +220,24 @@ const filteredEndpoints = computed(() => {
   return result
 })
 
+let preferenceRequest = 0
 const loadEndpoints = async (showSuccess = false) => {
   if (!props.clusterId) return
+  const request = ++preferenceRequest, clusterId = props.clusterId, namespace = filterNamespace.value
   loading.value = true
   try {
-    const data = await getEndpoints(props.clusterId, props.namespace || undefined)
+    const data = await getEndpoints(clusterId, namespace || undefined)
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
     endpointsList.value = data || []
     if (showSuccess) {
       ElMessage.success('刷新成功')
     }
   } catch (error) {
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
+    endpointsList.value = []
     ElMessage.error('获取 Endpoints 列表失败')
   } finally {
-    loading.value = false
+    if (request === preferenceRequest) loading.value = false
   }
 }
 
@@ -237,6 +246,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -251,7 +261,11 @@ const handleDetail = (endpoint: EndpointsInfo) => {
 }
 
 const handleEditYAML = async (endpoint: EndpointsInfo) => {
-  if (!props.clusterId) return
+  if (props.clusterId) {
+    emit('yaml', endpoint)
+    return
+  }
+
   selectedEndpoint.value = endpoint
   try {
     const response = await getEndpointYAML(props.clusterId, endpoint.namespace, endpoint.name)
@@ -413,6 +427,8 @@ watch(() => props.clusterId, () => {
   loadEndpoints()
   loadNamespaces()
 })
+
+watch(filterNamespace, () => { if (props.preferenceActive !== false) void loadEndpoints() })
 
 watch(() => props.namespace, () => {
   filterNamespace.value = props.namespace || ''

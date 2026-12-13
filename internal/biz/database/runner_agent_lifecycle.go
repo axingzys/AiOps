@@ -295,6 +295,7 @@ func buildRunnerAgentLifecycleScript(host *DatabaseRunnerHost, jobType string, r
 		"BINARY_SOURCE=" + shellSingleQuote(binaryRemotePath),
 		`CONFIG_PATH="$INSTALL_PATH/config.json"`,
 		`BINARY_PATH="$INSTALL_PATH/opshub-agent"`,
+		`BINARY_NEXT="${BINARY_PATH}.new"`,
 		`LOG_FILE="/var/log/${SERVICE_NAME}.log"`,
 		`if [ "$(id -u 2>/dev/null)" != "0" ]; then SUDO="sudo"; else SUDO=""; fi`,
 		`if [ "$(id -u 2>/dev/null)" != "0" ]; then sudo -n true >/dev/null 2>&1 || { echo "sudo unavailable"; exit 12; }; fi`,
@@ -304,9 +305,12 @@ func buildRunnerAgentLifecycleScript(host *DatabaseRunnerHost, jobType string, r
 		lines = append(lines,
 			`if [ "$DRY_RUN" = "1" ]; then echo "dry-run: skip install/upgrade"; exit 0; fi`,
 			`[ -f "$BINARY_SOURCE" ] || { echo "agent binary not uploaded: $BINARY_SOURCE"; exit 20; }`,
+			`if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then $SUDO systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true; fi`,
 			`$SUDO mkdir -p "$INSTALL_PATH"`,
-			`$SUDO cp "$BINARY_SOURCE" "$BINARY_PATH"`,
-			`$SUDO chmod 755 "$BINARY_PATH"`,
+			`$SUDO rm -f "$BINARY_NEXT"`,
+			`$SUDO cp "$BINARY_SOURCE" "$BINARY_NEXT"`,
+			`$SUDO chmod 755 "$BINARY_NEXT"`,
+			`$SUDO mv -f "$BINARY_NEXT" "$BINARY_PATH"`,
 		)
 		if configJSON != "" {
 			lines = append(lines,
@@ -388,7 +392,7 @@ func normalizeRunnerAgentLifecycleRequest(req *DatabaseRunnerAgentLifecycleReque
 	}
 	installPath := strings.TrimSpace(req.InstallPath)
 	if installPath == "" {
-		installPath = "/opt/opshub-agent"
+		installPath = runnerAgentInstallPath(host)
 	}
 	serviceName := strings.TrimSpace(req.ServiceName)
 	if serviceName == "" {
@@ -396,7 +400,7 @@ func normalizeRunnerAgentLifecycleRequest(req *DatabaseRunnerAgentLifecycleReque
 	}
 	listenAddr := strings.TrimSpace(req.ListenAddr)
 	if listenAddr == "" {
-		listenAddr = "0.0.0.0:19100"
+		listenAddr = runnerAgentListenAddr(host)
 	}
 	intervalSeconds := req.IntervalSeconds
 	if intervalSeconds <= 0 {
@@ -426,6 +430,24 @@ func runnerAgentServiceName(host *DatabaseRunnerHost, req *DatabaseRunnerAgentLi
 	return "opshub-agent-runner"
 }
 
+func runnerAgentInstallPath(host *DatabaseRunnerHost) string {
+	if host != nil && host.ID > 0 {
+		return fmt.Sprintf("/opt/opshub-agent-runner-%d", host.ID)
+	}
+	return "/opt/opshub-agent-runner"
+}
+
+func runnerAgentListenAddr(host *DatabaseRunnerHost) string {
+	port := 19100
+	if host != nil && host.ID > 0 {
+		candidate := 19100 + int(host.ID)
+		if candidate <= 65535 {
+			port = candidate
+		}
+	}
+	return fmt.Sprintf("0.0.0.0:%d", port)
+}
+
 func buildRunnerAgentConfigJSON(host *DatabaseRunnerHost, req *DatabaseRunnerAgentLifecycleRequest, auth string) string {
 	serverURL := strings.TrimRight(strings.TrimSpace(req.ServerURL), "/")
 	if serverURL == "" {
@@ -434,6 +456,7 @@ func buildRunnerAgentConfigJSON(host *DatabaseRunnerHost, req *DatabaseRunnerAge
 	workDir := firstNonEmpty(host.WorkDir, defaultRunnerWorkDir)
 	storageRoot := firstNonEmpty(host.StorageMountPath, path.Join(workDir, "database-archives"))
 	payload := map[string]any{
+		"role":            "database_runner",
 		"agentId":         runnerIDForHost(host),
 		"accessToken":     "<asset_agent_token_optional>",
 		"reportUrl":       serverURL + "/api/v1/public/agents/report",

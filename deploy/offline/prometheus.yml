@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # The backend serves the application API; it has no /metrics endpoint.
+  # Agents publish their own metrics and are discovered below.
+  - job_name: prometheus
+    static_configs:
+      - targets: [prometheus:9090]
+
+  - job_name: opshub_agent
+    file_sd_configs:
+      - files: [/etc/prometheus/file_sd/*.json]
+
+  - job_name: opshub_site_gateway_federation
+    honor_labels: true
+    honor_timestamps: true
+    track_timestamps_staleness: true
+    metrics_path: /federate
+    params:
+      'match[]': ['{job="opshub_agent",opshub_gateway_id!=""}']
+    static_configs:
+      - targets: ['site-gateway-metrics:9090']

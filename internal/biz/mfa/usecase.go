@@ -27,6 +27,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -36,8 +37,8 @@ import (
 
 // UseCase MFA用例
 type UseCase struct {
-	repo      Repository
-	issuer    string // TOTP发行者名称
+	repo       Repository
+	issuer     string // TOTP发行者名称
 	encryptKey []byte // AES加密密钥（32字节）
 }
 
@@ -52,281 +53,281 @@ func NewUseCase(repo Repository, issuer string, encryptKey []byte) *UseCase {
 		encryptKey = padded
 	}
 	return &UseCase{
-		repo:      repo,
-		issuer:    issuer,
+		repo:       repo,
+		issuer:     issuer,
 		encryptKey: encryptKey,
 	}
 }
 
-// SetupMFA 设置MFA（生成密钥和二维码URL）
-func (uc *UseCase) SetupMFA(ctx context.Context, userID uint, username string) (*MFASetupResponse, error) {
-	// 生成新密钥
+var (
+	ErrSessionChanged   = errors.New("登录会话已变化，请重新登录")
+	ErrVerificationCode = errors.New("验证码错误")
+)
+
+const enrollmentTimeout = 5 * time.Minute
+
+// SetupMFA stages a new factor. An existing factor remains active until the
+// new code is confirmed. A setup-only login cannot replace an existing factor.
+func (uc *UseCase) SetupMFA(ctx context.Context, userID uint, username string, version uint64, currentCode string, initialOnly bool) (*MFASetupResponse, error) {
 	secret, err := GenerateSecret()
 	if err != nil {
-		return nil, fmt.Errorf("生成密钥失败: %w", err)
+		return nil, err
 	}
-
-	// 生成备用码
-	backupCodes, err := GenerateBackupCodes(10)
-	if err != nil {
-		return nil, fmt.Errorf("生成备用码失败: %w", err)
-	}
-
-	// 加密密钥
-	encryptedSecret, err := uc.encrypt(secret)
-	if err != nil {
-		return nil, fmt.Errorf("加密密钥失败: %w", err)
-	}
-
-	// 加密备用码
-	backupCodesJSON, _ := json.Marshal(backupCodes)
-	encryptedBackupCodes, err := uc.encrypt(string(backupCodesJSON))
-	if err != nil {
-		return nil, fmt.Errorf("加密备用码失败: %w", err)
-	}
-
-	// 检查是否已有配置
-	existing, _ := uc.repo.GetUserMFA(ctx, userID)
-	if existing != nil {
-		// 更新现有配置
-		existing.TOTPSecret = encryptedSecret
-		existing.BackupCodes = encryptedBackupCodes
-		existing.TOTPEnabled = false // 需要验证后才启用
-		existing.TOTPVerified = false
-		if err := uc.repo.UpdateMFA(ctx, existing); err != nil {
-			return nil, err
-		}
-	} else {
-		// 创建新配置
-		mfa := &UserMFA{
-			UserID:       userID,
-			TOTPSecret:   encryptedSecret,
-			BackupCodes:  encryptedBackupCodes,
-			TOTPEnabled:  false,
-			TOTPVerified: false,
-		}
-		if err := uc.repo.CreateMFA(ctx, mfa); err != nil {
-			return nil, err
-		}
-	}
-
-	// 生成二维码图片（base64编码）
-	qrCodeURL, err := GenerateQRCodeImage(secret, uc.issuer, username)
-	if err != nil {
-		return nil, fmt.Errorf("生成二维码图片失败: %w", err)
-	}
-
-	return &MFASetupResponse{
-		Secret:     secret,
-		QRCodeURL:  qrCodeURL,
-		ManualCode: secret,
-	}, nil
-}
-
-// VerifyAndEnableMFA 验证并启用MFA
-func (uc *UseCase) VerifyAndEnableMFA(ctx context.Context, userID uint, code, ipAddress, userAgent string) (bool, error) {
-	mfa, err := uc.repo.GetUserMFA(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("获取MFA配置失败: %w", err)
-	}
-	if mfa == nil {
-		return false, fmt.Errorf("未找到MFA配置，请先设置")
-	}
-
-	// 解密密钥
-	secret, err := uc.decrypt(mfa.TOTPSecret)
-	if err != nil {
-		return false, fmt.Errorf("解密密钥失败: %w", err)
-	}
-
-	// 验证TOTP码
-	valid := ValidateTOTP(secret, code)
-
-	// 记录日志
-	log := &MFALog{
-		UserID:    userID,
-		MFAType:   MFATypeTOTP,
-		Action:    "enable",
-		IPAddress: ipAddress,
-		UserAgent: userAgent,
-		Success:   valid,
-	}
-	if valid {
-		log.Message = "MFA验证成功并启用"
-	} else {
-		log.Message = "MFA验证失败"
-	}
-	uc.repo.CreateLog(ctx, log)
-
-	if !valid {
-		return false, nil
-	}
-
-	// 启用MFA
-	mfa.TOTPEnabled = true
-	mfa.TOTPVerified = true
-	if err := uc.repo.UpdateMFA(ctx, mfa); err != nil {
-		return false, err
-	}
-
-	appLogger.Info("MFA已启用", zap.Uint("userID", userID))
-	return true, nil
-}
-
-// ValidateMFACode 验证MFA码（登录时使用）
-func (uc *UseCase) ValidateMFACode(ctx context.Context, userID uint, code, ipAddress, userAgent string) (bool, error) {
-	mfa, err := uc.repo.GetUserMFA(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("获取MFA配置失败: %w", err)
-	}
-	if mfa == nil || !mfa.IsEnabled() {
-		return false, fmt.Errorf("MFA未启用")
-	}
-
-	// 解密密钥
-	secret, err := uc.decrypt(mfa.TOTPSecret)
-	if err != nil {
-		return false, fmt.Errorf("解密密钥失败: %w", err)
-	}
-
-	// 验证TOTP码
-	valid := ValidateTOTP(secret, code)
-
-	// 如果TOTP验证失败，尝试备用码
-	if !valid {
-		valid = uc.validateBackupCode(ctx, mfa, code)
-	}
-
-	// 记录日志
-	log := &MFALog{
-		UserID:    userID,
-		MFAType:   MFATypeTOTP,
-		Action:    "verify",
-		IPAddress: ipAddress,
-		UserAgent: userAgent,
-		Success:   valid,
-	}
-	if valid {
-		log.Message = "MFA验证成功"
-	} else {
-		log.Message = "MFA验证失败"
-	}
-	uc.repo.CreateLog(ctx, log)
-
-	return valid, nil
-}
-
-// validateBackupCode 验证备用码
-func (uc *UseCase) validateBackupCode(ctx context.Context, mfa *UserMFA, code string) bool {
-	// 解密备用码
-	backupCodesJSON, err := uc.decrypt(mfa.BackupCodes)
-	if err != nil {
-		return false
-	}
-
-	var backupCodes []BackupCode
-	if err := json.Unmarshal([]byte(backupCodesJSON), &backupCodes); err != nil {
-		return false
-	}
-
-	// 查找匹配的备用码
-	for i, bc := range backupCodes {
-		if bc.Code == code && !bc.Used {
-			// 标记为已使用
-			backupCodes[i].Used = true
-			now := time.Now()
-			backupCodes[i].UsedAt = &now
-
-			// 更新数据库
-			updatedJSON, _ := json.Marshal(backupCodes)
-			encryptedBackupCodes, err := uc.encrypt(string(updatedJSON))
-			if err == nil {
-				mfa.BackupCodes = encryptedBackupCodes
-				uc.repo.UpdateMFA(ctx, mfa)
-			}
-
-			return true
-		}
-	}
-	return false
-}
-
-// GetMFAStatus 获取MFA状态
-func (uc *UseCase) GetMFAStatus(ctx context.Context, userID uint) (*UserMFA, error) {
-	mfa, err := uc.repo.GetUserMFA(ctx, userID)
+	qr, err := GenerateQRCodeImage(secret, uc.issuer, username)
 	if err != nil {
 		return nil, err
 	}
-	return mfa, nil
-}
-
-// DisableMFA 禁用MFA
-func (uc *UseCase) DisableMFA(ctx context.Context, userID uint, code, ipAddress, userAgent string) (bool, error) {
-	// 先验证MFA码
-	valid, err := uc.ValidateMFACode(ctx, userID, code, ipAddress, userAgent)
-	if err != nil {
-		return false, err
-	}
-	if !valid {
-		return false, nil
-	}
-
-	// 禁用MFA
-	mfa, _ := uc.repo.GetUserMFA(ctx, userID)
-	if mfa != nil {
-		mfa.TOTPEnabled = false
-		mfa.TOTPVerified = false
-		uc.repo.UpdateMFA(ctx, mfa)
-	}
-
-	// 清除所有信任设备
-	_ = uc.repo.DeleteUserTrustedDevices(ctx, userID)
-
-	// 记录日志
-	uc.repo.CreateLog(ctx, &MFALog{
-		UserID:    userID,
-		MFAType:   MFATypeTOTP,
-		Action:    "disable",
-		IPAddress: ipAddress,
-		UserAgent: userAgent,
-		Success:   true,
-		Message:   "MFA已禁用",
-	})
-
-	appLogger.Info("MFA已禁用", zap.Uint("userID", userID))
-	return true, nil
-}
-
-// RegenerateBackupCodes 重新生成备用码
-func (uc *UseCase) RegenerateBackupCodes(ctx context.Context, userID uint, code, ipAddress, userAgent string) ([]string, error) {
-	// 先验证MFA码
-	valid, err := uc.ValidateMFACode(ctx, userID, code, ipAddress, userAgent)
+	encrypted, err := uc.encrypt(secret)
 	if err != nil {
 		return nil, err
 	}
-	if !valid {
-		return nil, fmt.Errorf("验证码错误")
-	}
-
-	// 生成新备用码
-	backupCodes, err := GenerateBackupCodes(10)
+	id, err := uc.GenerateDeviceToken()
 	if err != nil {
 		return nil, err
 	}
 
-	// 加密并保存
-	mfa, _ := uc.repo.GetUserMFA(ctx, userID)
-	if mfa != nil {
-		backupCodesJSON, _ := json.Marshal(backupCodes)
-		encryptedBackupCodes, err := uc.encrypt(string(backupCodesJSON))
+	err = uc.repo.WithUserSession(ctx, userID, version, func(repo Repository) error {
+		setting, err := repo.GetUserMFA(ctx, userID)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		mfa.BackupCodes = encryptedBackupCodes
-		uc.repo.UpdateMFA(ctx, mfa)
+		if setting != nil && setting.IsEnabled() {
+			if initialOnly {
+				return errors.New("已启用两步验证，请重新登录")
+			}
+			valid, err := uc.validateCode(ctx, repo, setting, currentCode)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return ErrVerificationCode
+			}
+		}
+		create := setting == nil
+		if create {
+			setting = &UserMFA{UserID: userID}
+		}
+		expires := time.Now().Add(enrollmentTimeout)
+		setting.PendingSecret = encrypted
+		setting.EnrollmentID = id
+		setting.EnrollmentExpiresAt = &expires
+		setting.EnrollmentVersion = version
+		if create {
+			return repo.CreateMFA(ctx, setting)
+		}
+		return repo.UpdateMFA(ctx, setting)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return &MFASetupResponse{Secret: secret, QRCodeURL: qr, ManualCode: secret, EnrollmentID: id}, nil
+}
 
-	return backupCodes, nil
+func (uc *UseCase) VerifyAndEnableMFA(ctx context.Context, userID uint, version uint64, enrollmentID, code, ipAddress, userAgent string, initialOnly bool) ([]string, error) {
+	var backup []string
+	err := uc.repo.WithUserSession(ctx, userID, version, func(repo Repository) error {
+		setting, err := repo.GetUserMFA(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if setting == nil || enrollmentID == "" || setting.EnrollmentID != enrollmentID ||
+			setting.EnrollmentVersion != version || setting.EnrollmentExpiresAt == nil ||
+			!time.Now().Before(*setting.EnrollmentExpiresAt) || (initialOnly && setting.IsEnabled()) {
+			return errors.New("两步验证设置已失效，请重新开始")
+		}
+		secret, err := uc.decrypt(setting.PendingSecret)
+		if err != nil {
+			return err
+		}
+		if !ValidateTOTP(secret, code) {
+			return ErrVerificationCode
+		}
+		backup, err = uc.replaceBackupCodes(setting)
+		if err != nil {
+			return err
+		}
+		setting.TOTPSecret = setting.PendingSecret
+		setting.TOTPEnabled = true
+		setting.TOTPVerified = true
+		clearEnrollment(setting)
+		if err := repo.UpdateMFA(ctx, setting); err != nil {
+			return err
+		}
+		return repo.DeleteUserTrustedDevices(ctx, userID)
+	})
+	uc.recordMFALog(ctx, userID, "enable", ipAddress, userAgent, err == nil)
+	if err != nil {
+		return nil, err
+	}
+	return backup, nil
+}
+
+func clearEnrollment(setting *UserMFA) {
+	setting.PendingSecret = ""
+	setting.EnrollmentID = ""
+	setting.EnrollmentExpiresAt = nil
+	setting.EnrollmentVersion = 0
+}
+
+func (uc *UseCase) VerifyLoginMFA(ctx context.Context, userID uint, version uint64, code, ipAddress, userAgent string, rememberSeconds int) (bool, string, error) {
+	valid := false
+	deviceToken := ""
+	err := uc.repo.WithUserSession(ctx, userID, version, func(repo Repository) error {
+		setting, err := repo.GetUserMFA(ctx, userID)
+		if err != nil {
+			return err
+		}
+		valid, err = uc.validateCode(ctx, repo, setting, code)
+		if err != nil {
+			return err
+		}
+		if valid && rememberSeconds > 0 {
+			deviceToken, err = uc.saveTrustedDevice(ctx, repo, userID, version, userAgent, ipAddress, rememberSeconds)
+			if err != nil {
+				appLogger.Warn("MFA信任设备保存失败", zap.Uint("userID", userID))
+			}
+		}
+		return nil
+	})
+	uc.recordMFALog(ctx, userID, "verify", ipAddress, userAgent, err == nil && valid)
+	if err != nil {
+		return false, "", err
+	}
+	if deviceToken != "" {
+		go func() { _ = uc.repo.DeleteExpiredTrustedDevices(context.Background()) }()
+	}
+	return valid, deviceToken, nil
+}
+
+func (uc *UseCase) validateCode(ctx context.Context, repo Repository, setting *UserMFA, code string) (bool, error) {
+	if setting == nil || !setting.IsEnabled() {
+		return false, errors.New("MFA未启用")
+	}
+	secret, err := uc.decrypt(setting.TOTPSecret)
+	if err != nil {
+		return false, err
+	}
+	if ValidateTOTP(secret, code) {
+		return true, nil
+	}
+	if setting.BackupCodes == "" {
+		return false, nil
+	}
+	raw, err := uc.decrypt(setting.BackupCodes)
+	if err != nil {
+		return false, err
+	}
+	var codes []BackupCode
+	if err := json.Unmarshal([]byte(raw), &codes); err != nil {
+		// Older records stored a simple array before usage state was written.
+		var legacy []string
+		if err := json.Unmarshal([]byte(raw), &legacy); err != nil {
+			return false, err
+		}
+		codes = backupCodeRecords(legacy)
+	}
+	for i, backup := range codes {
+		if backup.Code == code && !backup.Used {
+			now := time.Now()
+			codes[i].Used = true
+			codes[i].UsedAt = &now
+			if err := uc.storeBackupCodes(setting, codes); err != nil {
+				return false, err
+			}
+			err := repo.UpdateMFA(ctx, setting)
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
+func backupCodeRecords(codes []string) []BackupCode {
+	records := make([]BackupCode, 0, len(codes))
+	for _, code := range codes {
+		records = append(records, BackupCode{Code: code})
+	}
+	return records
+}
+
+func (uc *UseCase) storeBackupCodes(setting *UserMFA, codes []BackupCode) error {
+	data, err := json.Marshal(codes)
+	if err != nil {
+		return err
+	}
+	setting.BackupCodes, err = uc.encrypt(string(data))
+	return err
+}
+
+func (uc *UseCase) replaceBackupCodes(setting *UserMFA) ([]string, error) {
+	codes, err := GenerateBackupCodes(10)
+	if err != nil {
+		return nil, err
+	}
+	return codes, uc.storeBackupCodes(setting, backupCodeRecords(codes))
+}
+
+func (uc *UseCase) GetMFAStatus(ctx context.Context, userID uint) (*UserMFA, error) {
+	return uc.repo.GetUserMFA(ctx, userID)
+}
+
+func (uc *UseCase) DisableMFA(ctx context.Context, userID uint, version uint64, code, ipAddress, userAgent string) error {
+	err := uc.repo.WithUserSession(ctx, userID, version, func(repo Repository) error {
+		setting, err := repo.GetUserMFA(ctx, userID)
+		if err != nil {
+			return err
+		}
+		valid, err := uc.validateCode(ctx, repo, setting, code)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return ErrVerificationCode
+		}
+		if err := repo.DeleteMFA(ctx, userID); err != nil {
+			return err
+		}
+		return repo.DeleteUserTrustedDevices(ctx, userID)
+	})
+	uc.recordMFALog(ctx, userID, "disable", ipAddress, userAgent, err == nil)
+	return err
+}
+
+func (uc *UseCase) RegenerateBackupCodes(ctx context.Context, userID uint, version uint64, code, ipAddress, userAgent string) ([]string, error) {
+	var backup []string
+	err := uc.repo.WithUserSession(ctx, userID, version, func(repo Repository) error {
+		setting, err := repo.GetUserMFA(ctx, userID)
+		if err != nil {
+			return err
+		}
+		valid, err := uc.validateCode(ctx, repo, setting, code)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return ErrVerificationCode
+		}
+		backup, err = uc.replaceBackupCodes(setting)
+		if err != nil {
+			return err
+		}
+		return repo.UpdateMFA(ctx, setting)
+	})
+	uc.recordMFALog(ctx, userID, "regenerate", ipAddress, userAgent, err == nil)
+	if err != nil {
+		return nil, err
+	}
+	return backup, nil
+}
+
+func (uc *UseCase) ResetUserMFA(ctx context.Context, userID uint) error {
+	return uc.repo.ResetForUser(ctx, userID)
+}
+
+func (uc *UseCase) recordMFALog(ctx context.Context, userID uint, action, ipAddress, userAgent string, success bool) {
+	_ = uc.repo.CreateLog(ctx, &MFALog{
+		UserID: userID, MFAType: MFATypeTOTP, Action: action,
+		IPAddress: ipAddress, UserAgent: userAgent, Success: success,
+	})
 }
 
 // encrypt AES-GCM加密
@@ -413,7 +414,7 @@ func (uc *UseCase) GenerateDeviceToken() (string, error) {
 }
 
 // SaveTrustedDevice 保存信任设备
-func (uc *UseCase) SaveTrustedDevice(ctx context.Context, userID uint, deviceName, ipAddress string, durationSeconds int) (string, error) {
+func (uc *UseCase) saveTrustedDevice(ctx context.Context, repo Repository, userID uint, version uint64, deviceName, ipAddress string, durationSeconds int) (string, error) {
 	token, err := uc.GenerateDeviceToken()
 	if err != nil {
 		return "", fmt.Errorf("生成设备令牌失败: %w", err)
@@ -424,6 +425,7 @@ func (uc *UseCase) SaveTrustedDevice(ctx context.Context, userID uint, deviceNam
 
 	device := &TrustedDevice{
 		UserID:         userID,
+		TokenVersion:   version,
 		DeviceToken:    hashedToken,
 		DeviceName:     deviceName,
 		IPAddress:      ipAddress,
@@ -431,21 +433,15 @@ func (uc *UseCase) SaveTrustedDevice(ctx context.Context, userID uint, deviceNam
 		ExpiresAt:      time.Now().Add(time.Duration(durationSeconds) * time.Second),
 	}
 
-	if err := uc.repo.SaveTrustedDevice(ctx, device); err != nil {
+	if err := repo.SaveTrustedDevice(ctx, device); err != nil {
 		return "", fmt.Errorf("保存信任设备失败: %w", err)
 	}
 
-	// 异步清理过期设备
-	go func() {
-		_ = uc.repo.DeleteExpiredTrustedDevices(context.Background())
-	}()
-
-	appLogger.Info("已保存MFA信任设备", zap.Uint("userID", userID), zap.String("deviceName", deviceName))
 	return token, nil
 }
 
 // IsTrustedDevice 检查是否为信任设备
-func (uc *UseCase) IsTrustedDevice(ctx context.Context, userID uint, deviceToken string) bool {
+func (uc *UseCase) IsTrustedDevice(ctx context.Context, userID uint, version uint64, deviceToken string) bool {
 	if deviceToken == "" {
 		return false
 	}
@@ -457,7 +453,7 @@ func (uc *UseCase) IsTrustedDevice(ctx context.Context, userID uint, deviceToken
 	}
 
 	// 检查是否属于该用户且未过期
-	if device.UserID != userID || !device.IsValid() {
+	if device.UserID != userID || device.TokenVersion != version || !device.IsValid() {
 		return false
 	}
 

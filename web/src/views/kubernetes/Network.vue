@@ -1,19 +1,10 @@
 <template>
   <div class="network-container">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Connection /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">网络管理</h2>
-          <p class="page-subtitle">管理 Kubernetes 网络资源</p>
-        </div>
-      </div>
-      <div class="header-actions">
+    <KubernetesPageHeader title="网络管理" description="管理 Kubernetes 网络资源" :icon="Connection">
+      <template #actions>
         <el-select
-          v-model="selectedClusterId"
+          :model-value="selectedClusterId"
           placeholder="选择集群"
           class="cluster-select"
           @change="handleClusterChange"
@@ -32,15 +23,17 @@
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
         </el-button>
-      </div>
-    </div>
+      </template>
+    </KubernetesPageHeader>
 
     <!-- 网络类型标签 -->
-    <div class="network-types-bar">
-      <div
+    <KubernetesViewBar aria-label="网络管理视图">
+      <button
+        type="button"
         v-for="type in networkTypes"
         :key="type.value"
-        :class="['type-tab', { active: activeTab === type.value }]"
+        :class="['k8s-view-tab', 'type-tab', { active: activeTab === type.value }]"
+        :aria-pressed="activeTab === type.value"
         @click="handleTabChange(type.value)"
       >
         <el-icon class="type-icon">
@@ -48,14 +41,27 @@
         </el-icon>
         <span class="type-label">{{ type.label }}</span>
         <span v-if="type.count !== undefined" class="type-count">({{ type.count }})</span>
-      </div>
-    </div>
+      </button>
+      <router-link
+        class="k8s-view-tab type-tab governance-entry"
+        :to="{
+          name: 'K8sTrafficGovernance',
+          query: selectedClusterId ? { clusterId: String(selectedClusterId) } : {}
+        }"
+        aria-label="打开入口流量治理只读页面"
+      >
+        <el-icon class="type-icon"><Connection /></el-icon>
+        <span class="type-label">入口流量治理</span>
+        <span class="governance-mode">只读</span>
+      </router-link>
+    </KubernetesViewBar>
 
     <!-- 内容区域 -->
     <div class="content-wrapper">
       <!-- Services -->
       <ServiceList
         v-show="activeTab === 'services' && selectedClusterId"
+        :preference-active="activeTab === 'services'"
         ref="serviceListRef"
         :clusterId="selectedClusterId"
         :namespace="selectedNamespace"
@@ -70,6 +76,7 @@
       <!-- Ingress -->
       <IngressList
         v-show="activeTab === 'ingresses' && selectedClusterId"
+        :preference-active="activeTab === 'ingresses'"
         ref="ingressListRef"
         :clusterId="selectedClusterId"
         :namespace="selectedNamespace"
@@ -82,6 +89,7 @@
       <!-- Network Policies -->
       <NetworkPolicyList
         v-show="activeTab === 'networkpolicies' && selectedClusterId"
+        :preference-active="activeTab === 'networkpolicies'"
         ref="networkPolicyListRef"
         :clusterId="selectedClusterId"
         :namespace="selectedNamespace"
@@ -94,13 +102,21 @@
       <!-- Endpoints -->
       <EndpointsList
         v-show="activeTab === 'endpoints' && selectedClusterId"
+        :preference-active="activeTab === 'endpoints'"
         ref="endpointsListRef"
         :clusterId="selectedClusterId"
         :namespace="selectedNamespace"
+        @yaml="handleEditEndpointsYAML"
         @refresh="loadCurrentResources"
         @count-update="(count) => updateCount('endpoints', count)"
       />
     </div>
+
+    <ResourceYamlDialog
+      v-model:visible="resourceYamlVisible"
+      :target="selectedYamlTarget"
+      @saved="loadCurrentResources"
+    />
 
     <!-- 终端对话框 -->
     <el-dialog
@@ -173,8 +189,12 @@
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import KubernetesViewBar from './components/KubernetesViewBar.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, onMounted, nextTick, onUnmounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { isNavigationFailure, NavigationFailureType, useRoute, useRouter } from 'vue-router'
 import {
   Platform,
   Refresh,
@@ -187,7 +207,8 @@ import {
   Download,
   Bottom
 } from '@element-plus/icons-vue'
-import { getClusterList, type Cluster } from '@/api/kubernetes'
+import { getClusterList, type Cluster, type ResourceYamlTarget } from '@/api/kubernetes'
+import { buildPodTerminalConnection } from '@/api/podTerminalTransport'
 import axios from 'axios'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -197,6 +218,17 @@ import ServiceList from './network-components/ServiceList.vue'
 import IngressList from './network-components/IngressList.vue'
 import NetworkPolicyList from './network-components/NetworkPolicyList.vue'
 import EndpointsList from './network-components/EndpointsList.vue'
+import ResourceYamlDialog from './components/ResourceYamlDialog.vue'
+import {
+  buildNetworkClusterQuery,
+  createNetworkClusterRouteSynchronizer,
+  isCanonicalNetworkClusterQuery,
+  parseNetworkClusterId,
+  resolveNetworkClusterId
+} from './network-components/networkRouteState'
+
+const route = useRoute()
+const router = useRouter()
 
 // 网络类型定义
 interface NetworkType {
@@ -217,12 +249,39 @@ const clusterList = ref<Cluster[]>([])
 const selectedClusterId = ref<number>()
 const selectedNamespace = ref('')
 const activeTab = ref('services')
+const pagePreferences = useKubernetesPreferences({ page: 'network', cluster: selectedClusterId, fields: { activeTab: preferenceField(activeTab, { query: 'tab', values: ['services', 'ingresses', 'networkpolicies', 'endpoints'] }) } })
+const resourceYamlVisible = ref(false)
+const selectedYamlTarget = ref<ResourceYamlTarget | null>(null)
 
 // 子组件引用
 const serviceListRef = ref()
 const ingressListRef = ref()
 const networkPolicyListRef = ref()
 const endpointsListRef = ref()
+let committedClusterId: number | undefined
+
+const accessibleClusterIds = () => clusterList.value.map(cluster => cluster.id)
+
+const commitNetworkCluster = (clusterId: number) => {
+  selectedClusterId.value = clusterId
+  committedClusterId = clusterId
+}
+
+const clusterRouteSynchronizer = createNetworkClusterRouteSynchronizer({
+  currentQueryValue: () => route.query.clusterId,
+  replace: async clusterId => {
+    const failure = await router.replace({ query: buildNetworkClusterQuery(route.query, clusterId) })
+    // Keep the synchronizer's in-flight marker alive until route watchers have
+    // observed this internal navigation, so they cannot mistake it for a newer
+    // browser/back navigation.
+    await nextTick()
+    return !isNavigationFailure(failure)
+      || isNavigationFailure(failure, NavigationFailureType.duplicated)
+  },
+  onFailure: () => {
+    ElMessage.warning('无法同步集群页面地址，集群上下文未变更')
+  }
+})
 
 // 加载集群列表
 const loadClusters = async () => {
@@ -230,35 +289,38 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0) {
-      const savedClusterId = localStorage.getItem('network_selected_cluster_id')
-      const savedNs = localStorage.getItem('network_selected_namespace')
-      if (savedClusterId) {
-        const savedId = parseInt(savedClusterId)
-        const exists = clusterList.value.some(c => c.id === savedId)
-        selectedClusterId.value = exists ? savedId : clusterList.value[0].id
-      } else {
-        selectedClusterId.value = clusterList.value[0].id
-      }
-      if (savedNs) {
-        selectedNamespace.value = savedNs
+      const initialClusterId = pagePreferences.resolveCluster(clusterList.value)
+      selectedClusterId.value = undefined
+      committedClusterId = undefined
+      if (initialClusterId) {
+        const result = await clusterRouteSynchronizer.sync(initialClusterId)
+        if (result === 'applied') commitNetworkCluster(initialClusterId)
       }
     }
   } catch (error) {
+    clusterList.value = []
+    selectedClusterId.value = undefined
+    committedClusterId = undefined
     ElMessage.error('获取集群列表失败')
   }
 }
 
 // 切换集群
-const handleClusterChange = async () => {
-  if (selectedClusterId.value) {
-    localStorage.setItem('network_selected_cluster_id', selectedClusterId.value.toString())
+const handleClusterChange = async (value: string | number) => {
+  const clusterId = Number(value)
+  if (!Number.isSafeInteger(clusterId) || !accessibleClusterIds().includes(clusterId)) {
+    selectedClusterId.value = committedClusterId
+    ElMessage.warning('所选集群当前不可访问')
+    return
   }
+  const result = await clusterRouteSynchronizer.sync(clusterId)
+  if (result === 'applied') commitNetworkCluster(clusterId)
+  else if (result === 'failed') selectedClusterId.value = undefined
 }
 
 // Tab 切换
 const handleTabChange = (tab: string) => {
   activeTab.value = tab
-  localStorage.setItem('network_active_tab', tab)
 }
 
 // 更新资源数量
@@ -294,7 +356,16 @@ const handleEditService = (service: any) => {
 }
 
 const handleEditServiceYAML = (service: any) => {
-  ElMessage.info('编辑 Service YAML 功能开发中...')
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'services',
+    kind: 'Service',
+    namespace: service.namespace,
+    namespaced: true,
+    name: service.name
+  })
 }
 
 // Ingress 操作
@@ -303,7 +374,16 @@ const handleEditIngress = (ingress: any) => {
 }
 
 const handleEditIngressYAML = (ingress: any) => {
-  ElMessage.info('编辑 Ingress YAML 功能开发中...')
+  openResourceYaml({
+    apiGroup: 'networking.k8s.io',
+    apiVersion: 'networking.k8s.io/v1',
+    version: 'v1',
+    resource: 'ingresses',
+    kind: 'Ingress',
+    namespace: ingress.namespace,
+    namespaced: true,
+    name: ingress.name
+  })
 }
 
 // NetworkPolicy 操作
@@ -312,7 +392,38 @@ const handleEditNetworkPolicy = (policy: any) => {
 }
 
 const handleEditNetworkPolicyYAML = (policy: any) => {
-  ElMessage.info('编辑 NetworkPolicy YAML 功能开发中...')
+  openResourceYaml({
+    apiGroup: 'networking.k8s.io',
+    apiVersion: 'networking.k8s.io/v1',
+    version: 'v1',
+    resource: 'networkpolicies',
+    kind: 'NetworkPolicy',
+    namespace: policy.namespace,
+    namespaced: true,
+    name: policy.name
+  })
+}
+
+const handleEditEndpointsYAML = (endpoint: any) => {
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'endpoints',
+    kind: 'Endpoints',
+    namespace: endpoint.namespace,
+    namespaced: true,
+    name: endpoint.name
+  })
+}
+
+const openResourceYaml = (partial: Omit<ResourceYamlTarget, 'clusterId'>) => {
+  if (!selectedClusterId.value) return
+  selectedYamlTarget.value = {
+    clusterId: selectedClusterId.value,
+    ...partial
+  }
+  resourceYamlVisible.value = true
 }
 
 // 终端相关
@@ -427,9 +538,10 @@ const initTerminal = async () => {
     fontSize: 14,
     fontFamily: 'Menlo, Monaco, "Courier New", monospace',
     theme: {
-      background: '#1e1e1e',
-      foreground: '#d4d4d4',
-      cursor: '#d4d4d4',
+      background: '#ffffff',
+      foreground: '#111827',
+      cursor: '#111827',
+      selectionBackground: '#e5e7eb',
       black: '#000000',
       red: '#cd3131',
       green: '#0dbc79',
@@ -472,17 +584,10 @@ const initTerminal = async () => {
   // 开发环境直接连接9876端口，生产环境使用当前端口
   const isDev = import.meta.env.DEV
   const port = isDev ? '9876' : (window.location.port || (window.location.protocol === 'https:' ? '443' : '9876'))
-  const wsUrl = `${protocol}//${host}:${port}/api/v1/plugins/kubernetes/shell/pods?` +
-    `clusterId=${clusterId}&` +
-    `namespace=${terminalData.value.namespace}&` +
-    `podName=${terminalData.value.pod}&` +
-    `container=${terminalData.value.container}&` +
-    `token=${token}`
-
-
   try {
     // 建立WebSocket连接
-    terminalWebSocket = new WebSocket(wsUrl)
+    const connection = buildPodTerminalConnection(`${protocol}//${host}:${port}/api/v1/plugins/kubernetes/shell/pods`, { clusterId: String(clusterId || ''), namespace: terminalData.value.namespace, podName: terminalData.value.pod, container: terminalData.value.container }, token || '')
+    terminalWebSocket = new WebSocket(connection.url, connection.protocols)
 
     terminalWebSocket.onopen = () => {
       terminalConnected.value = true
@@ -620,15 +725,39 @@ watch(logsDialogVisible, (newVal) => {
   }
 })
 
+watch(() => route.query.clusterId, value => {
+  if (clusterList.value.length === 0 || value !== route.query.clusterId) return
+  const routeClusterId = parseNetworkClusterId(value)
+  if (routeClusterId
+    && accessibleClusterIds().includes(routeClusterId)
+    && isCanonicalNetworkClusterQuery(value, routeClusterId)) {
+    if (clusterRouteSynchronizer.inFlightTarget() === routeClusterId) {
+      if (committedClusterId !== routeClusterId) selectedClusterId.value = undefined
+      return
+    }
+    // A canonical route different from the active internal navigation is a
+    // newer browser/back intent. It must supersede pending dropdown work.
+    clusterRouteSynchronizer.invalidate()
+    commitNetworkCluster(routeClusterId)
+    return
+  }
+
+  // Never leave write-capable resource panels active against an invalid or
+  // inaccessible URL cluster while the canonical fallback is being restored.
+  selectedClusterId.value = undefined
+  const resolved = pagePreferences.resolveCluster(clusterList.value, value)
+  if (!resolved) return
+  void clusterRouteSynchronizer.sync(resolved).then(result => {
+    if (result === 'applied') commitNetworkCluster(resolved)
+  })
+})
+
 onMounted(async () => {
   await loadClusters()
-  const savedTab = localStorage.getItem('network_active_tab')
-  if (savedTab) {
-    activeTab.value = savedTab
-  }
 })
 
 onUnmounted(() => {
+  clusterRouteSynchronizer.dispose()
   // 清理终端资源
   if (terminalWebSocket) {
     terminalWebSocket.close()
@@ -653,62 +782,12 @@ onUnmounted(() => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 16px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title-icon .el-icon {
-  font-size: 22px;
-  color: #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .cluster-select {
   width: 280px;
@@ -733,54 +812,39 @@ onUnmounted(() => {
 }
 
 /* 网络类型标签栏 */
-.network-types-bar {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 12px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  flex-wrap: wrap;
-}
 
-.type-tab {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #1a1a1a;
-  color: #fff;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.3s ease;
-  font-size: 14px;
-  font-weight: 500;
-}
 
-.type-tab:hover {
-  background: #2a2a2a;
-}
 
-.type-tab.active {
-  background: #d4af37;
-  color: #000;
-  border: 1px solid #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3);
-}
 
 .type-icon {
   font-size: 16px;
 }
 
-.type-label {
-  white-space: nowrap;
-}
 
 .type-count {
   font-size: 12px;
   opacity: 0.8;
   margin-left: 2px;
+}
+
+.governance-entry {
+  margin-left: auto;
+  border: 1px solid #b8c8cf;
+  background: #eef4f5;
+  color: #244b5a;
+  text-decoration: none;
+}
+
+.governance-entry:hover {
+  background: #dfecee;
+}
+
+.governance-mode {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: #fff;
+  color: #527080;
+  font-size: 11px;
 }
 
 /* 内容区域 */

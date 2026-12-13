@@ -30,6 +30,10 @@ func (uc *UseCase) collectRedisCapacitySnapshot(ctx context.Context, instance *D
 	}
 	collectedAt := time.Now()
 	snapshots := buildRedisCapacitySnapshots(instance, data, collectedAt)
+	for _, snapshot := range snapshots {
+		snapshot.DatabaseName = instance.ConnectionDatabase
+	}
+	snapshots = compactCapacityDetails(snapshots, 100)
 	if err := uc.capacitySnapshotRepo.CreateBatch(ctx, snapshots); err != nil {
 		return nil, fmt.Errorf("写入容量快照失败: %w", err)
 	}

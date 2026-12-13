@@ -280,7 +280,7 @@ watch(() => props.attached, (newVal) => {
     rawOutput.value = ''
     perfCounters.value = []
   }
-})
+}, { immediate: true })
 
 // 搜索时重置分页
 watch(searchText, () => {

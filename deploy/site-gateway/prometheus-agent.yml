@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+
+scrape_configs:
+  - job_name: opshub_agent
+    follow_redirects: false
+    http_sd_configs:
+      - url: http://127.0.0.1:9191/metrics/targets
+        refresh_interval: 15s
+
+remote_write:
+  - url: http://127.0.0.1:9191/metrics/write
+    follow_redirects: false
+    metadata_config:
+      send: false
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'up|opshub_agent_.*'
+        action: keep

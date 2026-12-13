@@ -53,7 +53,7 @@ func (uc *UseCase) MarkInstanceReplica(ctx context.Context, req *DatabaseInstanc
 		return nil, fmt.Errorf("请提交副本标记信息")
 	}
 	if uc.instanceRepo == nil || uc.instanceReplicaRepo == nil {
-		return nil, fmt.Errorf("副本治理仓储未配置")
+		return nil, fmt.Errorf("复制关系仓储未配置")
 	}
 	if req.PrimaryInstanceID == 0 || req.ReplicaInstanceID == 0 {
 		return nil, fmt.Errorf("请选择主库和从库实例")
@@ -133,7 +133,7 @@ func (uc *UseCase) GetInstanceReplicationStatus(ctx context.Context, instanceID 
 		return nil, fmt.Errorf("请选择数据库实例")
 	}
 	if uc.instanceReplicaRepo == nil || uc.replicationCheckRepo == nil {
-		return nil, fmt.Errorf("副本治理仓储未配置")
+		return nil, fmt.Errorf("复制状态仓储未配置")
 	}
 	instance, err := uc.instanceRepo.GetByID(ctx, instanceID)
 	if err != nil {
@@ -169,7 +169,7 @@ func (uc *UseCase) GetInstanceReplicationStatus(ctx context.Context, instanceID 
 			}
 			return uc.toReplicationCheckVO(ctx, last)
 		}(),
-		Message: "副本治理状态只读展示，未执行 pause/resume/promote/failover 动作",
+		Message: "复制状态仅供只读查看；平台不提供暂停、恢复、提升或故障切换操作",
 	}, nil
 }
 
@@ -189,7 +189,7 @@ func (uc *UseCase) runReplicationCheck(ctx context.Context, instanceID uint, ope
 		return nil, fmt.Errorf("请选择数据库实例")
 	}
 	if uc.instanceReplicaRepo == nil || uc.replicationCheckRepo == nil {
-		return nil, fmt.Errorf("副本治理仓储未配置")
+		return nil, fmt.Errorf("复制状态仓储未配置")
 	}
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
@@ -211,7 +211,7 @@ func (uc *UseCase) runReplicationCheck(ctx context.Context, instanceID uint, ope
 			OperatorID:    operator.ID,
 			OperatorName:  trimText(operator.Username, 100),
 		}
-		if saveErr := uc.replicationCheckRepo.Create(ctx, check); saveErr != nil {
+		if saveErr := uc.persistReplicationCheck(ctx, check); saveErr != nil {
 			return nil, saveErr
 		}
 		uc.updateReplicaRelationRuntimeFromCheck(ctx, check)
@@ -257,7 +257,8 @@ func (uc *UseCase) runReplicationCheck(ctx context.Context, instanceID uint, ope
 	check.TriggerSource = triggerSource
 	check.OperatorID = operator.ID
 	check.OperatorName = trimText(operator.Username, 100)
-	if saveErr := uc.replicationCheckRepo.Create(ctx, check); saveErr != nil {
+	fullRawStatus := check.RawStatusJSON
+	if saveErr := uc.persistReplicationCheck(ctx, check); saveErr != nil {
 		return nil, saveErr
 	}
 	if err == nil && isReplicaDetected(check.RoleDetected) {
@@ -266,9 +267,25 @@ func (uc *UseCase) runReplicationCheck(ctx context.Context, instanceID uint, ope
 			replica.LastCheckID = check.ID
 			savedReplica, upsertErr := uc.instanceReplicaRepo.UpsertByReplicaInstance(ctx, replica)
 			if upsertErr != nil {
+				check.RawStatusJSON = fullRawStatus
 				check.HealthStatus = DatabaseReplicaHealthWarning
 				check.ErrorMessage = trimText("副本关系保存失败: "+upsertErr.Error(), 1000)
-				_ = uc.replicationCheckRepo.Update(ctx, check)
+				check.RetentionClass = DatabaseReplicationCheckRetentionAbnormal
+				check.StateChanged = true
+				if check.Merged {
+					// A newly discovered persistence error is a new event; never
+					// rewrite the healthy interval that was just merged.
+					check.Model = gorm.Model{}
+					check.FirstCheckedAt = check.CheckedAt
+					check.FirstRawStatusJSON = fullRawStatus
+					check.RepeatCount = 1
+					check.Merged = false
+					if saveErr := uc.replicationCheckRepo.Create(ctx, check); saveErr != nil {
+						return nil, saveErr
+					}
+				} else {
+					_ = uc.replicationCheckRepo.Update(ctx, check)
+				}
 			} else if savedReplica != nil {
 				check.ReplicaID = savedReplica.ID
 				_ = uc.replicationCheckRepo.Update(ctx, check)
@@ -290,7 +307,7 @@ func (uc *UseCase) RunReplicationCheckBatch(ctx context.Context, req *DatabaseRe
 		req = &DatabaseReplicationCheckBatchRequest{}
 	}
 	if uc.instanceRepo == nil || uc.replicationCheckRepo == nil || uc.instanceReplicaRepo == nil {
-		return nil, fmt.Errorf("副本治理仓储未配置")
+		return nil, fmt.Errorf("复制状态仓储未配置")
 	}
 	triggerSource := normalizeReplicationCheckTriggerSource(req.TriggerSource)
 	staleAfter := time.Duration(req.StaleSeconds) * time.Second
@@ -884,23 +901,7 @@ func (uc *UseCase) latestReplicaApplyState(ctx context.Context, replicaInstanceI
 	if err != nil || check == nil {
 		return DatabaseReplicaApplyStateUnknown
 	}
-	switch check.RoleDetected {
-	case DatabaseReplicationRoleReplica:
-		status := strings.TrimSpace(check.ReplicaSQLRunning)
-		if strings.EqualFold(status, "No") || strings.EqualFold(status, "Stopped") {
-			return DatabaseReplicaApplyStatePaused
-		}
-		if strings.EqualFold(status, "Yes") || strings.EqualFold(status, "Running") {
-			return DatabaseReplicaApplyStateRunning
-		}
-	case DatabaseReplicationRoleStandby:
-		raw := decodeReplicaRawMap(check.RawStatusJSON)
-		if toBool(raw["pg_is_wal_replay_paused"]) {
-			return DatabaseReplicaApplyStatePaused
-		}
-		return DatabaseReplicaApplyStateRunning
-	}
-	return DatabaseReplicaApplyStateUnknown
+	return replicationCheckApplyState(check)
 }
 
 func (uc *UseCase) toReplicationCheckVOList(ctx context.Context, list []*DatabaseReplicationCheck) []*DatabaseReplicationCheckVO {
@@ -951,6 +952,11 @@ func (uc *UseCase) toReplicationCheckVO(ctx context.Context, item *DatabaseRepli
 		TriggerSourceText:         ReplicationCheckTriggerSourceText(item.TriggerSource),
 		OperatorID:                item.OperatorID,
 		OperatorName:              item.OperatorName,
+		RetentionClass:            item.RetentionClass,
+		StateChanged:              item.StateChanged,
+		FirstCheckedAt:            formatTime(firstCheckTime(item)),
+		FirstRawStatusJSON:        item.FirstRawStatusJSON,
+		RepeatCount:               max(uint64(1), item.RepeatCount),
 		CreatedAt:                 formatTime(&item.CreatedAt),
 	}
 }
@@ -970,6 +976,9 @@ func (uc *UseCase) recordReplicationAudit(ctx context.Context, item *DatabaseIns
 	if uc == nil || uc.auditRepo == nil || item == nil || check == nil {
 		return
 	}
+	if !shouldAuditReplicationCheck(check) {
+		return
+	}
 	status := DatabaseQueryStatusSuccess
 	message := check.ErrorMessage
 	if runErr != nil {
@@ -982,9 +991,10 @@ func (uc *UseCase) recordReplicationAudit(ctx context.Context, item *DatabaseIns
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
 		AuditAction:    DatabaseAuditActionReplicaCheckRun,
+		Reason:         trimText(fmt.Sprintf("trigger=%s retention=%s state_changed=%t", check.TriggerSource, check.RetentionClass, check.StateChanged), 500),
 		SQLText:        trimText("replication status check", 20000),
 		SQLFingerprint: sqlFingerprint("replication status check"),
-		SQLType:        "REPLICATION_CHECK",
+		SQLType:        DatabaseReplicationCheckAuditSQLType,
 		RiskLevel:      DatabaseQueryRiskLow,
 		Status:         status,
 		RowsReturned:   1,
@@ -1157,7 +1167,7 @@ func mysqlReplicaRiskFlags(ioRunning, sqlRunning string, secondsBehind, configur
 		flags = append(flags, "复制延迟过大")
 	}
 	if configuredDelay > 0 && remainingDelay < 0 {
-		flags = append(flags, "剩余保护窗口未知")
+		flags = append(flags, "计划延迟状态未知")
 	}
 	if sourceInstanceID == 0 {
 		flags = append(flags, "来源主库未匹配")

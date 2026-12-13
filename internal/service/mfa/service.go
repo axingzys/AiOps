@@ -22,6 +22,7 @@ package mfa
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/internal/biz/mfa"
@@ -45,15 +46,8 @@ func NewService(useCase *mfa.UseCase, authService *rbacservice.AuthService, user
 	}
 }
 
-// SetupRequest MFA设置请求
 type SetupRequest struct {
-	Username string `json:"username" binding:"required"`
-}
-
-// VerifySetupRequest 验证设置请求
-type VerifySetupRequest struct {
-	Username string `json:"username" binding:"required"`
-	Code     string `json:"code" binding:"required,len=6"`
+	CurrentCode string `json:"currentCode" binding:"omitempty,min=6,max=8"`
 }
 
 // MFALoginRequest MFA登录请求
@@ -65,12 +59,13 @@ type MFALoginRequest struct {
 
 // EnableRequest 启用MFA请求
 type EnableRequest struct {
-	Code string `json:"code" binding:"required,len=6"`
+	EnrollmentID string `json:"enrollmentId" binding:"required,len=64"`
+	Code         string `json:"code" binding:"required,len=6"`
 }
 
 // DisableRequest 禁用MFA请求
 type DisableRequest struct {
-	Code string `json:"code" binding:"required,len=6"`
+	Code string `json:"code" binding:"required,min=6,max=8"`
 }
 
 // ValidateRequest 验证码验证请求
@@ -80,7 +75,7 @@ type ValidateRequest struct {
 
 // RegenerateBackupRequest 重新生成备用码请求
 type RegenerateBackupRequest struct {
-	Code string `json:"code" binding:"required,len=6"`
+	Code string `json:"code" binding:"required,min=6,max=8"`
 }
 
 // getClientIP 获取客户端IP
@@ -136,79 +131,50 @@ func (s *Service) GetStatus(ctx context.Context, userID uint) (*MFAStatusRespons
 	}, nil
 }
 
-// EnableMFA 启用MFA
-func (s *Service) EnableMFA(ctx context.Context, userID uint, code, ipAddress, userAgent string) error {
-	_, err := s.useCase.VerifyAndEnableMFA(ctx, userID, code, ipAddress, userAgent)
-	return err
+func (s *Service) EnableMFA(ctx context.Context, userID uint, version uint64, enrollmentID, code, ipAddress, userAgent string) ([]string, error) {
+	return s.useCase.VerifyAndEnableMFA(ctx, userID, version, enrollmentID, code, ipAddress, userAgent, false)
 }
 
-// DisableMFA 禁用MFA
-func (s *Service) DisableMFA(ctx context.Context, userID uint, code, ipAddress, userAgent string) error {
-	_, err := s.useCase.DisableMFA(ctx, userID, code, ipAddress, userAgent)
-	return err
+func (s *Service) DisableMFA(ctx context.Context, userID uint, version uint64, code, ipAddress, userAgent string) error {
+	return s.useCase.DisableMFA(ctx, userID, version, code, ipAddress, userAgent)
 }
 
-// RegenerateBackupCodes 重新生成备用码
-func (s *Service) RegenerateBackupCodes(ctx context.Context, userID uint, code, ipAddress, userAgent string) ([]string, error) {
-	return s.useCase.RegenerateBackupCodes(ctx, userID, code, ipAddress, userAgent)
+func (s *Service) RegenerateBackupCodes(ctx context.Context, userID uint, version uint64, code, ipAddress, userAgent string) ([]string, error) {
+	return s.useCase.RegenerateBackupCodes(ctx, userID, version, code, ipAddress, userAgent)
 }
 
-// MFALoginResponse MFA登录响应
 type MFALoginResponse struct {
-	Token       string      `json:"token"`
-	User        interface{} `json:"user"`
-	DeviceToken string      `json:"deviceToken,omitempty"` // 信任设备令牌
+	Token       string        `json:"token"`
+	User        *rbac.SysUser `json:"user"`
+	DeviceToken string        `json:"-"`
+	SessionTTL  time.Duration `json:"-"`
 }
 
-// MFALogin MFA登录验证
 func (s *Service) MFALogin(ctx context.Context, mfaToken, code, ipAddress, userAgent string, rememberDevice bool, skipDuration int) (*MFALoginResponse, error) {
-	// 1. 解析mfaToken获取userID
 	claims, err := s.authService.ParseMFAToken(mfaToken)
-	if err != nil {
-		return nil, fmt.Errorf("无效的MFA Token: %w", err)
+	if err != nil || s.authService.CheckPendingMFAUser(ctx, claims) != nil {
+		return nil, fmt.Errorf("验证已失效，请重新登录")
 	}
-
-	// 2. 验证MFA码
-	valid, err := s.useCase.ValidateMFACode(ctx, claims.UserID, code, ipAddress, userAgent)
-	if err != nil {
-		return nil, fmt.Errorf("MFA验证失败: %w", err)
+	if !rememberDevice {
+		skipDuration = 0
 	}
-	if !valid {
-		return nil, fmt.Errorf("验证码错误")
+	valid, deviceToken, err := s.useCase.VerifyLoginMFA(ctx, claims.UserID, claims.TokenVersion, code, ipAddress, userAgent, skipDuration)
+	if !valid || err != nil {
+		return nil, mfa.ErrVerificationCode
 	}
-
-	// 3. 生成正式JWT token
-	token, err := s.authService.GenerateToken(claims.UserID, claims.Username)
-	if err != nil {
-		return nil, fmt.Errorf("生成Token失败: %w", err)
-	}
-
-	// 4. 获取用户信息
 	user, err := s.userUseCase.GetByID(ctx, claims.UserID)
+	if err != nil || user.Status != 1 || user.TokenVersion != claims.TokenVersion {
+		return nil, fmt.Errorf("验证已失效，请重新登录")
+	}
+	token, ttl, err := s.authService.IssueSession(ctx, user.ID, user.Username, user.TokenVersion)
 	if err != nil {
-		return nil, fmt.Errorf("获取用户信息失败: %w", err)
+		return nil, err
 	}
-
-	resp := &MFALoginResponse{
-		Token: token,
-		User:  user,
-	}
-
-	// 5. 如果选择记住设备且配置了跳过时长
-	if rememberDevice && skipDuration > 0 {
-		deviceToken, err := s.useCase.SaveTrustedDevice(ctx, claims.UserID, userAgent, ipAddress, skipDuration)
-		if err != nil {
-			// 保存失败不影响登录，只记录日志
-			fmt.Printf("保存信任设备失败: %v\n", err)
-		} else {
-			resp.DeviceToken = deviceToken
-		}
-	}
-
-	return resp, nil
+	publicUser := *user
+	publicUser.Password = ""
+	return &MFALoginResponse{Token: token, User: &publicUser, DeviceToken: deviceToken, SessionTTL: ttl}, nil
 }
 
-// SetupMFA 设置MFA
-func (s *Service) SetupMFA(ctx context.Context, userID uint, username string) (*mfa.MFASetupResponse, error) {
-	return s.useCase.SetupMFA(ctx, userID, username)
+func (s *Service) SetupMFA(ctx context.Context, userID uint, username string, version uint64, currentCode string) (*mfa.MFASetupResponse, error) {
+	return s.useCase.SetupMFA(ctx, userID, username, version, currentCode, false)
 }

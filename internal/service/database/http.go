@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,9 +19,12 @@ import (
 )
 
 type Service struct {
-	useCase                *dbbiz.UseCase
-	permissionRepo         dbbiz.DatabasePermissionRepo
-	permissionModeResolver func(ctx context.Context) (string, error)
+	useCase                      *dbbiz.UseCase
+	permissionRepo               dbbiz.DatabasePermissionRepo
+	permissionModeResolver       func(ctx context.Context) (string, error)
+	menuPermissionChecker        func(ctx context.Context, userID uint, code string) (bool, error)
+	performanceAgents            *instancePerformanceAgentAccess
+	permissionPreviewUserChecker func(context.Context, uint) (bool, error)
 }
 
 func NewService(useCase *dbbiz.UseCase, permissionRepo dbbiz.DatabasePermissionRepo, permissionModeResolvers ...func(ctx context.Context) (string, error)) *Service {
@@ -31,35 +35,57 @@ func NewService(useCase *dbbiz.UseCase, permissionRepo dbbiz.DatabasePermissionR
 	return &Service{useCase: useCase, permissionRepo: permissionRepo, permissionModeResolver: resolver}
 }
 
+func (s *Service) WithMenuPermissionChecker(checker func(ctx context.Context, userID uint, code string) (bool, error)) *Service {
+	s.menuPermissionChecker = checker
+	return s
+}
+
+func (s *Service) ensureCredentialBindPermission(c *gin.Context) bool {
+	if s.menuPermissionChecker == nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "凭据绑定权限检查未初始化")
+		return false
+	}
+	ok, err := s.menuPermissionChecker(c.Request.Context(), rbacservice.GetUserID(c), "credential:bind")
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "凭据绑定权限检查失败")
+		return false
+	}
+	if !ok {
+		response.ErrorCode(c, http.StatusForbidden, "权限不足：缺少凭据绑定权限")
+		return false
+	}
+	return true
+}
+
 type databasePermissionScope struct {
-	enforced   bool
-	admin      bool
-	userID     uint
-	allowedIDs []uint
+	enforced        bool
+	admin           bool
+	userID          uint
+	allowedIDs      []uint
+	permissionMode  string
+	permissionRules bool
 }
 
 func (s *Service) databasePermissionMode(ctx context.Context) (string, error) {
 	if s == nil || s.permissionModeResolver == nil {
-		return "compat", nil
+		return dbbiz.DatabasePermissionModeAutoCompat, nil
 	}
 	mode, err := s.permissionModeResolver(ctx)
 	if err != nil {
 		return "", err
 	}
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "whitelist":
-		return "whitelist", nil
-	default:
-		return "compat", nil
-	}
+	normalized, _ := dbbiz.ParseDatabasePermissionMode(mode)
+	return normalized, nil
 }
 
 func databasePermissionModeText(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "whitelist":
+	switch mode {
+	case dbbiz.DatabasePermissionModeWhitelist:
 		return "白名单模式"
+	case dbbiz.DatabasePermissionModeOpenCompat:
+		return "开放兼容模式"
 	default:
-		return "兼容模式"
+		return "自动兼容模式"
 	}
 }
 
@@ -82,6 +108,7 @@ func writeDatabaseError(c *gin.Context, prefix string, err error) {
 	case strings.Contains(message, "鉴权失败"):
 		statusCode = http.StatusUnauthorized
 	case strings.Contains(message, "不能为空"),
+		strings.Contains(message, "无效的"),
 		strings.Contains(message, "请选择"),
 		strings.Contains(message, "需要"),
 		strings.Contains(message, "不支持"),
@@ -114,18 +141,15 @@ func normalizeDatabasePermissionMask(permissions uint) uint {
 
 func (s *Service) databasePermissionScope(c *gin.Context, required uint) (*databasePermissionScope, bool) {
 	scope := &databasePermissionScope{
-		userID: rbacservice.GetUserID(c),
+		userID:         rbacservice.GetUserID(c),
+		permissionMode: dbbiz.DatabasePermissionModeAutoCompat,
 	}
 	if s.permissionRepo == nil {
+		s.attachDatabaseAuditAccess(c, scope, required)
 		return scope, true
 	}
 	if scope.userID == 0 {
 		response.ErrorCode(c, http.StatusUnauthorized, "未登录")
-		return nil, false
-	}
-	hasRules, err := s.permissionRepo.HasAnyRules(c.Request.Context())
-	if err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
 		return nil, false
 	}
 	mode, err := s.databasePermissionMode(c.Request.Context())
@@ -133,28 +157,53 @@ func (s *Service) databasePermissionScope(c *gin.Context, required uint) (*datab
 		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限模式读取失败")
 		return nil, false
 	}
+	scope.permissionMode = mode
+	if mode != dbbiz.DatabasePermissionModeOpenCompat {
+		hasRules, err := s.permissionRepo.HasAnyRules(c.Request.Context())
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
+			return nil, false
+		}
+		scope.permissionRules = hasRules
+	}
 	admin, err := s.permissionRepo.IsAdmin(c.Request.Context(), scope.userID)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
 		return nil, false
 	}
 	scope.admin = admin
-	if !hasRules && mode != "whitelist" {
+	if !dbbiz.DatabasePermissionsEnforced(mode, scope.permissionRules) {
+		s.attachDatabaseAuditAccess(c, scope, required)
 		return scope, true
 	}
 	scope.enforced = true
 
 	if scope.admin {
+		s.attachDatabaseAuditAccess(c, scope, required)
 		return scope, true
 	}
 
-	allowedIDs, err := s.permissionRepo.GetUserAccessibleInstanceIDs(c.Request.Context(), scope.userID, required)
+	allowedIDs, err := s.databaseAllowedInstanceIDs(c.Request.Context(), scope, required)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
 		return nil, false
 	}
 	scope.allowedIDs = allowedIDs
+	s.attachDatabaseAuditAccess(c, scope, required)
 	return scope, true
+}
+
+const databaseWholeInstanceOperations = dbbiz.DatabasePermissionBackup | dbbiz.DatabasePermissionRestore | dbbiz.DatabasePermissionTopology
+
+func (s *Service) databaseAllowedInstanceIDs(ctx context.Context, scope *databasePermissionScope, required uint) ([]uint, error) {
+	if scope.permissionMode == dbbiz.DatabasePermissionModeWhitelist && required&databaseWholeInstanceOperations != 0 {
+		repo, ok := s.permissionRepo.(dbbiz.DatabaseWholeInstancePermissionRepo)
+		if !ok {
+			return nil, fmt.Errorf("全实例权限检查未初始化")
+		}
+		return repo.GetUserAccessibleWholeInstanceIDs(ctx, scope.userID, required)
+	}
+	return s.permissionRepo.GetUserAccessibleInstanceIDs(ctx, scope.userID, required)
 }
 
 func (s *Service) ensureInstancePermission(c *gin.Context, instanceID uint, required uint) bool {
@@ -166,8 +215,16 @@ func (s *Service) ensureInstancePermission(c *gin.Context, instanceID uint, requ
 	if !ok {
 		return false
 	}
-	if !scope.enforced || scope.admin {
+	needsElevatedGrant := scope.permissionMode == dbbiz.DatabasePermissionModeOpenCompat && required&dbbiz.DatabasePermissionElevated != 0
+	if scope.admin || (!scope.enforced && !needsElevatedGrant) {
 		return true
+	}
+	if scope.permissionMode == dbbiz.DatabasePermissionModeWhitelist && required&databaseWholeInstanceOperations != 0 {
+		if slices.Contains(scope.allowedIDs, instanceID) {
+			return true
+		}
+		response.ErrorCode(c, http.StatusForbidden, "权限不足：该操作需要全实例权限")
+		return false
 	}
 	permissions, err := s.permissionRepo.GetUserInstancePermissions(c.Request.Context(), scope.userID, instanceID)
 	if err != nil {
@@ -203,6 +260,14 @@ func (s *Service) allowExplicitInstancePermission(c *gin.Context, instanceID uin
 		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
 		return false
 	}
+	if target := dbbiz.DatabaseTargetFromContext(c.Request.Context()); target.InstanceID == instanceID && target.DatabaseName != "" {
+		permissions, err = s.databaseTargetPermissions(c, target, required)
+		if err != nil {
+			writeDatabaseError(c, "数据库权限检查失败: ", err)
+			return false
+		}
+	}
+
 	if permissions&required == 0 {
 		if strings.TrimSpace(deniedMessage) == "" {
 			deniedMessage = "权限不足：无权操作该数据库实例"
@@ -242,6 +307,9 @@ func applyAllowedInstanceScope(req interface{}, scope *databasePermissionScope) 
 		item.RestrictToAllowed = true
 		item.AllowedInstanceIDs = scope.allowedIDs
 	case *dbbiz.DatabaseProtectionRiskListRequest:
+		item.RestrictToAllowed = true
+		item.AllowedInstanceIDs = scope.allowedIDs
+	case *dbbiz.DatabaseProtectionBootstrapJobListRequest:
 		item.RestrictToAllowed = true
 		item.AllowedInstanceIDs = scope.allowedIDs
 	case *dbbiz.DatabaseBackupAlertStateListRequest:
@@ -304,7 +372,7 @@ func (s *Service) decorateInstancePermissions(c *gin.Context, list []*dbbiz.Data
 	}
 	if !scope.enforced {
 		for _, item := range list {
-			item.Permissions = dbbiz.DatabasePermissionAll &^ (dbbiz.DatabasePermissionQueryUnlimited | dbbiz.DatabasePermissionWriteExplain | dbbiz.DatabasePermissionDDL)
+			item.Permissions = dbbiz.DatabasePermissionCompatibility
 		}
 		return true
 	}
@@ -330,6 +398,231 @@ func (s *Service) decorateInstancePermissions(c *gin.Context, list []*dbbiz.Data
 // @Router /api/v1/databases/supported-types [get]
 func (s *Service) GetSupportedTypes(c *gin.Context) {
 	response.Success(c, s.useCase.SupportedTypes())
+}
+
+// GetOverview 获取数据库管理总览。
+// @Summary 获取数据库管理总览
+// @Description 按当前用户可见实例及环境聚合实例、权限、SQL 风险、备份、巡检和容量摘要
+// @Tags 数据库管理
+// @Accept json
+// @Produce json
+// @Security Bearer
+// @Param environment query string false "环境"
+// @Success 200 {object} response.Response "获取成功"
+// @Router /api/v1/databases/overview [get]
+func (s *Service) GetOverview(c *gin.Context) {
+	var req dbbiz.DatabaseOverviewRequest
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	scope, ok := s.databasePermissionScope(c, dbbiz.DatabasePermissionView)
+	if !ok {
+		return
+	}
+	if s.permissionRepo == nil {
+		mode, err := s.databasePermissionMode(c.Request.Context())
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限模式读取失败")
+			return
+		}
+		scope.permissionMode = mode
+	}
+	req.PermissionMode = scope.permissionMode
+	req.PermissionRulesEnabled = scope.permissionRules
+	req.PermissionModeEnforced = scope.enforced
+	if scope.enforced && !scope.admin {
+		req.RestrictToAllowed = true
+		req.AllowedInstanceIDs = append([]uint(nil), scope.allowedIDs...)
+	}
+	sectionScopes, err := s.overviewSectionScopes(c.Request.Context(), scope)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "数据库总览分区权限检查失败")
+		return
+	}
+	req.SectionScopes = sectionScopes
+	item, err := s.useCase.GetOverview(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) overviewSectionScopes(ctx context.Context, baseScope *databasePermissionScope) (map[string]dbbiz.DatabaseOverviewSectionScope, error) {
+	result := map[string]dbbiz.DatabaseOverviewSectionScope{
+		dbbiz.DatabaseOverviewSectionPermissions: {},
+		dbbiz.DatabaseOverviewSectionSQLRisk:     {},
+		dbbiz.DatabaseOverviewSectionBackup:      {},
+		dbbiz.DatabaseOverviewSectionInspection:  {},
+		dbbiz.DatabaseOverviewSectionCapacity:    {},
+	}
+	if s.menuPermissionChecker == nil || baseScope == nil {
+		return result, nil
+	}
+	permissionManagementAllowed, err := s.menuPermissionChecker(ctx, baseScope.userID, menuDatabaseInstanceUpdate)
+	if err != nil {
+		return nil, err
+	}
+	result[dbbiz.DatabaseOverviewSectionPermissions] = dbbiz.DatabaseOverviewSectionScope{Allowed: permissionManagementAllowed}
+	tests := []struct {
+		section    string
+		menuCode   string
+		permission uint
+	}{
+		{dbbiz.DatabaseOverviewSectionSQLRisk, menuDatabaseAuditView, dbbiz.DatabasePermissionView},
+		{dbbiz.DatabaseOverviewSectionCapacity, menuDatabaseCapacityView, dbbiz.DatabasePermissionDiagnosis},
+	}
+	for _, test := range tests {
+		menuAllowed, err := s.menuPermissionChecker(ctx, baseScope.userID, test.menuCode)
+		if err != nil {
+			return nil, err
+		}
+		if !menuAllowed {
+			continue
+		}
+		sectionScope := dbbiz.DatabaseOverviewSectionScope{Allowed: true}
+		if s.permissionRepo != nil && baseScope.enforced && !baseScope.admin {
+			allowedIDs := baseScope.allowedIDs
+			if test.permission != dbbiz.DatabasePermissionView {
+				allowedIDs, err = s.permissionRepo.GetUserAccessibleInstanceIDs(ctx, baseScope.userID, test.permission)
+				if err != nil {
+					return nil, err
+				}
+			}
+			sectionScope.RestrictToAllowed = true
+			sectionScope.AllowedInstanceIDs = intersectDatabaseInstanceIDs(baseScope.allowedIDs, allowedIDs)
+			sectionScope.Allowed = len(sectionScope.AllowedInstanceIDs) > 0
+		}
+		result[test.section] = sectionScope
+	}
+	return result, nil
+}
+
+func intersectDatabaseInstanceIDs(left, right []uint) []uint {
+	rightSet := make(map[uint]struct{}, len(right))
+	for _, id := range right {
+		rightSet[id] = struct{}{}
+	}
+	result := make([]uint, 0, len(left))
+	for _, id := range left {
+		if _, ok := rightSet[id]; ok {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+
+const (
+	menuDatabaseInstanceUpdate = "database:instance:update"
+	menuDatabaseBackupView     = "database:backup:view"
+	menuDatabaseRestoreView    = "database:restore:view"
+	menuDatabaseAuditView      = "database:audit:view"
+	menuDatabaseInspectionView = "database:inspection:view"
+	menuDatabaseCapacityView   = "database:capacity:view"
+	menuDatabaseTopologyView   = "database:topology:view"
+)
+
+// GetInstanceWorkbench returns a permission-aware, secret-free instance
+// summary. Optional sections are never queried when the caller lacks either
+// the menu permission or the corresponding instance-object permission.
+func (s *Service) GetInstanceWorkbench(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "实例ID")
+	if !ok {
+		return
+	}
+	scope, ok := s.databasePermissionScope(c, dbbiz.DatabasePermissionView)
+	if !ok {
+		return
+	}
+	effectivePermissions, ok := s.workbenchEffectivePermissions(c, scope, id)
+	if !ok {
+		return
+	}
+	sectionAccess, err := s.workbenchSectionAccess(c.Request.Context(), scope.userID, effectivePermissions)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "数据库工作台页签权限检查失败")
+		return
+	}
+	item, err := s.useCase.GetInstanceWorkbench(c.Request.Context(), id, &dbbiz.DatabaseWorkbenchRequest{
+		EffectivePermissions: effectivePermissions,
+		SectionAccess:        sectionAccess,
+	})
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) workbenchEffectivePermissions(c *gin.Context, scope *databasePermissionScope, instanceID uint) (uint, bool) {
+	if scope == nil || s.permissionRepo == nil || scope.admin {
+		return dbbiz.DatabasePermissionAll, true
+	}
+	if !scope.enforced {
+		return dbbiz.DatabasePermissionCompatibility, true
+	}
+	permissions, err := s.permissionRepo.GetUserInstancePermissions(c.Request.Context(), scope.userID, instanceID)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "数据库实例权限检查失败")
+		return 0, false
+	}
+	permissions = normalizeDatabasePermissionMask(permissions)
+	if scope.permissionMode == dbbiz.DatabasePermissionModeWhitelist {
+		// Catalog-scoped grants cannot expose an instance-wide topology.
+		for _, required := range []uint{dbbiz.DatabasePermissionTopology, dbbiz.DatabasePermissionBackup, dbbiz.DatabasePermissionRestore} {
+			if permissions&required == 0 {
+				continue
+			}
+			ids, err := s.databaseAllowedInstanceIDs(c.Request.Context(), scope, required)
+			if err != nil {
+				writeDatabaseError(c, "数据库实例权限检查失败: ", err)
+				return 0, false
+			}
+			if !slices.Contains(ids, instanceID) {
+				permissions &^= required
+			}
+		}
+	}
+	if permissions&dbbiz.DatabasePermissionView == 0 {
+		response.ErrorCode(c, http.StatusForbidden, "权限不足：无权查看该数据库实例")
+		return 0, false
+	}
+	return permissions, true
+}
+
+func (s *Service) workbenchSectionAccess(ctx context.Context, userID, effectivePermissions uint) (map[string]bool, error) {
+	result := map[string]bool{
+		dbbiz.DatabaseWorkbenchSectionBackup:     false,
+		dbbiz.DatabaseWorkbenchSectionRestore:    false,
+		dbbiz.DatabaseWorkbenchSectionAudit:      false,
+		dbbiz.DatabaseWorkbenchSectionInspection: false,
+		dbbiz.DatabaseWorkbenchSectionCapacity:   false,
+		dbbiz.DatabaseWorkbenchSectionTopology:   false,
+	}
+	if s.menuPermissionChecker == nil {
+		return result, nil
+	}
+	tests := []struct {
+		section    string
+		menuCode   string
+		permission uint
+	}{
+		{dbbiz.DatabaseWorkbenchSectionAudit, menuDatabaseAuditView, dbbiz.DatabasePermissionView},
+		{dbbiz.DatabaseWorkbenchSectionCapacity, menuDatabaseCapacityView, dbbiz.DatabasePermissionDiagnosis},
+		{dbbiz.DatabaseWorkbenchSectionTopology, menuDatabaseTopologyView, dbbiz.DatabasePermissionTopology},
+	}
+	for _, test := range tests {
+		if effectivePermissions&test.permission == 0 {
+			continue
+		}
+		allowed, err := s.menuPermissionChecker(ctx, userID, test.menuCode)
+		if err != nil {
+			return nil, err
+		}
+		result[test.section] = allowed
+	}
+	return result, nil
 }
 
 // ListInstancePermissions 获取数据库实例对象级权限配置
@@ -365,7 +658,7 @@ func (s *Service) ListInstancePermissions(c *gin.Context) {
 		"pageSize":               req.PageSize,
 		"permissionMode":         mode,
 		"permissionModeText":     databasePermissionModeText(mode),
-		"permissionModeEnforced": mode == "whitelist" || hasRules,
+		"permissionModeEnforced": dbbiz.DatabasePermissionsEnforced(mode, hasRules),
 		"permissionRulesEnabled": hasRules,
 	})
 }
@@ -386,6 +679,16 @@ func (s *Service) UpsertInstancePermission(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "请选择数据库实例权限")
 		return
 	}
+	if req.DatabaseScope == "selected" && len(req.DatabaseNames) == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "请选择至少一个数据库")
+		return
+	}
+	for _, name := range req.DatabaseNames {
+		if name == "" || len(name) > 150 || strings.ContainsRune(name, '\x00') {
+			response.ErrorCode(c, http.StatusBadRequest, "无效的数据库名称")
+			return
+		}
+	}
 	if err := s.permissionRepo.ValidateTarget(c.Request.Context(), req.RoleID, req.InstanceID); err != nil {
 		writeDatabaseError(c, "保存失败: ", err)
 		return
@@ -400,9 +703,11 @@ func (s *Service) UpsertInstancePermission(c *gin.Context) {
 		}
 	}
 	if err := s.permissionRepo.Upsert(c.Request.Context(), &dbbiz.DatabaseInstancePermission{
-		RoleID:      req.RoleID,
-		InstanceID:  req.InstanceID,
-		Permissions: permissions,
+		RoleID:        req.RoleID,
+		InstanceID:    req.InstanceID,
+		Permissions:   permissions,
+		DatabaseScope: defaultDatabaseScope(req.DatabaseScope),
+		DatabaseNames: encodeDatabaseNames(req.DatabaseNames),
 	}); err != nil {
 		writeDatabaseError(c, "保存失败: ", err)
 		return
@@ -476,6 +781,8 @@ func buildInstancePermissionAuditRequest(before, after *dbbiz.DatabaseInstancePe
 		result.InstanceID = before.InstanceID
 		result.InstanceName = before.InstanceName
 		result.BeforePermissions = before.Permissions
+		result.BeforeDatabaseScope = defaultDatabaseScope(before.DatabaseScope)
+		result.BeforeDatabaseNames = before.DatabaseNames
 	}
 	if after != nil {
 		result.RoleID = after.RoleID
@@ -484,6 +791,8 @@ func buildInstancePermissionAuditRequest(before, after *dbbiz.DatabaseInstancePe
 		result.InstanceID = after.InstanceID
 		result.InstanceName = after.InstanceName
 		result.AfterPermissions = after.Permissions
+		result.AfterDatabaseScope = defaultDatabaseScope(after.DatabaseScope)
+		result.AfterDatabaseNames = after.DatabaseNames
 	}
 	return result
 }
@@ -590,7 +899,7 @@ func (s *Service) ExportQueryAudits(c *gin.Context) {
 	var buf bytes.Buffer
 	buf.Write([]byte{0xEF, 0xBB, 0xBF})
 	writer := csv.NewWriter(&buf)
-	header := []string{"审计ID", "执行时间", "实例", "Schema", "操作者", "审计动作", "SQL类型", "风险", "状态", "返回行", "耗时ms", "客户端IP", "SQL", "错误信息", "SQL指纹"}
+	header := []string{"审计ID", "执行时间", "实例", "数据库", "Schema", "操作者", "审计动作", "SQL类型", "风险", "状态", "返回行", "耗时ms", "客户端IP", "错误信息", "SQL指纹"}
 	if err := writer.Write(header); err != nil {
 		writeDatabaseError(c, "导出失败: ", err)
 		return
@@ -600,6 +909,7 @@ func (s *Service) ExportQueryAudits(c *gin.Context) {
 			strconv.FormatUint(uint64(item.ID), 10),
 			item.CreatedAt,
 			safeCSVCell(item.InstanceName),
+			safeCSVCell(item.DatabaseName),
 			safeCSVCell(item.SchemaName),
 			safeCSVCell(item.OperatorName),
 			safeCSVCell(item.ActionText),
@@ -609,7 +919,6 @@ func (s *Service) ExportQueryAudits(c *gin.Context) {
 			strconv.Itoa(item.RowsReturned),
 			strconv.FormatInt(item.DurationMs, 10),
 			safeCSVCell(item.ClientIP),
-			safeCSVCell(item.SQLText),
 			safeCSVCell(item.ErrorMessage),
 			safeCSVCell(item.SQLFingerprint),
 		}
@@ -1124,6 +1433,85 @@ func (s *Service) ApplyMySQLPITRWizard(c *gin.Context) {
 	response.Success(c, item)
 }
 
+func (s *Service) PreviewProtectionBootstrap(c *gin.Context) {
+	var req dbbiz.DatabaseProtectionBootstrapRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if !s.ensureInstancePermission(c, req.InstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	if req.SourceInstanceID > 0 && req.SourceInstanceID != req.InstanceID && !s.ensureInstancePermission(c, req.SourceInstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	item, err := s.useCase.PreviewProtectionBootstrap(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "预览失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) RunProtectionBootstrap(c *gin.Context) {
+	var req dbbiz.DatabaseProtectionBootstrapRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if !s.ensureInstancePermission(c, req.InstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	if req.SourceInstanceID > 0 && req.SourceInstanceID != req.InstanceID && !s.ensureInstancePermission(c, req.SourceInstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	item, err := s.useCase.RunProtectionBootstrap(c.Request.Context(), &req, dbbiz.QueryOperator{
+		ID:       rbacservice.GetUserID(c),
+		Username: rbacservice.GetUsername(c),
+		ClientIP: c.ClientIP(),
+	})
+	if err != nil {
+		writeDatabaseError(c, "启用失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) ListProtectionBootstrapJobs(c *gin.Context) {
+	var req dbbiz.DatabaseProtectionBootstrapJobListRequest
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	scope, ok := s.databasePermissionScope(c, dbbiz.DatabasePermissionBackup)
+	if !ok {
+		return
+	}
+	applyAllowedInstanceScope(&req, scope)
+	list, total, err := s.useCase.ListProtectionBootstrapJobs(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	response.Success(c, gin.H{"list": list, "total": total, "page": req.Page, "pageSize": req.PageSize})
+}
+
+func (s *Service) GetProtectionBootstrapJob(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "PITR 启用任务ID")
+	if !ok {
+		return
+	}
+	item, err := s.useCase.GetProtectionBootstrapJob(c.Request.Context(), id)
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	if item != nil && !s.ensureInstancePermission(c, item.InstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	response.Success(c, item)
+}
+
 func (s *Service) PreviewPostgresBarmanPITRWizard(c *gin.Context) {
 	var req dbbiz.DatabasePostgresBarmanPITRWizardRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1157,6 +1545,44 @@ func (s *Service) ApplyPostgresBarmanPITRWizard(c *gin.Context) {
 	})
 	if err != nil {
 		writeDatabaseError(c, "启用失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) PreviewPostgresSourceAccess(c *gin.Context) {
+	var req dbbiz.DatabasePostgresSourceAccessRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if !s.ensureInstancePermission(c, req.InstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	item, err := s.useCase.PreviewPostgresSourceAccess(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "预览失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) ApplyPostgresSourceAccess(c *gin.Context) {
+	var req dbbiz.DatabasePostgresSourceAccessRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if !s.ensureInstancePermission(c, req.InstanceID, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	item, err := s.useCase.ApplyPostgresSourceAccess(c.Request.Context(), &req, dbbiz.QueryOperator{
+		ID:       rbacservice.GetUserID(c),
+		Username: rbacservice.GetUsername(c),
+		ClientIP: c.ClientIP(),
+	})
+	if err != nil {
+		writeDatabaseError(c, "执行失败: ", err)
 		return
 	}
 	response.Success(c, item)
@@ -1576,9 +2002,131 @@ func (s *Service) CreateSecretProfile(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
+	if req.CredentialID > 0 && !s.ensureCredentialBindPermission(c) {
+		return
+	}
 	item, err := s.useCase.CreateSecretProfile(c.Request.Context(), &req)
 	if err != nil {
 		writeDatabaseError(c, "创建失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) ListRestoreRuntimeProfiles(c *gin.Context) {
+	var req dbbiz.DatabaseRestoreRuntimeProfileListRequest
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	list, total, err := s.useCase.ListRestoreRuntimeProfiles(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	response.Success(c, gin.H{"list": list, "total": total, "page": req.Page, "pageSize": req.PageSize})
+}
+
+func (s *Service) CreateRestoreRuntimeProfile(c *gin.Context) {
+	var req dbbiz.DatabaseRestoreRuntimeProfileRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	item, err := s.useCase.CreateRestoreRuntimeProfile(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "创建失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) UpdateRestoreRuntimeProfile(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "恢复运行时 Profile ID")
+	if !ok {
+		return
+	}
+	var req dbbiz.DatabaseRestoreRuntimeProfileRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	item, err := s.useCase.UpdateRestoreRuntimeProfile(c.Request.Context(), id, &req)
+	if err != nil {
+		writeDatabaseError(c, "更新失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) DeleteRestoreRuntimeProfile(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "恢复运行时 Profile ID")
+	if !ok {
+		return
+	}
+	if err := s.useCase.DeleteRestoreRuntimeProfile(c.Request.Context(), id); err != nil {
+		writeDatabaseError(c, "删除失败: ", err)
+		return
+	}
+	response.Success(c, gin.H{"deleted": true})
+}
+
+func (s *Service) ProbeRestoreRuntimeProfile(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "恢复运行时 Profile ID")
+	if !ok {
+		return
+	}
+	var req struct {
+		RunnerHostID uint `json:"runnerHostId"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errorsIsEOF(err) {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	item, err := s.useCase.ProbeRestoreRuntimeProfile(c.Request.Context(), id, req.RunnerHostID, dbbiz.QueryOperator{
+		ID:       rbacservice.GetUserID(c),
+		Username: rbacservice.GetUsername(c),
+		ClientIP: c.ClientIP(),
+	})
+	if err != nil {
+		writeDatabaseError(c, "检测失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) ProbeInstanceRuntimeManifest(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "实例ID")
+	if !ok {
+		return
+	}
+	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionBackup) {
+		return
+	}
+	item, err := s.useCase.ProbeInstanceRuntimeManifest(c.Request.Context(), id, dbbiz.QueryOperator{
+		ID:       rbacservice.GetUserID(c),
+		Username: rbacservice.GetUsername(c),
+		ClientIP: c.ClientIP(),
+	})
+	if err != nil {
+		writeDatabaseError(c, "检测失败: ", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (s *Service) PreviewRestoreRuntimeMatch(c *gin.Context) {
+	var req dbbiz.DatabaseRestoreRuntimeMatchPreviewRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if !s.ensureInstancePermission(c, req.InstanceID, dbbiz.DatabasePermissionRestore) {
+		return
+	}
+	item, err := s.useCase.PreviewRestoreRuntimeMatch(c.Request.Context(), &req)
+	if err != nil {
+		writeDatabaseError(c, "预检失败: ", err)
 		return
 	}
 	response.Success(c, item)
@@ -1608,6 +2156,9 @@ func (s *Service) CreateRunnerHost(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
+	if req.CredentialID > 0 && !s.ensureCredentialBindPermission(c) {
+		return
+	}
 	item, err := s.useCase.CreateRunnerHost(c.Request.Context(), &req)
 	if err != nil {
 		writeDatabaseError(c, "创建失败: ", err)
@@ -1624,6 +2175,14 @@ func (s *Service) UpdateRunnerHost(c *gin.Context) {
 	var req dbbiz.DatabaseRunnerHostRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	current, err := s.useCase.GetRunnerHost(c.Request.Context(), id)
+	if err != nil {
+		writeDatabaseError(c, "查询 Runner 主机失败: ", err)
+		return
+	}
+	if (current.CredentialID != req.CredentialID || !strings.EqualFold(current.RunnerType, req.RunnerType)) && !s.ensureCredentialBindPermission(c) {
 		return
 	}
 	item, err := s.useCase.UpdateRunnerHost(c.Request.Context(), id, &req)
@@ -2716,14 +3275,10 @@ func (s *Service) GetCapacityTrend(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDiagnosis) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionDiagnosis) {
 		return
 	}
-	item, err := s.useCase.GetCapacityTrend(c.Request.Context(), id, &req, dbbiz.QueryOperator{
-		ID:       rbacservice.GetUserID(c),
-		Username: rbacservice.GetUsername(c),
-		ClientIP: c.ClientIP(),
-	})
+	item, err := s.useCase.GetCapacityTrend(c.Request.Context(), id, &req)
 	if err != nil {
 		writeDatabaseError(c, "查询失败: ", err)
 		return
@@ -2744,7 +3299,7 @@ func (s *Service) CollectCapacitySnapshot(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDiagnosis) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionDiagnosis) {
 		return
 	}
 	item, err := s.useCase.CollectCapacitySnapshotForUser(c.Request.Context(), id, dbbiz.QueryOperator{
@@ -2935,6 +3490,9 @@ func (s *Service) CreateInstance(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
+	if req.CredentialID > 0 && !s.ensureCredentialBindPermission(c) {
+		return
+	}
 	item, err := s.useCase.CreateInstance(c.Request.Context(), &req)
 	if err != nil {
 		writeDatabaseError(c, "创建失败: ", err)
@@ -3006,6 +3564,14 @@ func (s *Service) UpdateInstance(c *gin.Context) {
 		return
 	}
 	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionManage) {
+		return
+	}
+	current, err := s.useCase.GetInstance(c.Request.Context(), id)
+	if err != nil {
+		writeDatabaseError(c, "查询失败: ", err)
+		return
+	}
+	if (current.CredentialID != req.CredentialID || !strings.EqualFold(current.DBType, req.DBType)) && !s.ensureCredentialBindPermission(c) {
 		return
 	}
 	req.ID = id
@@ -3082,7 +3648,11 @@ func (s *Service) TestInstance(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionManage) {
+	databaseName, ok := bindTargetDatabaseName(c)
+	if !ok {
+		return
+	}
+	if !s.ensureDatabasePermission(c, id, databaseName, dbbiz.DatabasePermissionManage) {
 		return
 	}
 	data, err := s.useCase.TestInstance(c.Request.Context(), id)
@@ -3108,7 +3678,11 @@ func (s *Service) SyncMetadata(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionManage) {
+	databaseName, ok := bindTargetDatabaseName(c)
+	if !ok {
+		return
+	}
+	if !s.ensureDatabasePermission(c, id, databaseName, dbbiz.DatabasePermissionManage) {
 		return
 	}
 	data, err := s.useCase.SyncMetadata(c.Request.Context(), id)
@@ -3133,7 +3707,7 @@ func (s *Service) ListSchemas(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	data, err := s.useCase.ListSchemas(c.Request.Context(), id)
@@ -3159,7 +3733,7 @@ func (s *Service) ListTables(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	data, err := s.useCase.ListTables(c.Request.Context(), id, c.Query("schemaName"))
@@ -3186,7 +3760,7 @@ func (s *Service) ListColumns(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	data, err := s.useCase.ListColumns(c.Request.Context(), id, c.Query("schemaName"), c.Query("tableName"))
@@ -3213,7 +3787,7 @@ func (s *Service) ListIndexes(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	data, err := s.useCase.ListIndexes(c.Request.Context(), id, c.Query("schemaName"), c.Query("tableName"))
@@ -3243,7 +3817,7 @@ func (s *Service) ListTableRelations(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	req := &dbbiz.DatabaseTableRelationListRequest{
@@ -3279,7 +3853,7 @@ func (s *Service) GetTableDDL(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionView) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionView) {
 		return
 	}
 	data, err := s.useCase.GetTableDDL(c.Request.Context(), id, c.Query("schemaName"), c.Query("tableName"))
@@ -3306,7 +3880,7 @@ func (s *Service) ExportTableDictionary(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionExport) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionExport) {
 		return
 	}
 	data, err := s.useCase.ExportTableDictionary(c.Request.Context(), id, c.Query("schemaName"), c.Query("tableName"), dbbiz.QueryOperator{
@@ -3323,7 +3897,7 @@ func (s *Service) ExportTableDictionary(c *gin.Context) {
 	buf.Write([]byte{0xEF, 0xBB, 0xBF})
 	writer := csv.NewWriter(&buf)
 	header := []string{
-		"导出时间", "实例", "数据库类型", "Schema", "表名", "表类型", "引擎", "表注释",
+		"导出时间", "实例", "数据库类型", "数据库", "Schema", "表名", "表类型", "引擎", "表注释",
 		"行数估算", "数据大小(B)", "索引大小(B)", "字段序号", "字段名", "数据类型", "可空",
 		"默认值", "键类型", "敏感字段", "字段注释", "索引摘要",
 	}
@@ -3336,6 +3910,7 @@ func (s *Service) ExportTableDictionary(c *gin.Context) {
 			data.ExportedAt,
 			safeCSVCell(data.InstanceName),
 			safeCSVCell(data.DBTypeText),
+			safeCSVCell(data.DatabaseName),
 			safeCSVCell(row.SchemaName),
 			safeCSVCell(row.TableName),
 			safeCSVCell(row.TableType),
@@ -3390,14 +3965,10 @@ func (s *Service) GetDiagnosisMetrics(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDiagnosis) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionDiagnosis) {
 		return
 	}
-	data, err := s.useCase.GetDiagnosisMetrics(c.Request.Context(), id, dbbiz.QueryOperator{
-		ID:       rbacservice.GetUserID(c),
-		Username: rbacservice.GetUsername(c),
-		ClientIP: c.ClientIP(),
-	})
+	data, err := s.useCase.GetDiagnosisMetrics(c.Request.Context(), id)
 	if err != nil {
 		writeDatabaseError(c, "查询失败: ", err)
 		return
@@ -3426,7 +3997,7 @@ func (s *Service) ListDiagnosisSessions(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDiagnosis) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionDiagnosis) {
 		return
 	}
 	data, err := s.useCase.ListDiagnosisSessions(c.Request.Context(), id, &req, dbbiz.QueryOperator{
@@ -3462,7 +4033,7 @@ func (s *Service) ListSlowQueries(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDiagnosis) {
+	if !s.ensureDatabasePermission(c, id, c.Query("databaseName"), dbbiz.DatabasePermissionDiagnosis) {
 		return
 	}
 	data, err := s.useCase.ListSlowQueries(c.Request.Context(), id, &req, dbbiz.QueryOperator{
@@ -3530,7 +4101,7 @@ func (s *Service) ValidateWriteQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionWrite) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionWrite) {
 		return
 	}
 	data, err := s.useCase.ValidateWriteQuery(c.Request.Context(), id, &req)
@@ -3562,7 +4133,7 @@ func (s *Service) ExecuteWriteQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionWrite) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionWrite) {
 		return
 	}
 	data, err := s.useCase.ExecuteWriteQuery(c.Request.Context(), id, &req, dbbiz.QueryOperator{
@@ -3598,7 +4169,7 @@ func (s *Service) ValidateDDLQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDDL) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionDDL) {
 		return
 	}
 	data, err := s.useCase.ValidateDDLQuery(c.Request.Context(), id, &req)
@@ -3630,7 +4201,7 @@ func (s *Service) ExecuteDDLQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionDDL) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionDDL) {
 		return
 	}
 	data, err := s.useCase.ExecuteDDLQuery(c.Request.Context(), id, &req, dbbiz.QueryOperator{
@@ -3666,7 +4237,7 @@ func (s *Service) ExecuteQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionQuery) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionQuery) {
 		return
 	}
 	if req.UnlimitedRows {
@@ -3708,7 +4279,7 @@ func (s *Service) ExplainQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionQuery) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionQuery) {
 		return
 	}
 	data, err := s.useCase.ExplainQuery(c.Request.Context(), id, &req, dbbiz.QueryOperator{
@@ -3744,7 +4315,7 @@ func (s *Service) ExplainWriteQuery(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionQuery) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionQuery) {
 		return
 	}
 	if !s.allowWriteExplainQuery(c, id) {
@@ -3782,7 +4353,7 @@ func (s *Service) ExportQueryResult(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if !s.ensureInstancePermission(c, id, dbbiz.DatabasePermissionExport) {
+	if !s.ensureDatabasePermission(c, id, req.DatabaseName, dbbiz.DatabasePermissionExport) {
 		return
 	}
 	data, err := s.useCase.ExportQuery(c.Request.Context(), id, &req, dbbiz.QueryOperator{

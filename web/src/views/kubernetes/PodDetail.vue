@@ -1,8 +1,8 @@
 <template>
   <el-dialog
     v-model="dialogVisible"
-    :title="`Pod 详情: ${podData?.metadata?.name || ''}`"
-    width="1200px"
+    :title="`Pod 详情: ${podData?.metadata?.name || podName}`"
+    width="min(1200px, 94vw)"
     :close-on-click-modal="false"
     @close="handleClose"
   >
@@ -11,14 +11,30 @@
       <span>加载中...</span>
     </div>
 
+    <el-alert v-else-if="detailError" :title="detailError" type="error" show-icon :closable="false" />
     <div v-else-if="podData" class="pod-detail-container">
       <!-- 左侧内容 -->
       <div class="content-area">
         <!-- 基本信息 -->
         <div class="info-section">
           <div class="section-header">
-            <span class="section-icon">📋</span>
-            <span class="section-title">基本信息</span>
+            <div class="section-title-group">
+              <span class="section-icon">📋</span>
+              <span class="section-title">基本信息</span>
+            </div>
+            <AIOpsTriggerButton
+              v-if="Number(clusterId) > 0"
+              size="small"
+              label="AI 全链路研判"
+              :highlight="podData.status?.phase !== 'Running' && podData.status?.phase !== 'Succeeded'"
+              :target="{
+                scenario: 'k8s_pod',
+                clusterId: Number(clusterId),
+                namespace: podData.metadata?.namespace || namespace,
+                resourceKind: 'Pod',
+                resourceName: podData.metadata?.name || podName,
+              }"
+            />
           </div>
           <div class="info-grid">
             <div class="info-item">
@@ -343,11 +359,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { Loading } from '@element-plus/icons-vue'
 import axios from 'axios'
 import { formatAge } from '@/utils/format'
+import AIOpsTriggerButton from '@/components/aiops/AIOpsTriggerButton.vue'
 
 interface PodData {
   metadata?: {
@@ -416,6 +432,7 @@ const props = defineProps<{
   clusterId: number | string
   namespace: string
   podName: string
+  uid?: string
 }>()
 
 const emit = defineEmits<{
@@ -428,6 +445,8 @@ const dialogVisible = computed({
 })
 
 const loading = ref(false)
+const detailError = ref('')
+let readGeneration = 0
 const podData = ref<PodData | null>(null)
 const events = ref<Event[]>([])
 const activeTab = ref('containers')
@@ -459,10 +478,10 @@ const getContainerState = (status: any) => {
 }
 
 const getContainerStateType = (state: any) => {
-  if (state.running) return 'success'
-  if (state.terminated?.exitCode === 0) return 'success'
-  if (state.waiting) return 'warning'
-  if (state.terminated) return 'danger'
+  if (state?.running) return 'success'
+  if (state?.terminated?.exitCode === 0) return 'success'
+  if (state?.waiting) return 'warning'
+  if (state?.terminated) return 'danger'
   return 'info'
 }
 
@@ -503,6 +522,7 @@ const getVolumeConfig = (volume: any) => {
 }
 
 const loadPodDetail = async () => {
+  const current = readGeneration, expectedUID = props.uid
   loading.value = true
   try {
     const token = localStorage.getItem('token')
@@ -513,16 +533,20 @@ const loadPodDetail = async () => {
         headers: { Authorization: `Bearer ${token}` }
       }
     )
-    // 后端现在返回标准格式 {code: 0, message: "success", data: pod}
+    if (current !== readGeneration || !props.visible) return
+    if (expectedUID && response.data.data?.metadata?.uid !== expectedUID) throw new Error('资源已删除或重建，请返回来源页面刷新后重试')
     podData.value = response.data.data
   } catch (error: any) {
-    ElMessage.error(error.response?.data?.message || '获取 Pod 详情失败')
+    if (current !== readGeneration || !props.visible) return
+    podData.value = null
+    detailError.value = error.response?.data?.message || error.message || '获取 Pod 详情失败'
   } finally {
-    loading.value = false
+    if (current === readGeneration) loading.value = false
   }
 }
 
 const loadPodEvents = async () => {
+  const current = readGeneration
   try {
     const token = localStorage.getItem('token')
     const response = await axios.get(
@@ -532,7 +556,7 @@ const loadPodEvents = async () => {
         headers: { Authorization: `Bearer ${token}` }
       }
     )
-    events.value = response.data.events || []
+    if (current === readGeneration && props.visible) events.value = response.data.events || []
   } catch (error: any) {
   }
 }
@@ -545,12 +569,15 @@ const handleClose = () => {
 }
 
 // 监听 visible 变化，加载数据
-watch(() => props.visible, (newVal) => {
-  if (newVal) {
+watch(() => [props.visible, props.clusterId, props.namespace, props.podName, props.uid], () => {
+  readGeneration++
+  detailError.value = ''; podData.value = null; events.value = []
+  if (props.visible) {
     loadPodDetail()
     loadPodEvents()
   }
 })
+onBeforeUnmount(() => { readGeneration++ })
 </script>
 
 <style scoped>
@@ -585,10 +612,18 @@ watch(() => props.visible, (newVal) => {
 .section-header {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 12px;
   padding: 16px 0;
   border-bottom: 2px solid #d4af37;
   margin-bottom: 20px;
+}
+
+.section-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
 .section-icon {

@@ -64,6 +64,30 @@ func TestBuildRunnerAgentConfigJSONUsesLocalSecretPlaceholders(t *testing.T) {
 	}
 }
 
+func TestBuildRunnerAgentLifecycleScriptReplacesBusyBinaryAtomically(t *testing.T) {
+	host := &DatabaseRunnerHost{Host: "192.168.1.30", Port: 22}
+	req := &DatabaseRunnerAgentLifecycleRequest{
+		InstallPath:     "/opt/opshub-agent",
+		ServiceName:     "opshub-agent-runner-12",
+		ListenAddr:      "0.0.0.0:19100",
+		IntervalSeconds: 60,
+	}
+	script := buildRunnerAgentLifecycleScript(host, DatabaseRunnerJobTypeAgentInstall, req, "/tmp/opshub-agent", "{}")
+	if strings.Contains(script, `$SUDO cp "$BINARY_SOURCE" "$BINARY_PATH"`) {
+		t.Fatalf("script should not copy directly over a potentially running binary:\n%s", script)
+	}
+	for _, expected := range []string{
+		`BINARY_NEXT="${BINARY_PATH}.new"`,
+		`$SUDO cp "$BINARY_SOURCE" "$BINARY_NEXT"`,
+		`$SUDO chmod 755 "$BINARY_NEXT"`,
+		`$SUDO mv -f "$BINARY_NEXT" "$BINARY_PATH"`,
+	} {
+		if !strings.Contains(script, expected) {
+			t.Fatalf("script missing %q:\n%s", expected, script)
+		}
+	}
+}
+
 func TestApplyRunnerAgentHeartbeat(t *testing.T) {
 	now := time.Date(2026, 4, 29, 2, 0, 0, 0, time.Local)
 	host := &DatabaseRunnerHost{Status: DatabaseRunnerHostStatusPending, LastError: "old"}

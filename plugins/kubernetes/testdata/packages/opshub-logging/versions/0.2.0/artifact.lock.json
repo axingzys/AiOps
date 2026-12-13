@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "opshub-package-artifact-lock/v1",
+  "packageKey": "opshub-logging",
+  "packageVersion": "0.2.0",
+  "chartPath": "chart",
+  "artifactDigestAlgorithm": "sha256-canonical-chart-tree-v1",
+  "artifactDigest": "sha256:2b85b25f3da3680915b4d5afb6b67ccc16ed92b011a5e30898e8af6e8544d7a3",
+  "dependencies": [
+    {
+      "name": "loki",
+      "version": "18.12.1",
+      "repository": "https://grafana-community.github.io/helm-charts",
+      "sha256": "94c28b81733dd5610a42b86bfc114eba8fdd269184175a26e3b4eb467ac1ca06"
+    },
+    {
+      "name": "alloy",
+      "version": "1.12.1",
+      "repository": "https://grafana.github.io/helm-charts",
+      "sha256": "cdd1ec39f99c3c506d5b521156d72236ea143c089f50da6b64398f831734829c"
+    }
+  ],
+  "promotion": {
+    "status": "not-promoted",
+    "promotionInputDigest": "sha256:c2dab6bd73a65465f9d37a34eae54dfe75fa50a71b6ced70617d68f2ac8319c4",
+    "internalOCIArtifactDigest": null,
+    "signatureBundleDigest": null
+  }
+}

@@ -1,4 +1,4 @@
-name: Frontend Typecheck
+name: Kubernetes and Frontend CI
 
 on:
   pull_request:
@@ -7,9 +7,370 @@ on:
       - main
       - dev
 
+concurrency:
+  group: kubernetes-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_VERSION: 0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBECTL_VERSION: 1.35.8
+  KUBECTL_SHA256: 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf
+
 jobs:
-  typecheck:
+
+  plugin-go:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Verify module lock and formatting
+        run: |
+          go mod tidy -diff
+          test -z "$(gofmt -l capability lifecycle operation model/capability_v2_*.go service/capability_*.go service/production_readonly_identity_test.go server/capability_*.go capability_v2_*.go)"
+
+      - name: Vet Kubernetes plugin
+        run: go vet ./...
+
+      - name: Test Kubernetes plugin
+        run: go test -mod=readonly -count=1 ./...
+
+      - name: Test production read-only probe guards without live credentials
+        run: go test -mod=readonly -tags productionreadonly -count=1 ./service -run '^TestProductionReadOnlyProbe'
+
+      - name: Race-test concurrency boundaries
+        run: go test -mod=readonly -race -count=1 ./operation ./lifecycle ./capability ./service ./server
+
+  rbac-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test RBAC mutation guards
+        run: go test -mod=readonly -count=1 ./internal/server/rbac ./internal/service/rbac
+
+      - name: Race-test RBAC mutation guards
+        run: go test -mod=readonly -race -count=1 ./internal/server/rbac ./internal/service/rbac
+
+  kind-readonly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Install checksum-pinned kind and kubectl
+        run: |
+          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
+          curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
+          chmod 0755 /tmp/kind /tmp/kubectl
+
+      - name: Create isolated kind cluster
+        run: /tmp/kind create cluster --config testdata/kind/cluster.yaml --wait 180s
+
+      - name: Install observer RBAC fixture
+        run: /tmp/kubectl apply -f testdata/kind/readonly-rbac.yaml
+
+      - name: Mint isolated observer kubeconfig and identity allowlist
+        shell: bash
+        run: |
+          set -euo pipefail
+          observer_token="$(/tmp/kubectl -n default create token capability-observer --duration=15m)"
+          api_host="$(/tmp/kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.server}')"
+          /tmp/kubectl config view --minify --raw --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/opshub-kind-ca.crt
+          /tmp/kubectl config --kubeconfig=/tmp/opshub-readonly.kubeconfig set-cluster opshub-capability-ci --server="$api_host" --certificate-authority=/tmp/opshub-kind-ca.crt --embed-certs=true
+          /tmp/kubectl config --kubeconfig=/tmp/opshub-readonly.kubeconfig set-credentials capability-observer --token="$observer_token"
+          /tmp/kubectl config --kubeconfig=/tmp/opshub-readonly.kubeconfig set-context kind-opshub-capability-ci --cluster=opshub-capability-ci --user=capability-observer
+          /tmp/kubectl config --kubeconfig=/tmp/opshub-readonly.kubeconfig use-context kind-opshub-capability-ci
+          echo "OPSHUB_READONLY_CLUSTER_UID=$(/tmp/kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')" >> "$GITHUB_ENV"
+          echo "OPSHUB_READONLY_API_HOST=$api_host" >> "$GITHUB_ENV"
+          echo "OPSHUB_READONLY_CA_SHA256=$(sha256sum /tmp/opshub-kind-ca.crt | awk '{print $1}')" >> "$GITHUB_ENV"
+
+      - name: Prove observer uses only get list watch and SAR
+        run: KUBECONFIG=/tmp/opshub-readonly.kubeconfig go test -mod=readonly -tags kindreadonly ./service -run '^TestKind' -count=1 -v | tee /tmp/kind-readonly-test.log
+
+      - name: Capture redacted kind diagnostics
+        if: always()
+        run: |
+          /tmp/kubectl get nodes,namespaces,pods -A -o wide > /tmp/kind-readonly-resources.txt 2>&1 || true
+          /tmp/kubectl get events -A --sort-by=.metadata.creationTimestamp > /tmp/kind-readonly-events.txt 2>&1 || true
+
+      - name: Upload kind-readonly evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-readonly-evidence
+          path: |
+            /tmp/kind-readonly-test.log
+            /tmp/kind-readonly-resources.txt
+            /tmp/kind-readonly-events.txt
+          if-no-files-found: warn
+
+      - name: Delete isolated kind cluster
+        if: always()
+        run: /tmp/kind delete cluster --name opshub-capability-ci
+
+  kind-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Install checksum-pinned kind and kubectl
+        run: |
+          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
+          curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
+          chmod 0755 /tmp/kind /tmp/kubectl
+
+      - name: Create isolated kind cluster
+        run: /tmp/kind create cluster --config testdata/kind/cluster.yaml --wait 180s
+
+      - name: Validate signed one-shot Worker target seal
+        run: KUBECONFIG="$HOME/.kube/config" go test -mod=readonly -tags kind ./operation -run '^TestKindIsolatedWorkerTargetSeal$' -count=1 -v | tee /tmp/kind-worker-target-seal-test.log
+
+      - name: Run deterministic Helm lifecycle
+        run: KUBECONFIG="$HOME/.kube/config" go test -mod=readonly -tags kind ./lifecycle -run '^TestKindHelmLifecycle$' -count=1 -v | tee /tmp/kind-lifecycle-test.log
+
+      - name: Run signed SecretRef materialization boundary
+        run: KUBECONFIG="$HOME/.kube/config" go test -mod=readonly -tags kind ./lifecycle -run '^TestKindIsolatedSecretMaterialization$' -count=1 -v | tee /tmp/kind-secret-materialization-test.log
+
+      - name: Fetch checksum-locked Loki and Alloy charts
+        run: |
+          mkdir -p /tmp/opshub-logging-upstream
+          curl -fsSL --retry 3 -o /tmp/opshub-logging-upstream/loki-18.12.1.tgz https://github.com/grafana-community/helm-charts/releases/download/loki-18.12.1/loki-18.12.1.tgz
+          echo "94c28b81733dd5610a42b86bfc114eba8fdd269184175a26e3b4eb467ac1ca06  /tmp/opshub-logging-upstream/loki-18.12.1.tgz" | sha256sum -c -
+          curl -fsSL --retry 3 -o /tmp/opshub-logging-upstream/alloy-1.12.1.tgz https://github.com/grafana/helm-charts/releases/download/alloy-1.12.1/alloy-1.12.1.tgz
+          echo "cdd1ec39f99c3c506d5b521156d72236ea143c089f50da6b64398f831734829c  /tmp/opshub-logging-upstream/alloy-1.12.1.tgz" | sha256sum -c -
+
+      - name: Run OpsHub Logging product lifecycle and canary query
+        env:
+          # GitHub expression contexts do not expose the runner's HOME shell
+          # variable. Pin the kubeconfig written by kind instead of expanding
+          # an empty expression to /.kube/config.
+          KUBECONFIG: /home/runner/.kube/config
+          OPSHUB_LOGGING_UPSTREAM_CACHE: /tmp/opshub-logging-upstream
+        run: |
+          go test -mod=readonly ./testdata/packages/opshub-logging -count=1 -v | tee /tmp/kind-logging-supply-chain-test.log
+          go test -mod=readonly -tags kind ./lifecycle -run '^TestKindOpsHubLoggingLifecycle$' -count=1 -v | tee /tmp/kind-logging-lifecycle-test.log
+
+      - name: Capture redacted lifecycle diagnostics
+        if: always()
+        run: |
+          /tmp/kubectl get namespaces,pods,pvc,configmaps,deployments,statefulsets,daemonsets -A -o wide > /tmp/kind-lifecycle-resources.txt 2>&1 || true
+          /tmp/kubectl get events -A --sort-by=.metadata.creationTimestamp > /tmp/kind-lifecycle-events.txt 2>&1 || true
+          /tmp/kubectl get secrets -A -l owner=helm -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,STATUS:.metadata.labels.status,VERSION:.metadata.labels.version > /tmp/kind-lifecycle-helm-history.txt 2>&1 || true
+
+      - name: Upload kind lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-lifecycle-evidence
+          path: |
+            /tmp/kind-worker-target-seal-test.log
+            /tmp/kind-lifecycle-test.log
+            /tmp/kind-secret-materialization-test.log
+            /tmp/kind-logging-supply-chain-test.log
+            /tmp/kind-logging-lifecycle-test.log
+            /tmp/kind-lifecycle-resources.txt
+            /tmp/kind-lifecycle-events.txt
+            /tmp/kind-lifecycle-helm-history.txt
+          if-no-files-found: warn
+
+      - name: Delete isolated kind cluster
+        if: always()
+        run: /tmp/kind delete cluster --name opshub-capability-ci
+
+  fault-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql@sha256:e7860b91f55ef0ad252531b9f781e5f371fd12114c6589bfacc5d77588535ed8
+        env:
+          MYSQL_DATABASE: opshub_capability_ci
+          MYSQL_ROOT_PASSWORD: opshub-ci-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping --silent -h 127.0.0.1 -uroot -popshub-ci-root"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Stress leases and recovery holds
+        run: go test -mod=readonly -race -count=10 ./operation -run 'Worker|Lease|Recover|Recovery|Uncertain' | tee /tmp/fault-recovery-test.log
+
+      - name: Stress CRD Secret and Helm phase fault boundaries
+        run: |
+          go test -mod=readonly -race -count=10 ./lifecycle \
+            -run '^(TestHelmLifecycleStopsBetweenCompletedCRDSecretPhasesAndHelm|TestIsolatedCRDPhasePartialOrUnknownWriteRequiresRecovery|TestSecretMaterializerPartialApplyRequiresRecoveryAndZeroizesAll|TestConservativeRecoveryProbe)' \
+            | tee /tmp/fault-recovery-phase-test.log
+
+      - name: Verify capability-v2 migrations and replay on MySQL 8
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v . -run '^TestMySQLIntegrationCapabilityV2' | tee /tmp/capability-migrations-mysql-test.log
+
+      - name: Verify legacy shadow mapping, UTC clock and PR-13 snapshot lock on MySQL 8
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v ./service -run '^(TestCapabilityShadowImportMapsKnownExternalDomainsMySQL|TestMySQLIntegrationLegacy)' | tee /tmp/capability-shadow-import-mysql-test.log
+
+      - name: Verify exceptional ownership and recovery transactions on MySQL 8
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v ./service -run '^TestMySQLExceptionalOperationTransactions$' | tee /tmp/capability-exceptional-transactions-mysql-test.log
+
+      - name: Reject production readiness evidence replayed into another MySQL database
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v ./capability -run '^TestMySQLIntegrationProductionReadiness' | tee /tmp/production-readiness-mysql-test.log
+
+      - name: Verify persistent fencing, process termination, transport loss and recovery on MySQL 8
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v ./operation -run '^TestMySQLIntegration' | tee /tmp/fault-recovery-mysql-test.log
+
+      - name: Verify Traffic snapshot byte integrity and tamper rejection on MySQL 8
+        env:
+          OPSHUB_CAPABILITY_MYSQL_DSN: "root:opshub-ci-root@tcp(127.0.0.1:3306)/opshub_capability_ci?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+        run: go test -mod=readonly -tags mysqlintegration -count=1 -v ./server -run '^TestMySQLIntegrationTrafficGovernanceSnapshot' | tee /tmp/traffic-governance-mysql-test.log
+
+      - name: Upload fault recovery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault-recovery-evidence
+          path: |
+            /tmp/fault-recovery-test.log
+            /tmp/fault-recovery-phase-test.log
+            /tmp/fault-recovery-mysql-test.log
+            /tmp/capability-migrations-mysql-test.log
+            /tmp/capability-shadow-import-mysql-test.log
+            /tmp/capability-exceptional-transactions-mysql-test.log
+            /tmp/production-readiness-mysql-test.log
+            /tmp/traffic-governance-mysql-test.log
+          if-no-files-found: warn
+
+  artifact-store-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Start checksum-pinned disposable MinIO
+        run: |
+          docker run --detach --rm --name opshub-capability-minio-ci \
+            --publish 127.0.0.1:29000:9000 \
+            --env MINIO_ROOT_USER=opshub-ci-access \
+            --env MINIO_ROOT_PASSWORD=opshub-ci-secret-only \
+            minio/minio@sha256:8834ae47a2de3509b83e0e70da9369c24bbbc22de42f2a2eddc530eee88acd1b \
+            server /data
+          timeout 60 bash -c 'until curl -fsS http://127.0.0.1:29000/minio/health/live >/dev/null; do sleep 1; done'
+
+      - name: Verify content-addressed storage and distinct-backend restore
+        env:
+          OPSHUB_ARTIFACT_STORE_ENDPOINT: http://127.0.0.1:29000
+          OPSHUB_ARTIFACT_STORE_ACCESS_KEY: opshub-ci-access
+          OPSHUB_ARTIFACT_STORE_SECRET_KEY: opshub-ci-secret-only
+          OPSHUB_ARTIFACT_STORE_PRIMARY_BUCKET: opshub-capability-primary-ci
+          OPSHUB_ARTIFACT_STORE_RECOVERY_BUCKET: opshub-capability-recovery-ci
+          OPSHUB_ARTIFACT_STORE_PRIMARY_PREFIX: capability/primary-ci
+          OPSHUB_ARTIFACT_STORE_RECOVERY_PREFIX: capability/recovery-ci
+          OPSHUB_ARTIFACT_STORE_EVIDENCE_PATH: /tmp/artifact-store-restore-receipt.json
+        run: go test -mod=readonly -tags artifactstoreintegration -count=1 -v ./capability -run '^TestS3CompatibleArtifactStoreIntegration$' | tee /tmp/artifact-store-restore-test.log
+
+      - name: Stop disposable MinIO
+        if: always()
+        run: docker rm --force opshub-capability-minio-ci >/dev/null 2>&1 || true
+
+      - name: Upload artifact-store restore evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifact-store-restore-evidence
+          path: |
+            /tmp/artifact-store-restore-test.log
+            /tmp/artifact-store-restore-receipt.json
+          if-no-files-found: warn
+
+  frontend-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -27,5 +388,183 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run unit tests with coverage gate
+        run: npm run test:unit:coverage
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: web/node_modules/.cache/opshub-coverage
+          if-no-files-found: ignore
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies from npm lockfile
+        run: npm ci
+
       - name: Run typecheck
         run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Kubernetes storage no-helper regression check
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/check-kubernetes-storage-no-helper.sh
+
+  playwright-mock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies from npm lockfile
+        run: npm ci
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Chromium system dependencies
+        run: npx playwright install-deps chromium
+
+      - name: Install Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+
+      - name: Run mock-first browser gates
+        run: npm run test:e2e:mock
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            web/node_modules/.cache/playwright/report
+            web/node_modules/.cache/playwright/test-results
+          if-no-files-found: ignore
+
+  supply-chain-promotion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: plugins/kubernetes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/kubernetes/go.mod
+          cache-dependency-path: |
+            go.sum
+            plugins/kubernetes/go.sum
+
+      - name: Install distribution- and executable-checksum-pinned verifiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_lock="capability/supply-chain-tools.lock.json"
+          tool_dir="/tmp/opshub-supply-chain-tools"
+          mkdir -p "$tool_dir"
+          for tool_name in helm trivy cosign syft; do
+            tool_url="$(jq -er --arg name "$tool_name" '.tools[] | select(.name == $name) | .url' "$tool_lock")"
+            distribution_sha="$(jq -er --arg name "$tool_name" '.tools[] | select(.name == $name) | .sha256' "$tool_lock")"
+            executable_sha="$(jq -er --arg name "$tool_name" '.tools[] | select(.name == $name) | .executableSha256' "$tool_lock")"
+            download="/tmp/${tool_name}.distribution"
+            curl -fsSL --retry 3 -o "$download" "$tool_url"
+            echo "$distribution_sha  $download" | sha256sum -c -
+            case "$tool_name" in
+              helm)
+                tar -xOzf "$download" linux-amd64/helm > "$tool_dir/$tool_name"
+                ;;
+              trivy|syft)
+                tar -xOzf "$download" "$tool_name" > "$tool_dir/$tool_name"
+                ;;
+              cosign)
+                cp "$download" "$tool_dir/$tool_name"
+                ;;
+            esac
+            echo "$executable_sha  $tool_dir/$tool_name" | sha256sum -c -
+            chmod 0755 "$tool_dir/$tool_name"
+          done
+
+      - name: Fetch immutable logging inputs and provenance trust root
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream_lock="testdata/packages/opshub-logging/upstream.lock.json"
+          cache="/tmp/opshub-logging-upstream"
+          mkdir -p "$cache"
+          while IFS=$'\t' read -r name version artifact_url artifact_sha provenance_url provenance_sha; do
+            archive="$cache/${name}-${version}.tgz"
+            curl -fsSL --retry 3 -o "$archive" "$artifact_url"
+            echo "$artifact_sha  $archive" | sha256sum -c -
+            if [ -n "$provenance_url" ] && [ "$provenance_url" != "-" ]; then
+              curl -fsSL --retry 3 -o "$archive.prov" "$provenance_url"
+              echo "$provenance_sha  $archive.prov" | sha256sum -c -
+            fi
+          done < <(jq -r '.charts[] | [.name, .version, .artifactURL, .sha256, (.provenanceURL // "-"), (.provenanceSha256 // "-")] | @tsv' "$upstream_lock")
+          public_key_url="$(jq -er '.provenanceTrust.publicKeyURL' "$upstream_lock")"
+          public_key_sha="$(jq -er '.provenanceTrust.publicKeySha256' "$upstream_lock")"
+          helm_keyring_sha="$(jq -er '.provenanceTrust.helmKeyringSha256' "$upstream_lock")"
+          curl -fsSL --retry 3 -o /tmp/grafana-community-pubkey.gpg "$public_key_url"
+          echo "$public_key_sha  /tmp/grafana-community-pubkey.gpg" | sha256sum -c -
+          gpg --batch --yes --dearmor --output /tmp/grafana-community-helm-keyring.gpg /tmp/grafana-community-pubkey.gpg
+          echo "$helm_keyring_sha  /tmp/grafana-community-helm-keyring.gpg" | sha256sum -c -
+
+      - name: Prepare vulnerability database with a bounded download
+        run: timeout 600 /tmp/opshub-supply-chain-tools/trivy image --cache-dir /tmp/opshub-trivy-cache --download-db-only
+
+      - name: Verify, scan, promote and sign in isolated local OCI layout
+        env:
+          OPSHUB_SUPPLY_CHAIN_TOOL_DIR: /tmp/opshub-supply-chain-tools
+          OPSHUB_LOGGING_UPSTREAM_CACHE: /tmp/opshub-logging-upstream
+          OPSHUB_LOGGING_PROVENANCE_KEYRING: /tmp/grafana-community-helm-keyring.gpg
+          OPSHUB_TRIVY_CACHE_DIR: /tmp/opshub-trivy-cache
+          OPSHUB_SUPPLY_CHAIN_EVIDENCE_DIR: /tmp/opshub-supply-chain-evidence
+        run: go test -mod=readonly -tags supplychainci ./testdata/packages/opshub-logging -run '^TestLocalCIPromotionEvidence$' -count=1 -v | tee /tmp/supply-chain-promotion-test.log
+
+      - name: Upload local-only supply-chain evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-promotion-local-ci-evidence
+          path: |
+            /tmp/supply-chain-promotion-test.log
+            /tmp/opshub-supply-chain-evidence/opshub-logging-local-promotion-evidence.json
+          if-no-files-found: warn

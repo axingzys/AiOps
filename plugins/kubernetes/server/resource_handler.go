@@ -30,8 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
+	pathpkg "path"
 	"strconv"
 	"strings"
 	"time"
@@ -48,24 +47,27 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	"sigs.k8s.io/yaml"
 
-	"github.com/ydcloud-dy/opshub/plugins/kubernetes/data/models"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/model"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/service"
 )
 
 // ResourceHandler Kubernetes资源处理器
 type ResourceHandler struct {
-	clusterService *service.ClusterService
-	db             *gorm.DB
+	clusterService          *service.ClusterService
+	db                      *gorm.DB
+	storageOperations       *service.ResourceOperationService
+	validateTerminalSession TerminalSessionValidator
 }
 
 // NewResourceHandler 创建资源处理器
@@ -113,6 +115,10 @@ func (h *ResourceHandler) handleGetClientsetError(c *gin.Context, err error) boo
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, service.ErrClusterAccessDenied) {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "权限不足：访问授权已失效"})
+		return true
+	}
 
 	// 检查是否是"用户尚未申请凭据"错误
 	if strings.Contains(err.Error(), "尚未申请") || strings.Contains(err.Error(), "凭据") {
@@ -126,7 +132,9 @@ func (h *ResourceHandler) handleGetClientsetError(c *gin.Context, err error) boo
 }
 
 // NodeInfo 节点信息
-type NodeInfo struct {
+type NodeMetadata struct {
+	UID              string            `json:"uid"`
+	ResourceVersion  string            `json:"resourceVersion"`
 	Name             string            `json:"name"`
 	Status           string            `json:"status"`
 	Roles            string            `json:"roles"`
@@ -140,18 +148,27 @@ type NodeInfo struct {
 	Labels           map[string]string `json:"labels"`
 	Annotations      map[string]string `json:"annotations"`
 	// 新增字段
-	CPUCapacity    string          `json:"cpuCapacity"`    // CPU容量
-	MemoryCapacity string          `json:"memoryCapacity"` // 内存容量
-	CPUUsed        int64           `json:"cpuUsed"`        // CPU使用量（毫核）
-	MemoryUsed     int64           `json:"memoryUsed"`     // 内存使用量（字节）
-	PodCount       int             `json:"podCount"`       // Pod数量
-	PodCapacity    int             `json:"podCapacity"`    // Pod容量
-	Schedulable    bool            `json:"schedulable"`    // 是否可调度
-	TaintCount     int             `json:"taintCount"`     // 污点数量
-	Taints         []TaintInfo     `json:"taints"`         // 污点详情
-	PodCIDR        string          `json:"podCIDR"`        // Pod CIDR
-	ProviderID     string          `json:"providerID"`     // Provider ID
-	Conditions     []NodeCondition `json:"conditions"`     // 节点条件
+	CPUCapacity            string          `json:"cpuCapacity"`    // CPU容量
+	MemoryCapacity         string          `json:"memoryCapacity"` // 内存容量
+	CPUAllocatableMilli    int64           `json:"cpuAllocatableMilli"`
+	MemoryAllocatableBytes int64           `json:"memoryAllocatableBytes"`
+	PodCapacity            int             `json:"podCapacity"` // Pod容量
+	Schedulable            bool            `json:"schedulable"` // 是否可调度
+	TaintCount             int             `json:"taintCount"`  // 污点数量
+	Taints                 []TaintInfo     `json:"taints"`      // 污点详情
+	PodCIDR                string          `json:"podCIDR"`     // Pod CIDR
+	ProviderID             string          `json:"providerID"`  // Provider ID
+	Conditions             []NodeCondition `json:"conditions"`  // 节点条件
+}
+
+type NodeInfo struct {
+	NodeMetadata
+	CPUUsed                int64 `json:"cpuUsed"`
+	MemoryUsed             int64 `json:"memoryUsed"`
+	PodCount               int   `json:"podCount"`
+	CPUMetricsAvailable    bool  `json:"cpuMetricsAvailable"`
+	MemoryMetricsAvailable bool  `json:"memoryMetricsAvailable"`
+	PodCountAvailable      bool  `json:"podCountAvailable"`
 }
 
 // TaintInfo 污点信息
@@ -173,17 +190,24 @@ type NodeCondition struct {
 
 // PodInfo Pod信息
 type PodInfo struct {
-	Name       string          `json:"name"`
-	Namespace  string          `json:"namespace"`
-	Ready      string          `json:"ready"`
-	Status     string          `json:"status"`
-	Phase      string          `json:"phase"`
-	Restarts   int32           `json:"restarts"`
-	Age        string          `json:"age"`
-	IP         string          `json:"ip"`
-	Node       string          `json:"node"`
-	Labels     map[string]string `json:"labels"`
-	Containers []ContainerInfo `json:"containers"`
+	PodResourceAllocation
+	UID                   string            `json:"uid"`
+	OwnerKind             string            `json:"ownerKind"`
+	Workload              *PodWorkload      `json:"workload,omitempty"`
+	HasLocalData          bool              `json:"hasLocalData"`
+	EvictionBlockedReason string            `json:"evictionBlockedReason"`
+	Terminating           bool              `json:"terminating"`
+	Name                  string            `json:"name"`
+	Namespace             string            `json:"namespace"`
+	Ready                 string            `json:"ready"`
+	Status                string            `json:"status"`
+	Phase                 string            `json:"phase"`
+	Restarts              int32             `json:"restarts"`
+	Age                   string            `json:"age"`
+	IP                    string            `json:"ip"`
+	Node                  string            `json:"node"`
+	Labels                map[string]string `json:"labels"`
+	Containers            []ContainerInfo   `json:"containers"`
 }
 
 // ContainerInfo 容器信息
@@ -241,17 +265,21 @@ type JobInfo struct {
 
 // ClusterStats 集群统计信息
 type ClusterStats struct {
-	NodeCount         int     `json:"nodeCount"`
-	WorkloadCount     int     `json:"workloadCount"` // Deployment + DaemonSet + StatefulSet + Job
-	PodCount          int     `json:"podCount"`
-	CPUUsage          float64 `json:"cpuUsage"`          // CPU使用率百分比
-	MemoryUsage       float64 `json:"memoryUsage"`       // 内存使用率百分比
-	CPUCapacity       float64 `json:"cpuCapacity"`       // CPU总核数
-	MemoryCapacity    float64 `json:"memoryCapacity"`    // 内存总容量(字节)
-	CPUAllocatable    float64 `json:"cpuAllocatable"`    // CPU可分配量
-	MemoryAllocatable float64 `json:"memoryAllocatable"` // 内存可分配量(字节)
-	CPUUsed           float64 `json:"cpuUsed"`           // CPU已使用量
-	MemoryUsed        float64 `json:"memoryUsed"`        // 内存已使用量(字节)
+	NodeCount              int     `json:"nodeCount"`
+	WorkloadCount          int     `json:"workloadCount"` // Deployment + DaemonSet + StatefulSet + Job
+	PodCount               int     `json:"podCount"`
+	CPUUsage               float64 `json:"cpuUsage"`          // CPU使用率百分比
+	MemoryUsage            float64 `json:"memoryUsage"`       // 内存使用率百分比
+	CPUCapacity            float64 `json:"cpuCapacity"`       // CPU总核数
+	MemoryCapacity         float64 `json:"memoryCapacity"`    // 内存总容量(字节)
+	CPUAllocatable         float64 `json:"cpuAllocatable"`    // CPU可分配量
+	MemoryAllocatable      float64 `json:"memoryAllocatable"` // 内存可分配量(字节)
+	CPUUsed                float64 `json:"cpuUsed"`           // CPU已使用量
+	MemoryUsed             float64 `json:"memoryUsed"`        // 内存已使用量(字节)
+	CPUMetricsAvailable    bool    `json:"cpuMetricsAvailable"`
+	MemoryMetricsAvailable bool    `json:"memoryMetricsAvailable"`
+	PodCountAvailable      bool    `json:"podCountAvailable"`
+	WorkloadCountAvailable bool    `json:"workloadCountAvailable"`
 }
 
 // ClusterNetworkInfo 集群网络信息
@@ -384,7 +412,7 @@ func (h *ResourceHandler) ListNodes(c *gin.Context) {
 	}
 
 	// 获取metrics clientset
-	metricsClient, err := h.clusterService.GetCachedMetricsClientset(c.Request.Context(), uint(clusterID))
+	metricsClient, err := h.clusterService.GetMetricsClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID)
 	if err != nil {
 		// 继续执行，只是没有metrics数据
 		metricsClient = nil
@@ -404,6 +432,7 @@ func (h *ResourceHandler) ListNodes(c *gin.Context) {
 	// 获取所有Pod以计算每个节点的Pod数量
 	pods, err := clientset.CoreV1().Pods("").List(c.Request.Context(), metav1.ListOptions{})
 	podCountMap := make(map[string]int)
+	podCountAvailable := err == nil
 	if err == nil {
 		for _, pod := range pods.Items {
 			if pod.Spec.NodeName != "" {
@@ -413,125 +442,17 @@ func (h *ResourceHandler) ListNodes(c *gin.Context) {
 	}
 
 	nodeInfos := make([]NodeInfo, 0, len(nodes.Items))
+	metricsCheckedAt := time.Now()
 	for _, node := range nodes.Items {
-		// 确保 labels 不为 nil
-		labels := node.Labels
-		if labels == nil {
-			labels = make(map[string]string)
-		}
-
-		// 确保 annotations 不为 nil
-		annotations := node.Annotations
-		if annotations == nil {
-			annotations = make(map[string]string)
-		}
-
-		// 获取 Pod CIDR
-		podCIDR := ""
-		if len(node.Spec.PodCIDRs) > 0 {
-			podCIDR = node.Spec.PodCIDRs[0]
-		} else if node.Spec.PodCIDR != "" {
-			podCIDR = node.Spec.PodCIDR
-		}
-
 		nodeInfo := NodeInfo{
-			Name:             node.Name,
-			Version:          node.Status.NodeInfo.KubeletVersion,
-			OSImage:          node.Status.NodeInfo.OSImage,
-			KernelVersion:    node.Status.NodeInfo.KernelVersion,
-			ContainerRuntime: node.Status.NodeInfo.ContainerRuntimeVersion,
-			Labels:           labels,
-			Annotations:      annotations,
-			PodCIDR:          podCIDR,
-			ProviderID:       node.Spec.ProviderID,
+			NodeMetadata: nodeMetadata(&node), PodCount: podCountMap[node.Name],
+			PodCountAvailable: podCountAvailable,
 		}
-
-		// 获取节点状态
-		for _, condition := range node.Status.Conditions {
-			if condition.Type == v1.NodeReady {
-				if condition.Status == v1.ConditionTrue {
-					nodeInfo.Status = "Ready"
-				} else {
-					nodeInfo.Status = "NotReady"
-				}
-				break
-			}
-		}
-
-		// 获取IP地址（InternalIP 和 ExternalIP）
-		for _, addr := range node.Status.Addresses {
-			if addr.Type == v1.NodeInternalIP {
-				nodeInfo.InternalIP = addr.Address
-			} else if addr.Type == v1.NodeExternalIP {
-				nodeInfo.ExternalIP = addr.Address
-			}
-		}
-
-		// 计算节点年龄
-		nodeInfo.Age = calculateAge(node.CreationTimestamp.Time)
-
-		// 获取角色（从Label中推断）
-		if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
-			nodeInfo.Roles = "master"
-		} else if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
-			nodeInfo.Roles = "control-plane"
-		} else {
-			nodeInfo.Roles = "worker"
-		}
-
-		// 获取CPU和内存容量
-		cpuCapacity := node.Status.Capacity.Cpu().String()
-		memoryCapacity := node.Status.Capacity.Memory().String()
-		nodeInfo.CPUCapacity = cpuCapacity
-		nodeInfo.MemoryCapacity = memoryCapacity
-
-		// 获取Pod容量（优先使用Allocatable，如果为0则使用Capacity，如果还是0则使用默认值110）
-		podCapacity := node.Status.Allocatable.Pods()
-		podCapacityValue := int(podCapacity.Value())
-		if podCapacityValue == 0 {
-			podCapacity = node.Status.Capacity.Pods()
-			podCapacityValue = int(podCapacity.Value())
-		}
-		// 如果还是0，使用默认值110（Kubernetes默认的Pod数量限制）
-		if podCapacityValue == 0 {
-			podCapacityValue = 110
-		}
-		nodeInfo.PodCapacity = podCapacityValue
-
-		// 获取Pod数量
-		nodeInfo.PodCount = podCountMap[node.Name]
-
-		// 判断是否可调度
-		nodeInfo.Schedulable = !node.Spec.Unschedulable
-
-		// 获取污点数量和详情
-		nodeInfo.TaintCount = len(node.Spec.Taints)
-		nodeInfo.Taints = make([]TaintInfo, 0, len(node.Spec.Taints))
-		for _, taint := range node.Spec.Taints {
-			nodeInfo.Taints = append(nodeInfo.Taints, TaintInfo{
-				Key:    taint.Key,
-				Value:  taint.Value,
-				Effect: string(taint.Effect),
-			})
-		}
-
-		// 填充Conditions
-		nodeInfo.Conditions = make([]NodeCondition, 0, len(node.Status.Conditions))
-		for _, cond := range node.Status.Conditions {
-			nodeInfo.Conditions = append(nodeInfo.Conditions, NodeCondition{
-				Type:               string(cond.Type),
-				Status:             string(cond.Status),
-				LastHeartbeatTime:  cond.LastHeartbeatTime.Format("2006-01-02 15:04:05"),
-				LastTransitionTime: cond.LastTransitionTime.Format("2006-01-02 15:04:05"),
-				Reason:             cond.Reason,
-				Message:            cond.Message,
-			})
-		}
-
 		// 填充CPU和内存使用量
 		if nodeMetrics, ok := nodeMetricsMap[node.Name]; ok {
 			nodeInfo.CPUUsed = nodeMetrics.Usage.Cpu().MilliValue()
 			nodeInfo.MemoryUsed = nodeMetrics.Usage.Memory().Value()
+			nodeInfo.CPUMetricsAvailable, nodeInfo.MemoryMetricsAvailable = nodeMetricAvailability(nodeMetrics, metricsCheckedAt)
 		}
 
 		nodeInfos = append(nodeInfos, nodeInfo)
@@ -542,6 +463,138 @@ func (h *ResourceHandler) ListNodes(c *gin.Context) {
 		"message": "success",
 		"data":    nodeInfos,
 	})
+}
+
+// Keep missing or stale samples distinct from an observed zero. A partially
+// populated sample may still provide one usable resource metric.
+func nodeMetricAvailability(metric *v1beta1.NodeMetrics, now time.Time) (bool, bool) {
+	if metric == nil {
+		return false, false
+	}
+	cpu, memory := monitorMetricsUsage(metric.Usage)
+	status := monitorSampleMetricsStatus(now, metric.Timestamp, metric.Window, cpu, memory)
+	current := status.State == "ready" || status.State == "partial"
+	return current && cpu != nil && *cpu >= 0, current && memory != nil && *memory >= 0
+}
+
+func nodeMetadata(node *v1.Node) NodeMetadata {
+	// 确保 labels 不为 nil
+	labels := node.Labels
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+
+	// 确保 annotations 不为 nil
+	annotations := node.Annotations
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
+
+	// 获取 Pod CIDR
+	podCIDR := ""
+	if len(node.Spec.PodCIDRs) > 0 {
+		podCIDR = node.Spec.PodCIDRs[0]
+	} else if node.Spec.PodCIDR != "" {
+		podCIDR = node.Spec.PodCIDR
+	}
+
+	nodeInfo := NodeMetadata{
+		UID: string(node.UID), ResourceVersion: node.ResourceVersion,
+		Name:             node.Name,
+		Version:          node.Status.NodeInfo.KubeletVersion,
+		OSImage:          node.Status.NodeInfo.OSImage,
+		KernelVersion:    node.Status.NodeInfo.KernelVersion,
+		ContainerRuntime: node.Status.NodeInfo.ContainerRuntimeVersion,
+		Labels:           labels,
+		Annotations:      annotations,
+		PodCIDR:          podCIDR,
+		ProviderID:       node.Spec.ProviderID,
+	}
+
+	// 获取节点状态
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == v1.NodeReady {
+			if condition.Status == v1.ConditionTrue {
+				nodeInfo.Status = "Ready"
+			} else {
+				nodeInfo.Status = "NotReady"
+			}
+			break
+		}
+	}
+
+	// 获取IP地址（InternalIP 和 ExternalIP）
+	for _, addr := range node.Status.Addresses {
+		if addr.Type == v1.NodeInternalIP {
+			nodeInfo.InternalIP = addr.Address
+		} else if addr.Type == v1.NodeExternalIP {
+			nodeInfo.ExternalIP = addr.Address
+		}
+	}
+
+	// 计算节点年龄
+	nodeInfo.Age = calculateAge(node.CreationTimestamp.Time)
+
+	// 获取角色（从Label中推断）
+	if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
+		nodeInfo.Roles = "master"
+	} else if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
+		nodeInfo.Roles = "control-plane"
+	} else if role := strings.ToLower(strings.TrimSpace(node.Labels["kubernetes.io/role"])); role == "master" || role == "control-plane" {
+		nodeInfo.Roles = role
+	} else {
+		nodeInfo.Roles = "worker"
+	}
+
+	// 获取CPU和内存容量
+	cpuCapacity := node.Status.Capacity.Cpu().String()
+	memoryCapacity := node.Status.Capacity.Memory().String()
+	nodeInfo.CPUCapacity = cpuCapacity
+	nodeInfo.MemoryCapacity = memoryCapacity
+	nodeInfo.CPUAllocatableMilli = node.Status.Allocatable.Cpu().MilliValue()
+	nodeInfo.MemoryAllocatableBytes = node.Status.Allocatable.Memory().Value()
+
+	// 获取Pod容量（优先使用Allocatable，如果为0则使用Capacity，如果还是0则使用默认值110）
+	podCapacity := node.Status.Allocatable.Pods()
+	podCapacityValue := int(podCapacity.Value())
+	if podCapacityValue == 0 {
+		podCapacity = node.Status.Capacity.Pods()
+		podCapacityValue = int(podCapacity.Value())
+	}
+	// 如果还是0，使用默认值110（Kubernetes默认的Pod数量限制）
+	if podCapacityValue == 0 {
+		podCapacityValue = 110
+	}
+	nodeInfo.PodCapacity = podCapacityValue
+
+	// 判断是否可调度
+	nodeInfo.Schedulable = !node.Spec.Unschedulable
+
+	// 获取污点数量和详情
+	nodeInfo.TaintCount = len(node.Spec.Taints)
+	nodeInfo.Taints = make([]TaintInfo, 0, len(node.Spec.Taints))
+	for _, taint := range node.Spec.Taints {
+		nodeInfo.Taints = append(nodeInfo.Taints, TaintInfo{
+			Key:    taint.Key,
+			Value:  taint.Value,
+			Effect: string(taint.Effect),
+		})
+	}
+
+	// 填充Conditions
+	nodeInfo.Conditions = make([]NodeCondition, 0, len(node.Status.Conditions))
+	for _, cond := range node.Status.Conditions {
+		nodeInfo.Conditions = append(nodeInfo.Conditions, NodeCondition{
+			Type:               string(cond.Type),
+			Status:             string(cond.Status),
+			LastHeartbeatTime:  cond.LastHeartbeatTime.Format("2006-01-02 15:04:05"),
+			LastTransitionTime: cond.LastTransitionTime.Format("2006-01-02 15:04:05"),
+			Reason:             cond.Reason,
+			Message:            cond.Message,
+		})
+	}
+
+	return nodeInfo
 }
 
 // GetNodeMetrics 获取节点指标
@@ -586,7 +639,7 @@ func (h *ResourceHandler) GetNodeMetrics(c *gin.Context) {
 	}
 
 	// 获取 metrics clientset
-	metricsClient, err := h.clusterService.GetCachedMetricsClientset(c.Request.Context(), uint(clusterID))
+	metricsClient, err := h.clusterService.GetMetricsClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
@@ -768,12 +821,18 @@ func (h *ResourceHandler) ListPods(c *gin.Context) {
 	podInfos := make([]PodInfo, 0, len(pods.Items))
 	for _, pod := range pods.Items {
 		podInfo := PodInfo{
-			Name:      pod.Name,
-			Namespace: pod.Namespace,
-			Labels:    pod.Labels,
-			Age:       calculateAge(pod.CreationTimestamp.Time),
-			IP:        pod.Status.PodIP,
-			Node:      pod.Spec.NodeName,
+			PodResourceAllocation: podResourceAllocation(&pod),
+			UID:                   string(pod.UID),
+			OwnerKind:             podControllerKind(&pod),
+			HasLocalData:          podHasLocalData(&pod),
+			EvictionBlockedReason: podEvictionBlockedReason(&pod),
+			Terminating:           pod.DeletionTimestamp != nil,
+			Name:                  pod.Name,
+			Namespace:             pod.Namespace,
+			Labels:                pod.Labels,
+			Age:                   calculateAge(pod.CreationTimestamp.Time),
+			IP:                    pod.Status.PodIP,
+			Node:                  pod.Spec.NodeName,
 		}
 
 		// 计算Ready状态
@@ -933,7 +992,7 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 	}
 
 	// 获取 metrics clientset
-	metricsClient, err := h.clusterService.GetCachedMetricsClientset(c.Request.Context(), uint(clusterID))
+	metricsClient, err := h.clusterService.GetMetricsClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
@@ -986,9 +1045,25 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 		return
 	}
 
-	// 计算实际使用的CPU和内存
+	// Only current nodes contribute to the total. Incomplete metrics must not be
+	// presented as complete cluster usage, while real zero samples remain valid.
+	nodeMetricsMap := make(map[string]*v1beta1.NodeMetrics, len(nodeMetrics.Items))
+	for i := range nodeMetrics.Items {
+		nodeMetric := &nodeMetrics.Items[i]
+		nodeMetricsMap[nodeMetric.Name] = nodeMetric
+	}
+	stats.CPUMetricsAvailable = len(nodes.Items) > 0 && totalCPUAllocatable > 0
+	stats.MemoryMetricsAvailable = len(nodes.Items) > 0 && totalMemoryAllocatable > 0
+	metricsCheckedAt := time.Now()
 	var totalCPUUsed, totalMemoryUsed float64
-	for _, nodeMetric := range nodeMetrics.Items {
+	for _, node := range nodes.Items {
+		nodeMetric := nodeMetricsMap[node.Name]
+		cpuAvailable, memoryAvailable := nodeMetricAvailability(nodeMetric, metricsCheckedAt)
+		stats.CPUMetricsAvailable = stats.CPUMetricsAvailable && cpuAvailable && node.Status.Allocatable.Cpu().Sign() > 0
+		stats.MemoryMetricsAvailable = stats.MemoryMetricsAvailable && memoryAvailable && node.Status.Allocatable.Memory().Sign() > 0
+		if nodeMetric == nil {
+			continue
+		}
 		cpuUsed := nodeMetric.Usage.Cpu().AsApproximateFloat64()
 		memoryUsed := float64(nodeMetric.Usage.Memory().Value())
 		totalCPUUsed += cpuUsed
@@ -1009,12 +1084,14 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 
 	// 获取Pod数量
 	pods, err := clientset.CoreV1().Pods("").List(c.Request.Context(), metav1.ListOptions{})
+	stats.PodCountAvailable = err == nil
 	if err == nil {
 		stats.PodCount = len(pods.Items)
 	}
 
 	// 获取Deployment数量
 	deployments, err := clientset.AppsV1().Deployments("").List(c.Request.Context(), metav1.ListOptions{})
+	stats.WorkloadCountAvailable = err == nil
 	deploymentCount := 0
 	if err == nil {
 		deploymentCount = len(deployments.Items)
@@ -1022,6 +1099,7 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 
 	// 获取DaemonSet数量
 	daemonsets, err := clientset.AppsV1().DaemonSets("").List(c.Request.Context(), metav1.ListOptions{})
+	stats.WorkloadCountAvailable = stats.WorkloadCountAvailable && err == nil
 	daemonsetCount := 0
 	if err == nil {
 		daemonsetCount = len(daemonsets.Items)
@@ -1029,6 +1107,7 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 
 	// 获取StatefulSet数量
 	statefulsets, err := clientset.AppsV1().StatefulSets("").List(c.Request.Context(), metav1.ListOptions{})
+	stats.WorkloadCountAvailable = stats.WorkloadCountAvailable && err == nil
 	statefulsetCount := 0
 	if err == nil {
 		statefulsetCount = len(statefulsets.Items)
@@ -1036,6 +1115,7 @@ func (h *ResourceHandler) GetClusterStats(c *gin.Context) {
 
 	// 获取Job数量
 	jobs, err := clientset.BatchV1().Jobs("").List(c.Request.Context(), metav1.ListOptions{})
+	stats.WorkloadCountAvailable = stats.WorkloadCountAvailable && err == nil
 	jobCount := 0
 	if err == nil {
 		jobCount = len(jobs.Items)
@@ -2101,6 +2181,7 @@ func (h *ResourceHandler) UpdateNodeYAML(c *gin.Context) {
 // DrainNodeRequest 排空节点请求
 type DrainNodeRequest struct {
 	ClusterID int `json:"clusterId" binding:"required"`
+	NodeDrainOptions
 }
 
 // DrainNode 排空节点
@@ -2117,107 +2198,12 @@ type DrainNodeRequest struct {
 // @Failure 500 {object} map[string]interface{} "服务器错误"
 // @Router /plugins/kubernetes/resources/nodes/{nodeName}/drain [post]
 func (h *ResourceHandler) DrainNode(c *gin.Context) {
-	nodeName := c.Param("nodeName")
-	if nodeName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "节点名称不能为空",
-		})
-		return
-	}
-
 	var req DrainNodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "请求参数错误: " + err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "请求参数错误: " + err.Error()})
 		return
 	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID.(uint))
-	if err != nil {
-		if h.handleGetClientsetError(c, err) {
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群客户端失败: " + err.Error(),
-		})
-		return
-	}
-
-	fmt.Printf("🔍 DEBUG [DrainNode]: Starting drain for node %s\n", nodeName)
-
-	// 获取节点上的所有Pod
-	pods, err := clientset.CoreV1().Pods("").List(c.Request.Context(), metav1.ListOptions{})
-	if err != nil {
-		fmt.Printf("❌ DEBUG [DrainNode]: List pods failed: %v\n", err)
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取Pod列表失败: " + err.Error(),
-		})
-		return
-	}
-
-	// 驱逐该节点上的所有Pod（除了DaemonSet的Pod）
-	evictedCount := 0
-	for _, pod := range pods.Items {
-		if pod.Spec.NodeName != nodeName {
-			continue
-		}
-
-		// 跳过DaemonSet管理的Pod
-		if pod.OwnerReferences != nil {
-			isDaemonSet := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Kind == "DaemonSet" {
-					isDaemonSet = true
-					break
-				}
-			}
-			if isDaemonSet {
-				fmt.Printf("⏭️  DEBUG [DrainNode]: Skipping DaemonSet pod %s\n", pod.Name)
-				continue
-			}
-		}
-
-		// 驱逐Pod
-		err = clientset.CoreV1().Pods(pod.Namespace).EvictV1(context.Background(), &policyv1.Eviction{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      pod.Name,
-				Namespace: pod.Namespace,
-			},
-		})
-		if err != nil {
-			fmt.Printf("⚠️  DEBUG [DrainNode]: Failed to evict pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
-			// 继续驱逐其他Pod，不中断
-			continue
-		}
-		evictedCount++
-		fmt.Printf("✅ DEBUG [DrainNode]: Evicted pod %s/%s\n", pod.Namespace, pod.Name)
-	}
-
-	fmt.Printf("✅ DEBUG [DrainNode]: Drain completed for node %s, evicted %d pods\n", nodeName, evictedCount)
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "节点排空成功",
-		"data": gin.H{
-			"evictedPods": evictedCount,
-		},
-	})
+	h.handleNodeDrains(c, req.ClusterID, []string{c.Param("nodeName")}, req.NodeDrainOptions, false)
 }
 
 // CordonNodeRequest 设为不可调度请求
@@ -2468,147 +2454,42 @@ type BatchNodesRequest struct {
 
 // BatchNodeLabelsRequest 批量节点标签操作请求
 type BatchNodeLabelsRequest struct {
-	ClusterID int                    `json:"clusterId" binding:"required"`
-	NodeNames []string              `json:"nodeNames" binding:"required"`
-	Labels    map[string]string     `json:"labels" binding:"required"`
-	Operation string                `json:"operation" binding:"required"` // add, remove, replace
+	ClusterID int               `json:"clusterId" binding:"required"`
+	NodeNames []string          `json:"nodeNames" binding:"required"`
+	Labels    map[string]string `json:"labels" binding:"required"`
+	Operation string            `json:"operation" binding:"required"` // add, remove, replace
 }
 
 // BatchNodeTaintsRequest 批量节点污点操作请求
 type BatchNodeTaintsRequest struct {
-	ClusterID int                    `json:"clusterId" binding:"required"`
-	NodeNames []string              `json:"nodeNames" binding:"required"`
-	Taints    []TaintInfo           `json:"taints" binding:"required"`
-	Operation string                `json:"operation" binding:"required"` // add, remove
+	ClusterID int         `json:"clusterId" binding:"required"`
+	NodeNames []string    `json:"nodeNames" binding:"required"`
+	Taints    []TaintInfo `json:"taints" binding:"required"`
+	Operation string      `json:"operation" binding:"required"` // add, remove
 }
 
 // BatchDrainNodesRequest 批量排空节点请求
 type BatchDrainNodesRequest struct {
-	ClusterID            int      `json:"clusterId" binding:"required"`
-	NodeNames            []string `json:"nodeNames" binding:"required"`
-	Force                bool     `json:"force"`
-	IgnoreDaemonsets     bool     `json:"ignoreDaemonsets"`
-	DeleteLocalData      bool     `json:"deleteLocalData"`
-	GracePeriodSeconds   int      `json:"gracePeriodSeconds"`
-	Timeout              int      `json:"timeout"`
+	ClusterID int      `json:"clusterId" binding:"required"`
+	NodeNames []string `json:"nodeNames" binding:"required"`
+	NodeDrainOptions
 }
 
 // BatchOperationResult 批量操作结果
 type BatchOperationResult struct {
-	NodeName  string `json:"nodeName"`
-	Success   bool   `json:"success"`
-	Message   string `json:"message"`
+	NodeName string `json:"nodeName"`
+	Success  bool   `json:"success"`
+	Message  string `json:"message"`
 }
 
 // BatchDrainNodes 批量排空节点
 func (h *ResourceHandler) BatchDrainNodes(c *gin.Context) {
 	var req BatchDrainNodesRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "请求参数错误: " + err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "请求参数错误: " + err.Error()})
 		return
 	}
-
-	if len(req.NodeNames) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "节点名称列表不能为空",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID.(uint))
-	if err != nil {
-		if h.handleGetClientsetError(c, err) {
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群客户端失败: " + err.Error(),
-		})
-		return
-	}
-
-	results := make([]BatchOperationResult, 0, len(req.NodeNames))
-
-	for _, nodeName := range req.NodeNames {
-		// 获取节点上的Pod列表
-		pods, err := clientset.CoreV1().Pods("").List(c.Request.Context(), metav1.ListOptions{
-			FieldSelector: fmt.Sprintf("spec.nodeName=%s", nodeName),
-		})
-		if err != nil {
-			results = append(results, BatchOperationResult{
-				NodeName: nodeName,
-				Success:  false,
-				Message:  "获取Pod列表失败: " + err.Error(),
-			})
-			continue
-		}
-
-		// 删除Pod
-		failedPods := []string{}
-		for _, pod := range pods.Items {
-			// 跳过 DaemonSet 管理的 Pod（除非强制删除）
-			if !req.Force && isPodOwnedByDaemonSet(&pod) {
-				continue
-			}
-
-			// 跳过本地存储的 Pod（除非强制删除）
-			if !req.DeleteLocalData && hasLocalStorage(&pod) {
-				continue
-			}
-
-			// 设置删除宽限期
-			gracePeriod := int64(req.GracePeriodSeconds)
-			if req.GracePeriodSeconds <= 0 {
-				gracePeriod = 30 // 默认30秒
-			}
-
-			deleteOptions := metav1.DeleteOptions{
-				GracePeriodSeconds: &gracePeriod,
-			}
-
-			err := clientset.CoreV1().Pods(pod.Namespace).Delete(c.Request.Context(), pod.Name, deleteOptions)
-			if err != nil {
-				failedPods = append(failedPods, fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
-			}
-		}
-
-		if len(failedPods) > 0 {
-			results = append(results, BatchOperationResult{
-				NodeName: nodeName,
-				Success:  false,
-				Message:  fmt.Sprintf("部分Pod删除失败: %v", failedPods),
-			})
-		} else {
-			results = append(results, BatchOperationResult{
-				NodeName: nodeName,
-				Success:  true,
-				Message:  "排空成功",
-			})
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "批量排空操作完成",
-		"data": gin.H{
-			"results": results,
-		},
-	})
+	h.handleNodeDrains(c, req.ClusterID, req.NodeNames, req.NodeDrainOptions, true)
 }
 
 // BatchCordonNodes 批量设为不可调度
@@ -3190,249 +3071,13 @@ func cleanNodeForYAML(node *v1.Node) map[string]interface{} {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
+	Subprotocols:    []string{"opshub-terminal-v1"},
 	CheckOrigin: func(r *http.Request) bool {
-		return true // 允许所有来源，生产环境应该更严格
-	},
-}
-
-// NodeShell WebSocket 处理器 - 使用 debug pod 方式
-func (h *ResourceHandler) NodeShellWebSocket(c *gin.Context) {
-	nodeName := c.Param("nodeName")
-	if nodeName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "节点名称不能为空",
-		})
-		return
-	}
-
-	clusterIDStr := c.Query("clusterId")
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 升级到 WebSocket 连接
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
-	fmt.Printf("🐚 WebSocket shell connected to node %s, clusterID=%d\n", nodeName, clusterID)
-
-	// 获取 clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID.(uint))
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("获取集群客户端失败: "+err.Error()+"\r\n"))
-		return
-	}
-
-	// 获取 REST config
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID.(uint))
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("获取集群配置失败: "+err.Error()+"\r\n"))
-		return
-	}
-
-	// 创建临时 debug pod
-	debugPodName := fmt.Sprintf("debug-%s-%d", nodeName, time.Now().Unix())
-	debugNamespace := "default"
-
-	conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("正在创建临时 debug pod: %s...\r\n", debugPodName)))
-
-	// 定义 debug pod（使用 node profile 共享节点命名空间）
-	debugPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      debugPodName,
-			Namespace: debugNamespace,
-			Labels: map[string]string{
-				"app":        "opshub-debug",
-				"node":       nodeName,
-				"created-by": "opshub",
-			},
-		},
-		Spec: v1.PodSpec{
-			// 使用节点亲和性确保调度到目标节点
-			NodeName: nodeName,
-			// 使用 hostPID 和 hostNetwork 共享节点的进程和网络命名空间
-			HostPID:       true,
-			HostNetwork:   true,
-			RestartPolicy: v1.RestartPolicyNever,
-			// 容器配置
-			Containers: []v1.Container{
-				{
-					Name:    "debug",
-					Image:   "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/nicolaka/netshoot:latest",
-					Command: []string{"/bin/bash"},
-					Args:    []string{"-c", "sleep 3600"}, // 保持运行
-					Stdin:   true,
-					TTY:     true,
-					// 安全上下文
-					SecurityContext: &v1.SecurityContext{
-						Privileged: func() *bool { b := true; return &b }(),
-					},
-				},
-			},
-			//容忍所有污点，确保可以调度到任何节点
-			Tolerations: []v1.Toleration{
-				{
-					Operator: v1.TolerationOpExists,
-				},
-			},
-		},
-	}
-
-	// 创建 debug pod
-	createdPod, err := clientset.CoreV1().Pods(debugNamespace).Create(c.Request.Context(), debugPod, metav1.CreateOptions{})
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("创建 debug pod 失败: "+err.Error()+"\r\n"))
-		return
-	}
-
-	fmt.Printf("🐚 Created debug pod: %s/%s\n", debugNamespace, createdPod.Name)
-	conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("Debug pod 创建成功，等待启动...\r\n")))
-
-	// 等待 pod 启动（最多等待30秒）
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-	defer cancel()
-
-	err = h.waitForPodReady(ctx, clientset, debugNamespace, debugPodName, conn)
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("等待 debug pod 启动失败: "+err.Error()+"\r\n"))
-		// 清理 pod
-		clientset.CoreV1().Pods(debugNamespace).Delete(ctx, debugPodName, metav1.DeleteOptions{})
-		return
-	}
-
-	conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("已连接到节点 %s\r\n\r\n", nodeName)))
-
-	// 确保在连接关闭时清理 pod
-	defer func() {
-		fmt.Printf("🐚 Cleaning up debug pod: %s/%s\n", debugNamespace, debugPodName)
-		clientset.CoreV1().Pods(debugNamespace).Delete(context.Background(), debugPodName, metav1.DeleteOptions{})
-	}()
-
-	// 构造 exec URL
-	serverURL, err := url.Parse(restConfig.Host)
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("解析集群 URL 失败: "+err.Error()+"\r\n"))
-		return
-	}
-
-	// 构造 query 参数
-	query := url.Values{}
-	query.Set("container", "debug")
-	query.Set("stdin", "true")
-	query.Set("stdout", "true")
-	query.Set("stderr", "true")
-	query.Set("tty", "true")
-
-	// 使用 nsenter 进入节点根命名空间
-	query.Add("command", "/bin/bash")
-	query.Add("command", "-c")
-	query.Add("command", "nsenter -t 1 -m -u -i -n -p -- /bin/bash || /bin/bash")
-
-	execURL := &url.URL{
-		Scheme:   serverURL.Scheme,
-		Host:     serverURL.Host,
-		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", debugNamespace, debugPodName),
-		RawQuery: query.Encode(),
-	}
-
-	fmt.Printf("🐚 Exec URL: %s\n", execURL.String())
-
-	// 创建 SPDY executor
-	executor, err := remotecommand.NewSPDYExecutor(restConfig, "POST", execURL)
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("创建 executor 失败: "+err.Error()+"\r\n"))
-		return
-	}
-
-	// 创建 WebSocket 读写器
-	wsReader := &WebSocketReader{
-		conn: conn,
-		data: make(chan []byte, 256),
-	}
-	wsWriter := &WebSocketWriter{conn: conn}
-
-	// 处理 WebSocket 消息
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			_, data, err := conn.ReadMessage()
-			if err != nil {
-				fmt.Printf("🐚 WebSocket read error: %v\n", err)
-				return
-			}
-			wsReader.data <- data
+		if strings.TrimSpace(r.Header.Get("Origin")) == "" {
+			return true
 		}
-	}()
-
-	// 发送初始消息
-	conn.WriteMessage(websocket.TextMessage, []byte("连接成功，正在初始化 shell...\r\n"))
-
-	// 启动 exec 会话，使用 chroot 或 nsenter 进入节点 shell
-	// 注意：这里需要容器有足够权限（特权容器），通常使用 kube-system 的 Pod
-	streamOptions := remotecommand.StreamOptions{
-		Stdin:  wsReader,
-		Stdout: wsWriter,
-		Stderr: wsWriter,
-		Tty:    true,
-	}
-
-	// 执行远程命令（命令已在 URL query 参数中指定）
-	err = executor.Stream(streamOptions)
-	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("Shell 执行失败: "+err.Error()+"\r\n"))
-		fmt.Printf("🐚 Shell execution error: %v\n", err)
-	}
-
-	<-done
-	fmt.Printf("🐚 WebSocket shell disconnected from node %s\n", nodeName)
-}
-
-// WebSocketReader 实现 io.Reader 接口
-type WebSocketReader struct {
-	conn *websocket.Conn
-	data chan []byte
-}
-
-func (r *WebSocketReader) Read(p []byte) (int, error) {
-	data, ok := <-r.data
-	if !ok {
-		return 0, io.EOF
-	}
-	n := copy(p, data)
-	return n, nil
-}
-
-// WebSocketWriter 实现 io.Writer 接口
-type WebSocketWriter struct {
-	conn *websocket.Conn
-}
-
-func (w *WebSocketWriter) Write(p []byte) (int, error) {
-	err := w.conn.WriteMessage(websocket.TextMessage, p)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
+		return debugTerminalOriginAllowed(r)
+	},
 }
 
 // waitForPodReady 等待 Pod 准备就绪
@@ -3467,436 +3112,6 @@ func (h *ResourceHandler) waitForPodReady(ctx context.Context, clientset *kubern
 		}
 	continueWait:
 	}
-}
-
-// GetCloudTTYStatus 检查 CloudTTY 是否已安装
-func (h *ResourceHandler) GetCloudTTYStatus(c *gin.Context) {
-	clusterIDStr := c.Query("clusterId")
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取 clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID.(uint))
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    gin.H{"installed": false},
-			"message": "获取集群客户端失败",
-		})
-		return
-	}
-
-	// 检查 CloudTTY deployment 是否存在
-	// 尝试多个可能的deployment名称
-	deployments := []string{
-		"cloudtty-operator-controller-manager",
-		"cloudtty-controller-manager",
-	}
-	installed := false
-	for _, deployName := range deployments {
-		_, err = clientset.AppsV1().Deployments("cloudtty-system").Get(c.Request.Context(), deployName, metav1.GetOptions{})
-		if err == nil {
-			installed = true
-			fmt.Printf("✅ [GetCloudTTYStatus] CloudTTY 已安装，找到 Deployment: %s\n", deployName)
-			break
-		}
-	}
-
-	if !installed {
-		fmt.Printf("❌ [GetCloudTTYStatus] CloudTTY 未安装，尝试的 Deployment: %v\n", deployments)
-		c.JSON(http.StatusOK, gin.H{
-			"code": 0,
-			"data": gin.H{"installed": false},
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"data": gin.H{"installed": true},
-	})
-}
-
-// DeployCloudTTY 部署 CloudTTY
-func (h *ResourceHandler) DeployCloudTTY(c *gin.Context) {
-	var req struct {
-		ClusterID int `json:"clusterId" binding:"required"`
-	}
-
-	if err := c.BindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "参数错误",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取 clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID.(uint))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群客户端失败",
-		})
-		return
-	}
-
-	// 创建 cloudtty-system 命名空间
-	ns := &v1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "cloudtty-system",
-			Labels: map[string]string{
-				"name": "cloudtty-system",
-			},
-		},
-	}
-
-	_, err = clientset.CoreV1().Namespaces().Create(c.Request.Context(), ns, metav1.CreateOptions{})
-	if err != nil && !strings.Contains(err.Error(), "already exists") {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "创建命名空间失败: " + err.Error(),
-		})
-		return
-	}
-
-	// CloudTTY CRD 定义（如果需要）
-	// 注意：实际部署 CloudTTY 需要使用 kubectl apply 或者 helm
-	// 这里提供一个简化版本，实际应该使用 CloudTTY 官方安装方式
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "CloudTTY 部署功能需要使用官方 helm chart 或 kubectl manifest",
-		"data": gin.H{
-			"note": "请使用以下命令部署 CloudTTY:",
-			"commands": []string{
-				"helm repo add cloudtty https://cloudtty.github.io/cloudtty",
-				"helm repo update",
-				"helm install cloudtty cloudtty/cloudtty -n cloudtty-system --create-namespace",
-			},
-		},
-	})
-}
-
-// GetCloudTTYService 获取 CloudTTY 服务信息
-func (h *ResourceHandler) GetCloudTTYService(c *gin.Context) {
-	clusterIDStr := c.Query("clusterId")
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取 clientset（用于获取节点信息）
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID.(uint))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群客户端失败",
-		})
-		return
-	}
-
-	// 获取集群的 kubeconfig 用于 kubectl 命令
-	kubeConfig, err := h.clusterService.GetClusterKubeConfig(c.Request.Context(), uint(clusterID))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群 kubeconfig 失败",
-		})
-		return
-	}
-
-	// 将 kubeconfig 写入临时文件
-	tmpFile, err := os.CreateTemp("", "kubeconfig-*.yaml")
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "创建临时文件失败",
-		})
-		return
-	}
-	defer os.Remove(tmpFile.Name())
-	defer tmpFile.Close()
-
-	if _, err := tmpFile.WriteString(kubeConfig); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "写入 kubeconfig 失败",
-		})
-		return
-	}
-
-	// 使用 kubectl 获取 cloudshell CR
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "kubectl", "get", "cloudshell", "-n", "cloudtty-system", "-o", "json")
-	cmd.Env = append(os.Environ(), "KUBECONFIG="+tmpFile.Name())
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": fmt.Sprintf("CloudTTY cloudshell未找到: %v, output: %s", err, string(output)),
-		})
-		return
-	}
-
-	// 解析 JSON 输出
-	var result struct {
-		Items []struct {
-			Metadata struct {
-				Name string `json:"name"`
-			} `json:"metadata"`
-			Status struct {
-				AccessURL string `json:"accessURL"`
-				Phase     string `json:"phase"`
-			} `json:"status"`
-		} `json:"items"`
-	}
-
-	if err := json.Unmarshal(output, &result); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": fmt.Sprintf("解析 cloudshell 数据失败: %v", err),
-		})
-		return
-	}
-
-	if len(result.Items) == 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": "CloudTTY cloudshell 实例未找到",
-		})
-		return
-	}
-
-	// 获取第一个 cloudshell 实例
-	cloudshell := result.Items[0]
-
-	// 检查 cloudshell 状态是否就绪（Ready 或 Complete 都表示可用）
-	if cloudshell.Status.Phase != "Ready" && cloudshell.Status.Phase != "Complete" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": fmt.Sprintf("CloudTTY cloudshell 状态未就绪: %s", cloudshell.Status.Phase),
-		})
-		return
-	}
-
-	if cloudshell.Status.AccessURL == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": "CloudTTY cloudshell AccessURL 为空",
-		})
-		return
-	}
-
-	// 解析 AccessURL 提取端口号（格式: "IP:PORT"）
-	// 注意：IP 可能是 Service ClusterIP，我们需要使用节点 IP
-	accessURL := cloudshell.Status.AccessURL
-	parts := strings.Split(accessURL, ":")
-	if len(parts) != 2 {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": fmt.Sprintf("CloudTTY AccessURL 格式错误: %s", accessURL),
-		})
-		return
-	}
-
-	nodePort := parts[1]
-
-	// 获取集群节点列表，选择一个节点的 IP
-	nodes, err := clientset.CoreV1().Nodes().List(c.Request.Context(), metav1.ListOptions{})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取节点列表失败",
-		})
-		return
-	}
-
-	if len(nodes.Items) == 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    nil,
-			"message": "集群中没有可用节点",
-		})
-		return
-	}
-
-	// 获取第一个节点的 IP（优先使用 InternalIP）
-	var nodeIP string
-	for _, addr := range nodes.Items[0].Status.Addresses {
-		if addr.Type == v1.NodeInternalIP {
-			nodeIP = addr.Address
-			break
-		}
-	}
-
-	if nodeIP == "" {
-		// 如果没有 InternalIP，使用第一个地址
-		nodeIP = nodes.Items[0].Status.Addresses[0].Address
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"data": gin.H{
-			"nodeIP":    nodeIP,
-			"port":      nodePort,
-			"type":      "NodePort",
-			"path":      "/",
-			"installed": true,
-			"ready":     true,
-		},
-	})
-}
-
-// CreateCloudTTYService 创建 CloudTTY Service
-func (h *ResourceHandler) CreateCloudTTYService(c *gin.Context) {
-	var req struct {
-		ClusterID int `json:"clusterId" binding:"required"`
-	}
-
-	if err := c.BindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "参数错误",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 获取 clientset
-	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID.(uint))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取集群客户端失败",
-		})
-		return
-	}
-
-	// 获取一个节点IP
-	nodes, err := clientset.CoreV1().Nodes().List(c.Request.Context(), metav1.ListOptions{})
-	if err != nil || len(nodes.Items) == 0 {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取节点列表失败",
-		})
-		return
-	}
-	nodeIP := nodes.Items[0].Status.Addresses[0].Address
-
-	// 创建CloudTTY Service
-	svc := &v1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "cloudtty",
-			Namespace: "cloudtty-system",
-			Labels: map[string]string{
-				"app": "cloudtty",
-			},
-		},
-		Spec: v1.ServiceSpec{
-			Type: v1.ServiceTypeNodePort,
-			Ports: []v1.ServicePort{
-				{
-					Port:       80,
-					TargetPort: intstr.IntOrString{IntVal: 30000},
-					NodePort:   30000,
-				},
-			},
-			Selector: map[string]string{
-				"app": "cloudtty",
-			},
-		},
-	}
-
-	_, err = clientset.CoreV1().Services("cloudtty-system").Create(c.Request.Context(), svc, metav1.CreateOptions{})
-	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
-			c.JSON(http.StatusOK, gin.H{
-				"code":    0,
-				"message": "CloudTTY Service已存在",
-				"data": gin.H{
-					"nodeIP": nodeIP,
-					"port":   30000,
-					"path":   "/cloudtty",
-				},
-			})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "创建Service失败: " + err.Error(),
-		})
-		return
-	}
-
-	fmt.Printf("✅ Created CloudTTY Service: %s:%d\n", nodeIP, 30000)
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "CloudTTY Service创建成功",
-		"data": gin.H{
-			"nodeIP": nodeIP,
-			"port":   30000,
-			"path":   "/cloudtty",
-		},
-	})
 }
 
 // WorkloadInfo 工作负载信息
@@ -4571,7 +3786,8 @@ func (h *ResourceHandler) GetWorkloadYAML(c *gin.Context) {
 		"code":    0,
 		"message": "success",
 		"data": gin.H{
-			"items": cleanedObj,
+			"items":           cleanedObj,
+			"resourceVersion": getWorkloadResourceVersion(obj),
 		},
 	})
 }
@@ -4672,10 +3888,14 @@ func (h *ResourceHandler) GetWorkloadDetail(c *gin.Context) {
 func (h *ResourceHandler) GetWorkloadReplicaSets(c *gin.Context) {
 	namespace := c.Param("namespace")
 	name := c.Param("name")
+	if workloadType := c.Query("type"); workloadType != "" && workloadType != "Deployment" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "ReplicaSet 历史版本仅支持 Deployment"})
+		return
+	}
 
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
+	if err != nil || clusterID <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "无效的集群ID",
@@ -4690,6 +3910,9 @@ func (h *ResourceHandler) GetWorkloadReplicaSets(c *gin.Context) {
 
 	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(clusterID), currentUserID)
 	if err != nil {
+		if h.handleGetClientsetError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取集群客户端失败",
@@ -4697,27 +3920,22 @@ func (h *ResourceHandler) GetWorkloadReplicaSets(c *gin.Context) {
 		return
 	}
 
-	// 获取该工作负载的所有ReplicaSet
-	labelSelector := fmt.Sprintf("app=%s", name)
-	replicaSets, err := clientset.AppsV1().ReplicaSets(namespace).List(c.Request.Context(), metav1.ListOptions{
-		LabelSelector: labelSelector,
-	})
+	deployment, err := clientset.AppsV1().Deployments(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		HandleK8sError(c, err, "Deployment")
+		return
+	}
+	replicaSets, err := listOwnedDeploymentReplicaSets(c.Request.Context(), clientset, deployment)
 	if err != nil {
 		HandleK8sError(c, err, "ReplicaSet")
 		return
-	}
-
-	// 转换为通用格式
-	var items []interface{}
-	for _, rs := range replicaSets.Items {
-		items = append(items, rs)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
 		"message": "success",
 		"data": gin.H{
-			"items": items,
+			"items": replicaSets,
 		},
 	})
 }
@@ -4940,9 +4158,285 @@ func (h *ResourceHandler) GetWorkloadIngresses(c *gin.Context) {
 
 // UpdateWorkloadYAMLRequest 更新工作负载YAML请求
 type UpdateWorkloadYAMLRequest struct {
-	ClusterID int    `json:"clusterId" binding:"required"`
-	Type      string `json:"type" binding:"required"`
-	YAML      string `json:"yaml" binding:"required"`
+	ClusterID       int      `json:"clusterId" binding:"required"`
+	Type            string   `json:"type" binding:"required"`
+	YAML            string   `json:"yaml" binding:"required"`
+	ResourceVersion string   `json:"resourceVersion"`
+	DiffSummary     []string `json:"diffSummary"`
+}
+
+// RollbackWorkloadYAMLRequest 回滚工作负载YAML请求
+type RollbackWorkloadYAMLRequest struct {
+	ClusterID       int    `json:"clusterId" binding:"required"`
+	Type            string `json:"type" binding:"required"`
+	HistoryID       uint64 `json:"historyId" binding:"required"`
+	ResourceVersion string `json:"resourceVersion"`
+}
+
+type workloadYAMLSnapshot struct {
+	YAML            string
+	ResourceVersion string
+	Object          interface{}
+}
+
+func getUsernameFromContext(c *gin.Context) string {
+	if usernameVal, exists := c.Get("username"); exists {
+		if username, ok := usernameVal.(string); ok {
+			return username
+		}
+	}
+	return ""
+}
+
+func joinWorkloadYAMLDiffSummary(items []string) string {
+	cleaned := make([]string, 0, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			cleaned = append(cleaned, item)
+		}
+	}
+	return strings.Join(cleaned, "\n")
+}
+
+func buildWorkloadYAMLPatchData(yamlText, namespace, name, workloadType string) ([]byte, error) {
+	var yamlData map[string]interface{}
+	if err := yamlUnmarshal([]byte(yamlText), &yamlData); err != nil {
+		return nil, fmt.Errorf("解析YAML失败: %w", err)
+	}
+
+	if kind, ok := yamlData["kind"].(string); ok && kind != workloadType {
+		return nil, fmt.Errorf("YAML中的资源类型与当前工作负载类型不一致")
+	}
+
+	metadata, ok := yamlData["metadata"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("YAML缺少metadata")
+	}
+	if yamlName, ok := metadata["name"].(string); !ok || yamlName != name {
+		return nil, fmt.Errorf("YAML中的资源名称与URL中的不一致")
+	}
+	if yamlNamespace, ok := metadata["namespace"].(string); !ok || yamlNamespace != namespace {
+		return nil, fmt.Errorf("YAML中的命名空间与URL中的不一致")
+	}
+
+	delete(metadata, "uid")
+	delete(metadata, "selfLink")
+	delete(metadata, "creationTimestamp")
+	delete(metadata, "deletionTimestamp")
+	delete(metadata, "deletionGracePeriodSeconds")
+	delete(metadata, "generation")
+	delete(metadata, "resourceVersion")
+
+	patchData, err := json.Marshal(yamlData)
+	if err != nil {
+		return nil, fmt.Errorf("序列化Patch数据失败: %w", err)
+	}
+	return patchData, nil
+}
+
+func patchWorkloadYAML(ctx context.Context, clientset *kubernetes.Clientset, namespace, name, workloadType, yamlText string, dryRun bool) (interface{}, error) {
+	patchData, err := buildWorkloadYAMLPatchData(yamlText, namespace, name, workloadType)
+	if err != nil {
+		return nil, err
+	}
+
+	patchOptions := metav1.PatchOptions{}
+	if dryRun {
+		patchOptions.DryRun = []string{"All"}
+	}
+
+	switch workloadType {
+	case "Deployment":
+		return clientset.AppsV1().Deployments(namespace).Patch(ctx, name, types.MergePatchType, patchData, patchOptions)
+	case "StatefulSet":
+		return clientset.AppsV1().StatefulSets(namespace).Patch(ctx, name, types.MergePatchType, patchData, patchOptions)
+	case "DaemonSet":
+		return clientset.AppsV1().DaemonSets(namespace).Patch(ctx, name, types.MergePatchType, patchData, patchOptions)
+	case "Job":
+		return clientset.BatchV1().Jobs(namespace).Patch(ctx, name, types.MergePatchType, patchData, patchOptions)
+	case "CronJob":
+		return clientset.BatchV1().CronJobs(namespace).Patch(ctx, name, types.MergePatchType, patchData, patchOptions)
+	default:
+		return nil, fmt.Errorf("不支持的工作负载类型: %s", workloadType)
+	}
+}
+
+func getWorkloadObject(ctx context.Context, clientset *kubernetes.Clientset, namespace, name, workloadType string) (interface{}, error) {
+	switch workloadType {
+	case "Deployment":
+		return clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+	case "StatefulSet":
+		return clientset.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	case "DaemonSet":
+		return clientset.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	case "Job":
+		return clientset.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	case "CronJob":
+		return clientset.BatchV1().CronJobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	default:
+		return nil, fmt.Errorf("不支持的工作负载类型: %s", workloadType)
+	}
+}
+
+func buildWorkloadYAMLSnapshot(obj interface{}, workloadType string) (*workloadYAMLSnapshot, error) {
+	cleanedObj := cleanWorkloadForYAML(obj, workloadType)
+	yamlBytes, err := yaml.Marshal(cleanedObj)
+	if err != nil {
+		return nil, fmt.Errorf("序列化YAML失败: %w", err)
+	}
+
+	return &workloadYAMLSnapshot{
+		YAML:            string(yamlBytes),
+		ResourceVersion: getWorkloadResourceVersion(obj),
+		Object:          obj,
+	}, nil
+}
+
+func (h *ResourceHandler) getWorkloadYAMLSnapshot(ctx context.Context, clientset *kubernetes.Clientset, namespace, name, workloadType string) (*workloadYAMLSnapshot, error) {
+	obj, err := getWorkloadObject(ctx, clientset, namespace, name, workloadType)
+	if err != nil {
+		return nil, err
+	}
+	return buildWorkloadYAMLSnapshot(obj, workloadType)
+}
+
+func getWorkloadResourceVersion(obj interface{}) string {
+	switch item := obj.(type) {
+	case *appsv1.Deployment:
+		return item.ResourceVersion
+	case *appsv1.StatefulSet:
+		return item.ResourceVersion
+	case *appsv1.DaemonSet:
+		return item.ResourceVersion
+	case *batchv1.Job:
+		return item.ResourceVersion
+	case *batchv1.CronJob:
+		return item.ResourceVersion
+	default:
+		return ""
+	}
+}
+
+func (h *ResourceHandler) recordWorkloadYAMLHistory(c *gin.Context, clusterID int, namespace, name, workloadType, operation string, operatorID uint, before, after *workloadYAMLSnapshot, diffSummary []string, success bool, errorMessage string) uint64 {
+	if h.db == nil {
+		return 0
+	}
+
+	var beforeYAML, afterYAML, beforeVersion, afterVersion string
+	if before != nil {
+		beforeYAML = before.YAML
+		beforeVersion = before.ResourceVersion
+	}
+	if after != nil {
+		afterYAML = after.YAML
+		afterVersion = after.ResourceVersion
+	}
+
+	history := &model.WorkloadYAMLHistory{
+		ClusterID:             uint64(clusterID),
+		Namespace:             namespace,
+		ResourceType:          workloadType,
+		ResourceName:          name,
+		Operation:             operation,
+		OperatorID:            uint64(operatorID),
+		OperatorName:          getUsernameFromContext(c),
+		BeforeYAML:            beforeYAML,
+		AfterYAML:             afterYAML,
+		DiffSummary:           joinWorkloadYAMLDiffSummary(diffSummary),
+		ResourceVersionBefore: beforeVersion,
+		ResourceVersionAfter:  afterVersion,
+		Success:               success,
+		ErrorMessage:          errorMessage,
+		ClientIP:              c.ClientIP(),
+		UserAgent:             c.Request.UserAgent(),
+	}
+
+	if err := h.db.WithContext(c.Request.Context()).Create(history).Error; err != nil {
+		fmt.Printf("❌ [recordWorkloadYAMLHistory] 保存工作负载YAML历史失败: %v\n", err)
+		return 0
+	}
+	return history.ID
+}
+
+// DryRunWorkloadYAML 预检查工作负载YAML，不修改集群资源
+func (h *ResourceHandler) DryRunWorkloadYAML(c *gin.Context) {
+	namespace := c.Param("namespace")
+	name := c.Param("name")
+
+	var req UpdateWorkloadYAMLRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "请求参数错误: " + err.Error(),
+		})
+		return
+	}
+
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+
+	fmt.Printf("🔍 DEBUG [DryRunWorkloadYAML]: namespace=%s, name=%s, clusterID=%d, userID=%d, type=%s\n",
+		namespace, name, req.ClusterID, currentUserID, req.Type)
+
+	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID)
+	if err != nil {
+		if h.handleGetClientsetError(c, err) {
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "获取集群客户端失败: " + err.Error(),
+		})
+		return
+	}
+
+	currentSnapshot, err := h.getWorkloadYAMLSnapshot(c.Request.Context(), clientset, namespace, name, req.Type)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "获取当前工作负载失败: " + err.Error(),
+		})
+		return
+	}
+
+	if req.ResourceVersion != "" && currentSnapshot.ResourceVersion != req.ResourceVersion {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":    409,
+			"message": "当前资源已被其他操作修改。为避免覆盖他人变更，请刷新 YAML 后重新编辑。",
+			"data": gin.H{
+				"valid":    false,
+				"rawError": "resourceVersion conflict",
+				"current":  currentSnapshot.ResourceVersion,
+				"opened":   req.ResourceVersion,
+			},
+		})
+		return
+	}
+
+	_, err = patchWorkloadYAML(c.Request.Context(), clientset, namespace, name, req.Type, req.YAML, true)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "预检查失败: " + err.Error(),
+			"data": gin.H{
+				"valid":    false,
+				"rawError": err.Error(),
+			},
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "预检查通过，未修改集群资源",
+		"data": gin.H{
+			"valid":   true,
+			"message": "预检查通过，未修改集群资源",
+		},
+	})
 }
 
 // UpdateWorkloadYAML 更新工作负载YAML
@@ -4981,112 +4475,291 @@ func (h *ResourceHandler) UpdateWorkloadYAML(c *gin.Context) {
 		return
 	}
 
-	// 解析YAML
-	var yamlData map[string]interface{}
-	if err := yamlUnmarshal([]byte(req.YAML), &yamlData); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "解析YAML失败: " + err.Error(),
-		})
-		return
-	}
-
-	// 验证资源名称
-	if metadata, ok := yamlData["metadata"].(map[string]interface{}); ok {
-		if yamlName, ok := metadata["name"].(string); ok && yamlName != name {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"code":    400,
-				"message": "YAML中的资源名称与URL中的不一致",
-			})
-			return
-		}
-		if yamlNamespace, ok := metadata["namespace"].(string); ok && yamlNamespace != namespace {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"code":    400,
-				"message": "YAML中的命名空间与URL中的不一致",
-			})
-			return
-		}
-		// 清除不可变字段，避免更新冲突
-		delete(metadata, "uid")
-		delete(metadata, "selfLink")
-		delete(metadata, "creationTimestamp")
-		delete(metadata, "deletionTimestamp")
-		delete(metadata, "deletionGracePeriodSeconds")
-		delete(metadata, "generation")
-		delete(metadata, "resourceVersion")
-	}
-
-	// 转换为JSON用于PATCH
-	patchData, err := json.Marshal(yamlData)
+	beforeSnapshot, err := h.getWorkloadYAMLSnapshot(c.Request.Context(), clientset, namespace, name, req.Type)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
-			"message": "序列化Patch数据失败: " + err.Error(),
+			"message": "获取当前工作负载失败: " + err.Error(),
 		})
 		return
 	}
 
-	// 根据类型更新资源
-	switch req.Type {
-	case "Deployment":
-		_, err := clientset.AppsV1().Deployments(namespace).Patch(c.Request.Context(), name, types.MergePatchType, patchData, metav1.PatchOptions{})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "更新Deployment失败: " + err.Error(),
-			})
-			return
+	if req.ResourceVersion != "" && beforeSnapshot.ResourceVersion != req.ResourceVersion {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":    409,
+			"message": "当前资源已被其他操作修改。为避免覆盖他人变更，请刷新 YAML 后重新编辑。",
+			"data": gin.H{
+				"current": beforeSnapshot.ResourceVersion,
+				"opened":  req.ResourceVersion,
+			},
+		})
+		return
+	}
+
+	updatedObj, err := patchWorkloadYAML(c.Request.Context(), clientset, namespace, name, req.Type, req.YAML, false)
+	if err != nil {
+		h.recordWorkloadYAMLHistory(c, req.ClusterID, namespace, name, req.Type, "update", currentUserID, beforeSnapshot, &workloadYAMLSnapshot{YAML: req.YAML}, req.DiffSummary, false, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "更新" + req.Type + "失败: " + err.Error(),
+		})
+		return
+	}
+
+	afterSnapshot, err := buildWorkloadYAMLSnapshot(updatedObj, req.Type)
+	if err != nil {
+		afterSnapshot = &workloadYAMLSnapshot{
+			YAML:            req.YAML,
+			ResourceVersion: getWorkloadResourceVersion(updatedObj),
+			Object:          updatedObj,
 		}
-	case "StatefulSet":
-		_, err := clientset.AppsV1().StatefulSets(namespace).Patch(c.Request.Context(), name, types.MergePatchType, patchData, metav1.PatchOptions{})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "更新StatefulSet失败: " + err.Error(),
-			})
-			return
-		}
-	case "DaemonSet":
-		_, err := clientset.AppsV1().DaemonSets(namespace).Patch(c.Request.Context(), name, types.MergePatchType, patchData, metav1.PatchOptions{})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "更新DaemonSet失败: " + err.Error(),
-			})
-			return
-		}
-	case "Job":
-		_, err := clientset.BatchV1().Jobs(namespace).Patch(c.Request.Context(), name, types.MergePatchType, patchData, metav1.PatchOptions{})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "更新Job失败: " + err.Error(),
-			})
-			return
-		}
-	case "CronJob":
-		_, err := clientset.BatchV1().CronJobs(namespace).Patch(c.Request.Context(), name, types.MergePatchType, patchData, metav1.PatchOptions{})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "更新CronJob失败: " + err.Error(),
-			})
-			return
-		}
-	default:
+	}
+	historyID := h.recordWorkloadYAMLHistory(c, req.ClusterID, namespace, name, req.Type, "update", currentUserID, beforeSnapshot, afterSnapshot, req.DiffSummary, true, "")
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "更新成功",
+		"data": gin.H{
+			"needRefresh":     true, // 告诉前端需要刷新列表
+			"historyId":       historyID,
+			"resourceVersion": afterSnapshot.ResourceVersion,
+			"yaml":            afterSnapshot.YAML,
+		},
+	})
+}
+
+// ListWorkloadYAMLHistory 获取工作负载YAML变更历史
+func (h *ResourceHandler) ListWorkloadYAMLHistory(c *gin.Context) {
+	namespace := c.Param("namespace")
+	name := c.Param("name")
+
+	clusterID, err := strconv.Atoi(c.Query("clusterId"))
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
-			"message": "不支持的工作负载类型: " + req.Type,
+			"message": "无效的集群ID",
+		})
+		return
+	}
+	workloadType := c.Query("type")
+	if workloadType == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "缺少工作负载类型参数",
+		})
+		return
+	}
+
+	if !h.authorizeLegacyWorkloadHistory(c, clusterID, namespace, name, workloadType) {
+		return
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+
+	query := h.db.WithContext(c.Request.Context()).Model(&model.WorkloadYAMLHistory{}).
+		Where("cluster_id = ? AND namespace = ? AND resource_type = ? AND resource_name = ?", clusterID, namespace, workloadType, name)
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "查询YAML历史失败: " + err.Error(),
+		})
+		return
+	}
+
+	var histories []model.WorkloadYAMLHistory
+	if err := query.
+		Select("id, cluster_id, namespace, resource_type, resource_name, operation, operator_id, operator_name, diff_summary, resource_version_before, resource_version_after, success, error_message, client_ip, created_at, updated_at").
+		Order("created_at DESC, id DESC").
+		Offset((page - 1) * pageSize).
+		Limit(pageSize).
+		Find(&histories).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "查询YAML历史失败: " + err.Error(),
 		})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
-		"message": "更新成功",
+		"message": "success",
 		"data": gin.H{
-			"needRefresh": true, // 告诉前端需要刷新列表
+			"items":    histories,
+			"total":    total,
+			"page":     page,
+			"pageSize": pageSize,
+		},
+	})
+}
+
+// GetWorkloadYAMLHistory 获取单条工作负载YAML变更历史
+func (h *ResourceHandler) GetWorkloadYAMLHistory(c *gin.Context) {
+	namespace := c.Param("namespace")
+	name := c.Param("name")
+
+	clusterID, err := strconv.Atoi(c.Query("clusterId"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "无效的集群ID",
+		})
+		return
+	}
+	workloadType := c.Query("type")
+	if workloadType == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "缺少工作负载类型参数",
+		})
+		return
+	}
+	historyID, err := strconv.ParseUint(c.Param("historyId"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "无效的历史ID",
+		})
+		return
+	}
+
+	if !h.authorizeLegacyWorkloadHistory(c, clusterID, namespace, name, workloadType) {
+		return
+	}
+	var history model.WorkloadYAMLHistory
+	if err := h.db.WithContext(c.Request.Context()).
+		Where("id = ? AND cluster_id = ? AND namespace = ? AND resource_type = ? AND resource_name = ?", historyID, clusterID, namespace, workloadType, name).
+		First(&history).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"code":    404,
+			"message": "YAML历史记录不存在",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "success",
+		"data":    history,
+	})
+}
+
+// RollbackWorkloadYAML 回滚工作负载YAML到历史版本
+func (h *ResourceHandler) RollbackWorkloadYAML(c *gin.Context) {
+	namespace := c.Param("namespace")
+	name := c.Param("name")
+
+	var req RollbackWorkloadYAMLRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "请求参数错误: " + err.Error(),
+		})
+		return
+	}
+
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+
+	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), uint(req.ClusterID), currentUserID)
+	if err != nil {
+		if h.handleGetClientsetError(c, err) {
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "获取集群客户端失败: " + err.Error(),
+		})
+		return
+	}
+
+	var history model.WorkloadYAMLHistory
+	if err := h.db.WithContext(c.Request.Context()).
+		Where("id = ? AND cluster_id = ? AND namespace = ? AND resource_type = ? AND resource_name = ? AND success = ?", req.HistoryID, req.ClusterID, namespace, req.Type, name, true).
+		First(&history).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"code":    404,
+			"message": "可回滚的YAML历史记录不存在",
+		})
+		return
+	}
+	if strings.TrimSpace(history.AfterYAML) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "历史记录没有可回滚的YAML内容",
+		})
+		return
+	}
+
+	beforeSnapshot, err := h.getWorkloadYAMLSnapshot(c.Request.Context(), clientset, namespace, name, req.Type)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "获取当前工作负载失败: " + err.Error(),
+		})
+		return
+	}
+	if req.ResourceVersion != "" && beforeSnapshot.ResourceVersion != req.ResourceVersion {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":    409,
+			"message": "当前资源已被其他操作修改。为避免覆盖他人变更，请刷新 YAML 后重新编辑。",
+			"data": gin.H{
+				"current": beforeSnapshot.ResourceVersion,
+				"opened":  req.ResourceVersion,
+			},
+		})
+		return
+	}
+
+	if _, err := patchWorkloadYAML(c.Request.Context(), clientset, namespace, name, req.Type, history.AfterYAML, true); err != nil {
+		h.recordWorkloadYAMLHistory(c, req.ClusterID, namespace, name, req.Type, "rollback", currentUserID, beforeSnapshot, &workloadYAMLSnapshot{YAML: history.AfterYAML}, []string{fmt.Sprintf("回滚到历史记录 #%d", req.HistoryID)}, false, err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "回滚预检查失败: " + err.Error(),
+		})
+		return
+	}
+
+	updatedObj, err := patchWorkloadYAML(c.Request.Context(), clientset, namespace, name, req.Type, history.AfterYAML, false)
+	if err != nil {
+		h.recordWorkloadYAMLHistory(c, req.ClusterID, namespace, name, req.Type, "rollback", currentUserID, beforeSnapshot, &workloadYAMLSnapshot{YAML: history.AfterYAML}, []string{fmt.Sprintf("回滚到历史记录 #%d", req.HistoryID)}, false, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "回滚失败: " + err.Error(),
+		})
+		return
+	}
+
+	afterSnapshot, err := buildWorkloadYAMLSnapshot(updatedObj, req.Type)
+	if err != nil {
+		afterSnapshot = &workloadYAMLSnapshot{
+			YAML:            history.AfterYAML,
+			ResourceVersion: getWorkloadResourceVersion(updatedObj),
+			Object:          updatedObj,
+		}
+	}
+	historyID := h.recordWorkloadYAMLHistory(c, req.ClusterID, namespace, name, req.Type, "rollback", currentUserID, beforeSnapshot, afterSnapshot, []string{fmt.Sprintf("回滚到历史记录 #%d", req.HistoryID)}, true, "")
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "回滚配置已提交，请在工作负载详情确认就绪状态",
+		"data": gin.H{
+			"needRefresh":     true,
+			"historyId":       historyID,
+			"resourceVersion": afterSnapshot.ResourceVersion,
+			"yaml":            afterSnapshot.YAML,
 		},
 	})
 }
@@ -5604,6 +5277,8 @@ func cleanMetadata(meta metav1.ObjectMeta) map[string]interface{} {
 
 // ServiceInfo 服务信息
 type ServiceInfo struct {
+	UID             string            `json:"uid"`
+	ResourceVersion string            `json:"resourceVersion"`
 	Name            string            `json:"name"`            // 服务名称
 	Namespace       string            `json:"namespace"`       // 命名空间
 	Type            string            `json:"type"`            // 服务类型: ClusterIP, NodePort, LoadBalancer, ExternalName
@@ -5619,11 +5294,12 @@ type ServiceInfo struct {
 
 // ServicePortInfo 服务端口信息
 type ServicePortInfo struct {
-	Name       string `json:"name"`       // 端口名称
-	Protocol   string `json:"protocol"`   // 协议: TCP, UDP, SCTP
-	Port       int32  `json:"port"`       // 服务端口
-	TargetPort string `json:"targetPort"` // 目标端口
-	NodePort   int32  `json:"nodePort"`   // NodePort (仅 NodePort 类型)
+	AppProtocol string `json:"appProtocol,omitempty"`
+	Name        string `json:"name"`       // 端口名称
+	Protocol    string `json:"protocol"`   // 协议: TCP, UDP, SCTP
+	Port        int32  `json:"port"`       // 服务端口
+	TargetPort  string `json:"targetPort"` // 目标端口
+	NodePort    int32  `json:"nodePort"`   // NodePort (仅 NodePort 类型)
 }
 
 // ListServices 获取服务列表
@@ -5736,10 +5412,14 @@ func (h *ResourceHandler) ListServices(c *gin.Context) {
 				TargetPort: targetPort,
 				NodePort:   port.NodePort,
 			}
+			if port.AppProtocol != nil {
+				portInfo.AppProtocol = *port.AppProtocol
+			}
 			portInfos = append(portInfos, portInfo)
 		}
 
 		serviceInfo := ServiceInfo{
+			UID: string(svc.UID), ResourceVersion: svc.ResourceVersion,
 			Name:            svc.Name,
 			Namespace:       svc.Namespace,
 			Type:            string(svc.Spec.Type),
@@ -5957,7 +5637,7 @@ func (h *ResourceHandler) UpdateServiceYAML(c *gin.Context) {
 		}
 
 		// 清除状态相关的只读字段
-		delete(spec, "loadBalancerIP") // 已废弃
+		delete(spec, "loadBalancerIP")        // 已废弃
 		delete(spec, "sessionAffinityConfig") // 如果为空则删除
 	}
 
@@ -6191,15 +5871,17 @@ func cleanServiceForYAML(svc *v1.Service) map[string]interface{} {
 
 // IngressInfo Ingress 信息
 type IngressInfo struct {
-	Name         string            `json:"name"`         // Ingress 名称
-	Namespace    string            `json:"namespace"`    // 命名空间
-	Hosts        []string          `json:"hosts"`        // 主机名列表
-	Paths        []IngressPathInfo `json:"paths"`        // 路径列表
-	TLS          []IngressTLSInfo  `json:"tls"`          // TLS 配置
-	IngressClass string            `json:"ingressClass"` // Ingress Class
-	Age          string            `json:"age"`          // 创建时间
-	Labels       map[string]string `json:"labels"`       // 标签
-	Addresses    []string          `json:"addresses"`    // IP 地址列表
+	Name           string              `json:"name"`         // Ingress 名称
+	Namespace      string              `json:"namespace"`    // 命名空间
+	Hosts          []string            `json:"hosts"`        // 主机名列表
+	Paths          []IngressPathInfo   `json:"paths"`        // 路径列表
+	TLS            []IngressTLSInfo    `json:"tls"`          // TLS 配置
+	IngressClass   string              `json:"ingressClass"` // Ingress Class
+	Age            string              `json:"age"`          // 创建时间
+	Labels         map[string]string   `json:"labels"`       // 标签
+	Addresses      []string            `json:"addresses"`    // IP 地址列表
+	DefaultBackend *IngressBackendInfo `json:"defaultBackend,omitempty"`
+	RegexPaths     bool                `json:"regexPaths,omitempty"`
 }
 
 // IngressPathInfo Ingress 路径信息
@@ -6207,8 +5889,25 @@ type IngressPathInfo struct {
 	Host     string `json:"host"`     // 主机名
 	Path     string `json:"path"`     // 路径
 	PathType string `json:"pathType"` // 路径类型
-	Service  string `json:"service"`  // 服务名称
-	Port     int32  `json:"port"`     // 服务端口
+	IngressBackendInfo
+}
+
+type IngressBackendInfo struct {
+	Service  string                        `json:"service"`
+	Port     int32                         `json:"port"`
+	PortName string                        `json:"portName,omitempty"`
+	Resource *v1.TypedLocalObjectReference `json:"resource,omitempty"`
+}
+
+func describeIngressBackend(backend networkingv1.IngressBackend) IngressBackendInfo {
+	if backend.Service == nil {
+		return IngressBackendInfo{Resource: backend.Resource}
+	}
+	return IngressBackendInfo{
+		Service:  backend.Service.Name,
+		Port:     backend.Service.Port.Number,
+		PortName: backend.Service.Port.Name,
+	}
 }
 
 // IngressTLSInfo TLS 配置
@@ -6293,26 +5992,23 @@ func (h *ResourceHandler) ListIngresses(c *gin.Context) {
 		for _, rule := range ing.Spec.Rules {
 			if rule.HTTP != nil {
 				for _, path := range rule.HTTP.Paths {
-					serviceName := ""
-					servicePort := int32(0)
-					if path.Backend.Service != nil {
-						serviceName = path.Backend.Service.Name
-						if path.Backend.Service.Port.Number > 0 {
-							servicePort = path.Backend.Service.Port.Number
-						}
-					}
-
-					pathInfo := IngressPathInfo{
-						Host:     rule.Host,
-						Path:     path.Path,
-						PathType: string(*path.PathType),
-						Service:  serviceName,
-						Port:     servicePort,
-					}
-					paths = append(paths, pathInfo)
+					paths = append(paths, IngressPathInfo{
+						Host:               rule.Host,
+						Path:               path.Path,
+						PathType:           derefPathType(path.PathType),
+						IngressBackendInfo: describeIngressBackend(path.Backend),
+					})
 				}
 			}
 		}
+
+		var defaultBackend *IngressBackendInfo
+		if ing.Spec.DefaultBackend != nil {
+			backend := describeIngressBackend(*ing.Spec.DefaultBackend)
+			defaultBackend = &backend
+		}
+		regexPaths := strings.EqualFold(strings.TrimSpace(ing.Annotations["nginx.ingress.kubernetes.io/use-regex"]), "true") ||
+			strings.TrimSpace(ing.Annotations["nginx.ingress.kubernetes.io/rewrite-target"]) != ""
 
 		// 获取 TLS 配置
 		tlsInfos := make([]IngressTLSInfo, 0, len(ing.Spec.TLS))
@@ -6341,15 +6037,17 @@ func (h *ResourceHandler) ListIngresses(c *gin.Context) {
 		}
 
 		ingressInfo := IngressInfo{
-			Name:         ing.Name,
-			Namespace:    ing.Namespace,
-			Hosts:        hosts,
-			Paths:        paths,
-			TLS:          tlsInfos,
-			IngressClass: ingressClass,
-			Age:          calculateAge(ing.CreationTimestamp.Time),
-			Labels:       labels,
-			Addresses:    addresses,
+			Name:           ing.Name,
+			Namespace:      ing.Namespace,
+			Hosts:          hosts,
+			Paths:          paths,
+			TLS:            tlsInfos,
+			IngressClass:   ingressClass,
+			Age:            calculateAge(ing.CreationTimestamp.Time),
+			Labels:         labels,
+			Addresses:      addresses,
+			DefaultBackend: defaultBackend,
+			RegexPaths:     regexPaths,
 		}
 
 		ingressInfos = append(ingressInfos, ingressInfo)
@@ -8277,9 +7975,9 @@ func (h *ResourceHandler) GetConfigMapYAML(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"items":   cleaned,
-			"total":   0,
-			"page":    0,
+			"items":    cleaned,
+			"total":    0,
+			"page":     0,
 			"pageSize": 0,
 		},
 		"msg": "获取成功",
@@ -8576,9 +8274,9 @@ func (h *ResourceHandler) GetSecretYAML(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"items":   cleaned,
-			"total":   0,
-			"page":    0,
+			"items":    cleaned,
+			"total":    0,
+			"page":     0,
 			"pageSize": 0,
 		},
 		"msg": "获取成功",
@@ -8632,7 +8330,7 @@ func (h *ResourceHandler) UpdateSecretYAML(c *gin.Context) {
 	if err := c.ShouldBindJSON(&jsonData); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
-			"message": "解析请求体失败: " + err.Error(),
+			"message": "Secret 请求体格式无效",
 		})
 		return
 	}
@@ -8653,17 +8351,24 @@ func (h *ResourceHandler) UpdateSecretYAML(c *gin.Context) {
 			})
 			return
 		}
-		// 清除不可变字段
-		delete(metadata, "uid")
-		delete(metadata, "selfLink")
-		delete(metadata, "creationTimestamp")
-		delete(metadata, "deletionTimestamp")
-		delete(metadata, "deletionGracePeriodSeconds")
-		delete(metadata, "generation")
-		delete(metadata, "resourceVersion")
+
 	}
 
 	// 转换为 JSON 用于 PATCH
+	live, err := clientset.CoreV1().Secrets(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		handleSecretError(c, err)
+		return
+	}
+	if err := prepareSecretMergePatch(live, jsonData); err != nil {
+		if apierrors.IsConflict(err) {
+			handleSecretError(c, err)
+		} else {
+			c.JSON(400, gin.H{"code": 400, "message": "Secret 格式或隐藏占位符无效，请刷新后重新编辑"})
+		}
+		return
+	}
+
 	patchData, err := json.Marshal(jsonData)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -8863,72 +8568,38 @@ func (h *ResourceHandler) GetPodsMetrics(c *gin.Context) {
 		return
 	}
 
-	// 获取 metrics clientset
-	metricsClient, err := h.clusterService.GetCachedMetricsClientset(c.Request.Context(), uint(clusterID))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取 metrics client 失败: " + err.Error(),
-		})
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
 		return
 	}
-
-	// 获取所有 Pod metrics
-	allPodMetrics, err := metricsClient.MetricsV1beta1().PodMetricses(namespace).List(c.Request.Context(), metav1.ListOptions{})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取 Pod metrics 失败: " + err.Error(),
-		})
+	if clusterID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "无效的集群ID"})
 		return
 	}
-
-	// 构建返回数据：map[podName] -> metrics
-	metricsMap := make(map[string]interface{})
-	for _, pm := range allPodMetrics.Items {
-		podName := pm.Name
-
-		// CPU 使用量（从 MilliCPU 转换）
-		cpuUsage := int64(0)
-		if pm.Containers != nil {
-			for _, c := range pm.Containers {
-				if c.Usage != nil {
-					cpuUsage += c.Usage.Cpu().MilliValue()
-				}
-			}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	now := time.Now()
+	metricsClient, err := h.clusterService.GetMetricsClientsetForUser(ctx, uint(clusterID), currentUserID)
+	if err != nil {
+		if h.handleGetClientsetError(c, err) {
+			return
 		}
-
-		// 内存使用量（从字节转换）
-		memoryUsage := int64(0)
-		if pm.Containers != nil {
-			for _, c := range pm.Containers {
-				if c.Usage != nil {
-					memoryUsage += c.Usage.Memory().Value()
-				}
-			}
-		}
-
-		metricsMap[podName] = map[string]interface{}{
-			"cpu":       cpuUsage,    // 毫核
-			"memory":    memoryUsage, // 字节
-			"cpuStr":    formatCPUMetrics(cpuUsage),
-			"memoryStr": formatMemoryMetrics(memoryUsage),
-		}
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"metrics": gin.H{}, "metricsStatus": monitorMetricsQueryError(ctx, nil, err, now)}})
+		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "获取成功",
-		"data": gin.H{
-			"metrics": metricsMap,
-		},
-	})
+	allPodMetrics, err := metricsClient.MetricsV1beta1().PodMetricses(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"metrics": gin.H{}, "metricsStatus": monitorMetricsQueryError(ctx, metricsClient, err, now)}})
+		return
+	}
+	metricsMap, status := bulkPodMonitorMetrics(allPodMetrics.Items, now)
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"metrics": metricsMap, "metricsStatus": status}})
 }
 
 // formatCPUMetrics 格式化 CPU 使用量
 func formatCPUMetrics(milliValue int64) string {
 	if milliValue == 0 {
-		return "-"
+		return "0m"
 	}
 	if milliValue >= 1000 {
 		return fmt.Sprintf("%.1f Core", float64(milliValue)/1000)
@@ -8939,7 +8610,7 @@ func formatCPUMetrics(milliValue int64) string {
 // formatMemoryMetrics 格式化内存使用量
 func formatMemoryMetrics(bytes int64) string {
 	if bytes == 0 {
-		return "-"
+		return "0 B"
 	}
 	const (
 		KB = 1024
@@ -8947,15 +8618,150 @@ func formatMemoryMetrics(bytes int64) string {
 		GB = 1024 * MB
 	)
 	if bytes >= GB {
-		return fmt.Sprintf("%.1f Gi", float64(bytes)/float64(GB))
+		return fmt.Sprintf("%.1f GiB", float64(bytes)/float64(GB))
 	}
 	if bytes >= MB {
-		return fmt.Sprintf("%.0f Mi", float64(bytes)/float64(MB))
+		return fmt.Sprintf("%.0f MiB", float64(bytes)/float64(MB))
 	}
 	if bytes >= KB {
-		return fmt.Sprintf("%.0f Ki", float64(bytes)/float64(KB))
+		return fmt.Sprintf("%.0f KiB", float64(bytes)/float64(KB))
 	}
 	return fmt.Sprintf("%d B", bytes)
+}
+
+type podTerminalControlMessage struct {
+	Type string `json:"type"`
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
+}
+
+type podTerminalSizeQueue struct {
+	resize chan remotecommand.TerminalSize
+}
+
+func newPodTerminalSizeQueue(cols, rows uint16) *podTerminalSizeQueue {
+	queue := &podTerminalSizeQueue{
+		resize: make(chan remotecommand.TerminalSize, 16),
+	}
+	queue.Push(cols, rows)
+	return queue
+}
+
+func (q *podTerminalSizeQueue) Next() *remotecommand.TerminalSize {
+	size, ok := <-q.resize
+	if !ok {
+		return nil
+	}
+	return &size
+}
+
+func (q *podTerminalSizeQueue) Push(cols, rows uint16) {
+	if cols < 20 || rows < 5 {
+		return
+	}
+	size := remotecommand.TerminalSize{Width: cols, Height: rows}
+	select {
+	case q.resize <- size:
+	default:
+		select {
+		case <-q.resize:
+		default:
+		}
+		q.resize <- size
+	}
+}
+
+func handlePodTerminalControlMessage(message []byte, sizeQueue *podTerminalSizeQueue) bool {
+	if len(message) == 0 || !bytes.HasPrefix(bytes.TrimSpace(message), []byte("{")) {
+		return false
+	}
+
+	var payload podTerminalControlMessage
+	if err := json.Unmarshal(message, &payload); err != nil {
+		return false
+	}
+
+	switch payload.Type {
+	case "resize":
+		sizeQueue.Push(payload.Cols, payload.Rows)
+		return true
+	default:
+		return false
+	}
+}
+
+func parseTerminalDimension(raw string, fallback uint16) uint16 {
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	if value > 500 {
+		value = 500
+	}
+	return uint16(value)
+}
+
+func normalizeTerminalShell(shell string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(shell)) {
+	case "", "auto":
+		return "auto", nil
+	case "bash":
+		return "bash", nil
+	case "sh":
+		return "sh", nil
+	case "ash":
+		return "ash", nil
+	default:
+		return "", fmt.Errorf("不支持的 Shell: %s", shell)
+	}
+}
+
+func buildTerminalShellCommand(shell string) string {
+	if shell == "auto" {
+		return `for shell in /bin/bash /bin/sh /bin/ash bash sh ash; do if command -v "$shell" >/dev/null 2>&1; then exec "$shell"; fi; done; echo "No supported shell found" >&2; exit 127`
+	}
+	return fmt.Sprintf(`if command -v %[1]s >/dev/null 2>&1; then exec %[1]s; elif [ -x /bin/%[1]s ]; then exec /bin/%[1]s; else echo "Shell %[1]s not found" >&2; exit 127; fi`, shell)
+}
+
+func podHasTerminalContainer(pod *v1.Pod, containerName string) bool {
+	for _, container := range pod.Spec.Containers {
+		if container.Name == containerName {
+			return true
+		}
+	}
+	for _, container := range pod.Spec.InitContainers {
+		if container.Name == containerName {
+			return true
+		}
+	}
+	for _, container := range pod.Spec.EphemeralContainers {
+		if container.Name == containerName {
+			return true
+		}
+	}
+	return false
+}
+
+func podContainerIsRunning(pod *v1.Pod, containerName string) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == containerName {
+			return status.State.Running != nil
+		}
+	}
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.Name == containerName {
+			return status.State.Running != nil
+		}
+	}
+	for _, status := range pod.Status.EphemeralContainerStatuses {
+		if status.Name == containerName {
+			return status.State.Running != nil
+		}
+	}
+	return false
 }
 
 // PodShellWebSocket Pod容器Shell WebSocket连接
@@ -8977,6 +8783,11 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 	namespace := c.Query("namespace")
 	podName := c.Query("podName")
 	containerName := c.Query("container")
+	debugSessionID := c.Query("debugSessionId")
+	expectedPodUID := c.Query("podUid")
+	shellName := strings.TrimSpace(c.DefaultQuery("shell", "auto"))
+	cols := parseTerminalDimension(c.Query("cols"), 120)
+	rows := parseTerminalDimension(c.Query("rows"), 30)
 
 	if clusterIDStr == "" || namespace == "" || podName == "" || containerName == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -8986,8 +8797,17 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 		return
 	}
 
-	clusterID, err := strconv.Atoi(clusterIDStr)
+	shellName, err := normalizeTerminalShell(shellName)
 	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
+	if err != nil || clusterID == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "无效的集群ID",
@@ -8995,37 +8815,80 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 		return
 	}
 
-	// 获取当前用户ID（从认证中间件设置的 context 中获取）
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
 		return
 	}
-
-	// 获取用户名（从认证中间件设置的 context 中获取）
-	username := ""
-	if usernameVal, exists := c.Get("username"); exists {
-		username = usernameVal.(string)
+	validateActor, ok := h.terminalSessionCheck(c, currentUserID)
+	if !ok {
+		return
 	}
+	username := c.GetString("username")
 
-	// 升级到 WebSocket 连接
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	terminalUpgrader := upgrader
+	if debugSessionID != "" {
+		if c.Query("token") != "" || expectedPodUID == "" || !debugTerminalOriginAllowed(c.Request) {
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "调试终端要求同源连接、绑定 Pod 身份且不能在 URL 中携带凭据"})
+			return
+		}
+		if err := h.checkPodTerminalAccess(c.Request.Context(), currentUserID, uint(clusterID), namespace, podName, containerName, expectedPodUID, debugSessionID); err != nil {
+			writeDebugSessionError(c, err)
+			return
+		}
+		terminalUpgrader.CheckOrigin = debugTerminalOriginAllowed
+	} else if strings.HasPrefix(containerName, "opshub-debug-") {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "平台调试容器必须通过对应调试会话连接"})
+		return
+	}
+	terminalUpgrader.Subprotocols = []string{"opshub-terminal-v1"}
+	// The selected protocol never echoes the bearer credential.
+	conn, err := terminalUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
 
-	fmt.Printf("🐚 WebSocket shell connected to pod %s/%s, container %s, clusterID=%d\n", namespace, podName, containerName, clusterID)
-
 	// 获取 REST config
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID.(uint))
+	restConfig, err := h.clusterService.GetRESTConfigForUser(c.Request.Context(), uint(clusterID), currentUserID)
 	if err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("获取集群配置失败: "+err.Error()+"\r\n"))
+		conn.WriteMessage(websocket.TextMessage, []byte("权限不足，获取集群配置失败: "+err.Error()+"\r\n"))
 		return
 	}
+
+	clientset, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		conn.WriteMessage(websocket.TextMessage, []byte("创建 Kubernetes client 失败: "+err.Error()+"\r\n"))
+		return
+	}
+
+	pod, err := clientset.CoreV1().Pods(namespace).Get(c.Request.Context(), podName, metav1.GetOptions{})
+	if err != nil {
+		message := "获取 Pod 失败: " + err.Error()
+		if apierrors.IsNotFound(err) {
+			message = "Pod 不存在"
+		} else if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			message = "权限不足，无法访问 Pod"
+		}
+		conn.WriteMessage(websocket.TextMessage, []byte(message+"\r\n"))
+		return
+	}
+
+	if !podHasTerminalContainer(pod, containerName) {
+		conn.WriteMessage(websocket.TextMessage, []byte("容器不存在: "+containerName+"\r\n"))
+		return
+	}
+	if expectedPodUID != "" && string(pod.UID) != expectedPodUID {
+		conn.WriteMessage(websocket.TextMessage, []byte("目标 Pod 已被替换，连接已拒绝\r\n"))
+		return
+	}
+	expectedPodUID = string(pod.UID)
+
+	if pod.Status.Phase != v1.PodRunning || !podContainerIsRunning(pod, containerName) {
+		conn.WriteMessage(websocket.TextMessage, []byte("Pod 或目标容器不可 exec，请确认 Pod 正在运行\r\n"))
+		return
+	}
+
+	fmt.Printf("🐚 WebSocket shell connected to pod %s/%s, container %s, shell=%s, clusterID=%d\n", namespace, podName, containerName, shellName, clusterID)
 
 	// 构造 exec URL
 	serverURL, err := url.Parse(restConfig.Host)
@@ -9045,7 +8908,7 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 	// 添加要执行的命令
 	query.Add("command", "/bin/sh")
 	query.Add("command", "-c")
-	query.Add("command", "command -v bash >/dev/null 2>&1 && exec bash || exec sh")
+	query.Add("command", buildTerminalShellCommand(shellName))
 
 	execURL := &url.URL{
 		Scheme:   serverURL.Scheme,
@@ -9063,31 +8926,53 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 		return
 	}
 
-	// 创建录制器（录制目录）
-	recordingDir := "./data/terminal-recordings"
-	recorder, err := NewAsciinemaRecorder(recordingDir, 120, 30)
+	initialReview, cancelInitialReview := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	err = validateActor(initialReview)
+	cancelInitialReview()
 	if err != nil {
-		// 录制失败不影响终端使用，只是不录制
-		recorder = nil
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("登录会话已失效\r\n"))
+		return
 	}
 
-	// 创建 WebSocket 读写器（带录制功能）
-	wsReader := &RecordingWebSocketReader{
-		conn:      conn,
-		data:      make(chan []byte, 256),
-		recorder:  recorder,
-		startTime: time.Now(),
+	podSession := model.TerminalSession{
+		ClusterID:     uint(clusterID),
+		TargetType:    model.TerminalTargetPod,
+		Namespace:     namespace,
+		PodName:       podName,
+		ContainerName: containerName,
+		UserID:        currentUserID,
+		Username:      username,
 	}
-	wsWriter := &RecordingWebSocketWriter{
-		conn:      conn,
-		recorder:  recorder,
-		startTime: time.Now(),
+	recordCtx, cancelRecord := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	recorder, err := h.startNodeShellRecording(recordCtx, &podSession, int(cols), int(rows))
+	cancelRecord()
+	if err != nil {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("终端录制不可用，无法启动 Pod 终端\r\n"))
+		return
 	}
+	if debugSessionID != "" {
+		_ = service.NewDebugSessionService(h.db, h.clusterService).RecordTerminal(context.Background(), currentUserID, debugSessionID, podSession.ID)
+	}
+	podSession.Status = model.SessionStatusCompleted
 
-	// 处理 WebSocket 消息
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	input := make(chan []byte, 256)
+	wsReader := &terminalInputReader{ctx: ctx, data: input}
+	wsWriter := &terminalOutputWriter{conn: conn, recorder: recorder, onRecordingFailed: func() {
+		podSession.Status = model.SessionStatusFailed
+		cancel()
+		_ = conn.Close()
+	}}
+	sizeQueue := newPodTerminalSizeQueue(cols, rows)
 	done := make(chan struct{})
-	// 创建可取消的 context
-	ctx, cancel := context.WithCancel(context.Background())
+	recheck := func(ctx context.Context) error {
+		if err := validateActor(ctx); err != nil {
+			return err
+		}
+		return h.checkPodTerminalAccess(ctx, currentUserID, uint(clusterID), namespace, podName, containerName, expectedPodUID, debugSessionID)
+	}
+	go monitorTerminalAccess(ctx, recheck, func() { cancel(); _ = conn.Close() })
 
 	go func() {
 		defer close(done)
@@ -9097,57 +8982,38 @@ func (h *ResourceHandler) PodShellWebSocket(c *gin.Context) {
 			if err != nil {
 				return
 			}
-			wsReader.data <- message
+			if handlePodTerminalControlMessage(message, sizeQueue) {
+				continue
+			}
+			select {
+			case input <- message:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
 	// 流式处理
 	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  wsReader,
-		Stdout: wsWriter,
-		Stderr: wsWriter,
-		Tty:    true,
+		Stdin:             wsReader,
+		Stdout:            wsWriter,
+		Stderr:            wsWriter,
+		Tty:               true,
+		TerminalSizeQueue: sizeQueue,
 	})
 
+	// Release the reader when exec exits; closing a debug terminal does not
+	// delete its ephemeral container or terminate its fixed lifetime process.
+	cancel()
+	_ = conn.Close()
 	// 等待读取 goroutine 结束
 	<-done
 
-	// 关闭录制器并保存会话记录
-	if recorder != nil {
-		duration := recorder.GetDuration()
-		fileSize := recorder.GetFileSize()
-		recordingPath := recorder.GetRecordingPath()
-
-		recorder.Close()
-
-		// 获取集群名称
-		var cluster models.Cluster
-		clusterName := ""
-		if err := h.db.First(&cluster, clusterID).Error; err == nil {
-			clusterName = cluster.Alias
-			if clusterName == "" {
-				clusterName = cluster.Name
-			}
-		} else {
-			clusterName = fmt.Sprintf("Cluster-%d", clusterID)
-		}
-
-		// 保存会话记录到数据库（所有会话都记录）
-		session := model.TerminalSession{
-			ClusterID:     uint(clusterID),
-			ClusterName:   clusterName,
-			Namespace:     namespace,
-			PodName:       podName,
-			ContainerName: containerName,
-			UserID:        currentUserID.(uint),
-			Username:      username,
-			RecordingPath: recordingPath,
-			Duration:      duration,
-			FileSize:      fileSize,
-			Status:        model.SessionStatusCompleted,
-		}
-
-		h.db.Create(&session)
+	if err != nil && ctx.Err() == nil {
+		podSession.Status = model.SessionStatusFailed
+	}
+	if finishErr := h.finishNodeShellRecording(&podSession, recorder); finishErr != nil {
+		fmt.Printf("保存 Pod 终端会话记录失败: %v\n", finishErr)
 	}
 }
 
@@ -9175,10 +9041,16 @@ func (h *ResourceHandler) PauseWorkload(c *gin.Context) {
 	fmt.Printf("✅ Parsed: ClusterID=%d, Namespace=%s, Name=%s, Type=%s, Paused=%v\n",
 		req.ClusterID, req.Namespace, req.Name, req.Type, req.Paused)
 
-	// 获取 clientset
-	clientset, err := h.clusterService.GetCachedClientset(c.Request.Context(), req.ClusterID)
+	// 使用当前用户凭据；暂停同样需要 Deployment update 权限。
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), req.ClusterID, currentUserID)
 	if err != nil {
-		fmt.Printf("❌ GetCachedClientset error: %v\n", err)
+		if h.handleGetClientsetError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取集群 clientset 失败: " + err.Error(),
@@ -9237,18 +9109,17 @@ func (h *ResourceHandler) PauseWorkload(c *gin.Context) {
 
 // RollbackWorkload 回滚工作负载到指定版本
 func (h *ResourceHandler) RollbackWorkload(c *gin.Context) {
-	fmt.Printf("🔄 RollbackWorkload called\n")
-
 	var req struct {
-		ClusterID uint   `json:"clusterId" binding:"required"`
-		Namespace string `json:"namespace" binding:"required"`
-		Name      string `json:"name" binding:"required"`
-		Type      string `json:"type" binding:"required"`
-		Revision  string `json:"revision" binding:"required"`
+		ClusterID       uint   `json:"clusterId" binding:"required"`
+		Namespace       string `json:"namespace" binding:"required"`
+		Name            string `json:"name" binding:"required"`
+		Type            string `json:"type" binding:"required"`
+		Revision        string `json:"revision" binding:"required"`
+		UID             string `json:"uid"`
+		ResourceVersion string `json:"resourceVersion"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fmt.Printf("❌ Bind error: %v\n", err)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "参数错误: " + err.Error(),
@@ -9256,114 +9127,56 @@ func (h *ResourceHandler) RollbackWorkload(c *gin.Context) {
 		return
 	}
 
-	fmt.Printf("✅ Parsed: ClusterID=%d, Namespace=%s, Name=%s, Type=%s, Revision=%s\n",
-		req.ClusterID, req.Namespace, req.Name, req.Type, req.Revision)
-
-	// 获取 clientset
-	clientset, err := h.clusterService.GetCachedClientset(c.Request.Context(), req.ClusterID)
+	if req.Type != "Deployment" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "历史版本回滚目前仅支持 Deployment"})
+		return
+	}
+	if err := validateDeploymentRevision(req.Revision); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
+		return
+	}
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), req.ClusterID, currentUserID)
 	if err != nil {
-		fmt.Printf("❌ GetCachedClientset error: %v\n", err)
+		if h.handleGetClientsetError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "获取集群 clientset 失败: " + err.Error(),
 		})
 		return
 	}
-	fmt.Printf("✅ Got clientset\n")
-
-	switch req.Type {
-	case "Deployment":
-		fmt.Printf("📦 Processing Deployment rollback...\n")
-
-		// 使用 Kubernetes Rollback API (如果可用) 或者手动回滚
-		// 注意：Kubernetes 1.15+ 移除了 rollout undo 命令，需要使用其他方式
-		// 这里我们使用创建新的 ReplicaSet 的方式来回滚
-
-		// 首先找到对应版本的 ReplicaSet
-		replicaSets, err := clientset.AppsV1().ReplicaSets(req.Namespace).List(c.Request.Context(), metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("app=%s", req.Name), // 假设有 app 标签
-		})
-		if err != nil {
-			fmt.Printf("❌ List ReplicaSets error: %v\n", err)
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "获取 ReplicaSet 列表失败: " + err.Error(),
-			})
+	updated, err := submitDeploymentRollback(c.Request.Context(), clientset, req.Namespace, req.Name, req.Revision, types.UID(req.UID), req.ResourceVersion)
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			c.JSON(http.StatusConflict, gin.H{"code": 409, "message": err.Error()})
 			return
 		}
-
-		// 找到匹配 revision 的 ReplicaSet
-		var targetReplicaSet *appsv1.ReplicaSet
-		for i := range replicaSets.Items {
-			rs := &replicaSets.Items[i]
-			revision := rs.Annotations["deployment.kubernetes.io/revision"]
-			if revision == req.Revision {
-				targetReplicaSet = rs
-				break
-			}
-		}
-
-		if targetReplicaSet == nil {
-			fmt.Printf("❌ Target ReplicaSet not found for revision %s\n", req.Revision)
-			c.JSON(http.StatusNotFound, gin.H{
-				"code":    404,
-				"message": "未找到指定版本的 ReplicaSet",
-			})
-			return
-		}
-
-		fmt.Printf("✅ Found target ReplicaSet: %s\n", targetReplicaSet.Name)
-
-		// 获取当前 Deployment
-		deployment, err := clientset.AppsV1().Deployments(req.Namespace).Get(c.Request.Context(), req.Name, metav1.GetOptions{})
-		if err != nil {
-			fmt.Printf("❌ Get Deployment error: %v\n", err)
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "获取 Deployment 失败: " + err.Error(),
-			})
-			return
-		}
-
-		// 更新 Deployment 的 template 来匹配目标 ReplicaSet
-		deployment.Spec.Template = targetReplicaSet.Spec.Template
-
-		// 更新 Deployment
-		_, err = clientset.AppsV1().Deployments(req.Namespace).Update(c.Request.Context(), deployment, metav1.UpdateOptions{})
-		if err != nil {
-			fmt.Printf("❌ Update Deployment error: %v\n", err)
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "回滚 Deployment 失败: " + err.Error(),
-			})
-			return
-		}
-
-		fmt.Printf("✅ Deployment rolled back successfully\n")
-
-	default:
-		fmt.Printf("❌ Unsupported workload type: %s\n", req.Type)
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "不支持的工作负载类型: " + req.Type,
-		})
+		HandleK8sError(c, err, "Deployment 历史版本")
 		return
 	}
 
-	fmt.Printf("✅ Sending success response\n")
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
-		"message": "回滚成功",
+		"message": "回滚已提交，请在工作负载详情确认更新和就绪状态",
 		"data": gin.H{
-			"revision": req.Revision,
+			"revision":         req.Revision,
+			"submissionStatus": "submitted",
+			"uid":              updated.UID,
+			"generation":       updated.Generation,
+			"resourceVersion":  updated.ResourceVersion,
 		},
 	})
 }
 
 // BatchWorkloadsRequest 批量工作负载操作请求
 type BatchWorkloadsRequest struct {
-	ClusterID  uint                  `json:"clusterId" binding:"required"`
-	Workloads []WorkloadItem        `json:"workloads" binding:"required"`
+	ClusterID uint           `json:"clusterId" binding:"required"`
+	Workloads []WorkloadItem `json:"workloads" binding:"required"`
 }
 
 // WorkloadItem 工作负载项
@@ -9613,6 +9426,44 @@ func (h *ResourceHandler) BatchRestartWorkloads(c *gin.Context) {
 	})
 }
 
+const workloadOriginalReplicasAnnotation = "opshub/original-replicas"
+
+func applyWorkloadStopReplicas(annotations map[string]string, currentReplicas *int32) (map[string]string, *int32) {
+	cur := int32(1)
+	if currentReplicas != nil {
+		cur = *currentReplicas
+	}
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
+	if cur > 0 {
+		annotations[workloadOriginalReplicasAnnotation] = strconv.Itoa(int(cur))
+	} else if _, exists := annotations[workloadOriginalReplicasAnnotation]; !exists {
+		annotations[workloadOriginalReplicasAnnotation] = "0"
+	}
+	zero := int32(0)
+	return annotations, &zero
+}
+
+func applyWorkloadResumeReplicas(annotations map[string]string, currentReplicas *int32, wasPaused bool) (map[string]string, *int32) {
+	cur := int32(1)
+	if currentReplicas != nil {
+		cur = *currentReplicas
+	}
+	target := cur
+	if origStr, ok := annotations[workloadOriginalReplicasAnnotation]; ok {
+		if parsed, parseErr := strconv.ParseInt(strings.TrimSpace(origStr), 10, 32); parseErr == nil && parsed >= 0 {
+			target = int32(parsed)
+		} else if target == 0 {
+			target = 1
+		}
+		delete(annotations, workloadOriginalReplicasAnnotation)
+	} else if !wasPaused && target == 0 {
+		target = 1
+	}
+	return annotations, &target
+}
+
 // BatchPauseWorkloads 批量停止工作负载
 func (h *ResourceHandler) BatchPauseWorkloads(c *gin.Context) {
 	var req BatchWorkloadsRequest
@@ -9662,23 +9513,20 @@ func (h *ResourceHandler) BatchPauseWorkloads(c *gin.Context) {
 
 		switch item.Type {
 		case "Deployment":
-			deployment, err := clientset.AppsV1().Deployments(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
-			if err == nil {
-				deployment.Spec.Paused = true
+			deployment, getErr := clientset.AppsV1().Deployments(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
+			if getErr != nil {
+				err = getErr
+			} else {
+				deployment.Annotations, deployment.Spec.Replicas = applyWorkloadStopReplicas(deployment.Annotations, deployment.Spec.Replicas)
 				_, err = clientset.AppsV1().Deployments(item.Namespace).Update(c.Request.Context(), deployment, metav1.UpdateOptions{})
 			}
 
 		case "StatefulSet":
-			// StatefulSet 不支持 paused，需要通过将副本数设为0来实现"停止"
-			statefulSet, err := clientset.AppsV1().StatefulSets(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
-			if err == nil {
-				// 保存原始副本数
-				if statefulSet.Annotations == nil {
-					statefulSet.Annotations = make(map[string]string)
-				}
-				statefulSet.Annotations["opshub/original-replicas"] = fmt.Sprintf("%d", *statefulSet.Spec.Replicas)
-				zero := int32(0)
-				statefulSet.Spec.Replicas = &zero
+			statefulSet, getErr := clientset.AppsV1().StatefulSets(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
+			if getErr != nil {
+				err = getErr
+			} else {
+				statefulSet.Annotations, statefulSet.Spec.Replicas = applyWorkloadStopReplicas(statefulSet.Annotations, statefulSet.Spec.Replicas)
 				_, err = clientset.AppsV1().StatefulSets(item.Namespace).Update(c.Request.Context(), statefulSet, metav1.UpdateOptions{})
 			}
 
@@ -9770,29 +9618,22 @@ func (h *ResourceHandler) BatchResumeWorkloads(c *gin.Context) {
 
 		switch item.Type {
 		case "Deployment":
-			deployment, err := clientset.AppsV1().Deployments(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
-			if err == nil {
+			deployment, getErr := clientset.AppsV1().Deployments(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
+			if getErr != nil {
+				err = getErr
+			} else {
+				wasPaused := deployment.Spec.Paused
 				deployment.Spec.Paused = false
+				deployment.Annotations, deployment.Spec.Replicas = applyWorkloadResumeReplicas(deployment.Annotations, deployment.Spec.Replicas, wasPaused)
 				_, err = clientset.AppsV1().Deployments(item.Namespace).Update(c.Request.Context(), deployment, metav1.UpdateOptions{})
 			}
 
 		case "StatefulSet":
-			// StatefulSet 恢复副本数
-			statefulSet, err := clientset.AppsV1().StatefulSets(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
-			if err == nil {
-				// 尝试从 annotations 获取原始副本数
-				if originalReplicasStr, ok := statefulSet.Annotations["opshub/original-replicas"]; ok {
-					originalReplicas, err := strconv.ParseInt(originalReplicasStr, 10, 32)
-					if err == nil && originalReplicas > 0 {
-						replicas := int32(originalReplicas)
-						statefulSet.Spec.Replicas = &replicas
-					}
-				} else {
-					// 如果没有保存原始副本数，默认设为1
-					one := int32(1)
-					statefulSet.Spec.Replicas = &one
-				}
-				delete(statefulSet.Annotations, "opshub/original-replicas")
+			statefulSet, getErr := clientset.AppsV1().StatefulSets(item.Namespace).Get(c.Request.Context(), item.Name, metav1.GetOptions{})
+			if getErr != nil {
+				err = getErr
+			} else {
+				statefulSet.Annotations, statefulSet.Spec.Replicas = applyWorkloadResumeReplicas(statefulSet.Annotations, statefulSet.Spec.Replicas, false)
 				_, err = clientset.AppsV1().StatefulSets(item.Namespace).Update(c.Request.Context(), statefulSet, metav1.UpdateOptions{})
 			}
 
@@ -9836,12 +9677,935 @@ type FileInfo struct {
 	Name    string `json:"name"`
 	Size    string `json:"size"`
 	Mode    string `json:"mode"`
+	Type    string `json:"type"`
 	IsDir   bool   `json:"isDir"`
 	ModTime string `json:"modTime"`
 	User    string `json:"user"`
 	Group   string `json:"group"`
 	Link    string `json:"link"`
 	Path    string `json:"path"`
+}
+
+const (
+	containerFileListLimit          = 500
+	containerFileMaxUploadBytes     = int64(100 * 1024 * 1024)
+	containerFileMaxDownloadBytes   = int64(100 * 1024 * 1024)
+	containerFileMaxPreviewBytes    = int64(1 * 1024 * 1024)
+	containerFileMaxEditBytes       = int64(1 * 1024 * 1024)
+	containerFileListTimeout        = 15 * time.Second
+	containerFileDownloadTimeout    = 120 * time.Second
+	containerFileUploadTimeout      = 120 * time.Second
+	containerFileWriteTimeout       = 30 * time.Second
+	containerFileCapabilityTimeout  = 10 * time.Second
+	containerFileMultipartOverhead  = int64(10 * 1024 * 1024)
+	containerFileDefaultHTTPMessage = "容器文件操作失败"
+)
+
+type containerFileAPIError struct {
+	status    int
+	code      int
+	errorCode string
+	message   string
+}
+
+type containerFileOperationRequest struct {
+	ClusterID     interface{} `json:"clusterId"`
+	ClusterIDAlt  interface{} `json:"cluster_id"`
+	Namespace     string      `json:"namespace"`
+	PodName       string      `json:"podName"`
+	ContainerName string      `json:"containerName"`
+	Path          string      `json:"path"`
+	TargetPath    string      `json:"targetPath"`
+	Overwrite     bool        `json:"overwrite"`
+	Content       string      `json:"content"`
+}
+
+type containerFileCapabilities struct {
+	CanList              bool              `json:"canList"`
+	CanReadFile          bool              `json:"canReadFile"`
+	CanDownload          bool              `json:"canDownload"`
+	CanDownloadFile      bool              `json:"canDownloadFile"`
+	CanDownloadDirectory bool              `json:"canDownloadDirectory"`
+	CanUpload            bool              `json:"canUpload"`
+	CanUploadFile        bool              `json:"canUploadFile"`
+	CanWrite             bool              `json:"canWrite"`
+	CanCreateFile        bool              `json:"canCreateFile"`
+	CanCreateDirectory   bool              `json:"canCreateDirectory"`
+	CanRename            bool              `json:"canRename"`
+	CanDelete            bool              `json:"canDelete"`
+	CanPreview           bool              `json:"canPreview"`
+	CanEdit              bool              `json:"canEdit"`
+	CanOpenTerminal      bool              `json:"canOpenTerminal"`
+	HasSh                bool              `json:"hasSh"`
+	HasBinSh             bool              `json:"hasBinSh"`
+	HasLs                bool              `json:"hasLs"`
+	HasLsDirect          bool              `json:"hasLsDirect"`
+	HasStat              bool              `json:"hasStat"`
+	HasFind              bool              `json:"hasFind"`
+	HasCat               bool              `json:"hasCat"`
+	HasWc                bool              `json:"hasWc"`
+	HasTr                bool              `json:"hasTr"`
+	HasDD                bool              `json:"hasDd"`
+	HasDirname           bool              `json:"hasDirname"`
+	HasBase64            bool              `json:"hasBase64"`
+	HasTar               bool              `json:"hasTar"`
+	HasMkdir             bool              `json:"hasMkdir"`
+	HasRm                bool              `json:"hasRm"`
+	HasRmdir             bool              `json:"hasRmdir"`
+	HasMv                bool              `json:"hasMv"`
+	Mode                 string            `json:"mode"`
+	UnsupportedReason    string            `json:"unsupportedReason"`
+	MissingCommands      []string          `json:"missingCommands"`
+	AvailableCommands    []string          `json:"availableCommands"`
+	DisabledReasons      map[string]string `json:"disabledReasons"`
+	User                 string            `json:"user"`
+	UID                  string            `json:"uid"`
+	GID                  string            `json:"gid"`
+	Home                 string            `json:"home"`
+	Workdir              string            `json:"workdir"`
+}
+
+type containerFilePreviewResponse struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	Truncated bool   `json:"truncated"`
+	Encoding  string `json:"encoding"`
+	Content   string `json:"content"`
+}
+
+func (e *containerFileAPIError) Error() string {
+	return e.message
+}
+
+func newContainerFileAPIError(status int, errorCode string, message string) *containerFileAPIError {
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	return &containerFileAPIError{
+		status:    status,
+		code:      status,
+		errorCode: errorCode,
+		message:   message,
+	}
+}
+
+func writeContainerFileAPIError(c *gin.Context, err error) {
+	apiErr, ok := err.(*containerFileAPIError)
+	if !ok {
+		apiErr = newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", containerFileDefaultHTTPMessage+": "+err.Error())
+	}
+	c.JSON(apiErr.status, gin.H{
+		"code":      apiErr.code,
+		"errorCode": apiErr.errorCode,
+		"msg":       apiErr.message,
+		"message":   apiErr.message,
+	})
+}
+
+func containerFileErrorDetails(err error) (string, string) {
+	apiErr, ok := err.(*containerFileAPIError)
+	if !ok {
+		if err == nil {
+			return "", ""
+		}
+		return "UNKNOWN_ERROR", err.Error()
+	}
+	return apiErr.errorCode, apiErr.message
+}
+
+func containerFileErrorCode(err error) string {
+	apiErr, ok := err.(*containerFileAPIError)
+	if !ok || apiErr == nil {
+		return ""
+	}
+	return apiErr.errorCode
+}
+
+func parseContainerFileClusterID(value string) (uint, *containerFileAPIError) {
+	clusterID, err := strconv.Atoi(value)
+	if err != nil || clusterID <= 0 {
+		return 0, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "无效的集群ID")
+	}
+	return uint(clusterID), nil
+}
+
+func cleanContainerPath(raw string, defaultRoot bool) (string, *containerFileAPIError) {
+	if raw == "" {
+		if defaultRoot {
+			return "/", nil
+		}
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "缺少文件路径")
+	}
+	for _, r := range raw {
+		if r == 0 || r < 32 || r == 127 {
+			return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "路径包含非法字符")
+		}
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "路径必须以 / 开头")
+	}
+	cleaned := pathpkg.Clean(raw)
+	if cleaned == "." {
+		cleaned = "/"
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned, nil
+}
+
+func sanitizeContainerUploadTarget(dir string, filename string) (string, *containerFileAPIError) {
+	if strings.TrimSpace(filename) == "" {
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "上传文件名不能为空")
+	}
+	normalizedName := strings.ReplaceAll(filename, "\\", "/")
+	for _, r := range normalizedName {
+		if r == 0 || r < 32 || r == 127 {
+			return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "上传文件名包含非法字符")
+		}
+	}
+	baseName := pathpkg.Base(normalizedName)
+	if baseName == "." || baseName == "/" || baseName == "" {
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "上传文件名无效")
+	}
+	targetPath := pathpkg.Join(dir, baseName)
+	if !strings.HasPrefix(targetPath, "/") {
+		targetPath = "/" + targetPath
+	}
+	return targetPath, nil
+}
+
+func sanitizeContainerFileChildPath(dir string, name string) (string, *containerFileAPIError) {
+	if strings.TrimSpace(name) == "" {
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "名称不能为空")
+	}
+	normalizedName := strings.ReplaceAll(name, "\\", "/")
+	for _, r := range normalizedName {
+		if r == 0 || r < 32 || r == 127 {
+			return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "名称包含非法字符")
+		}
+	}
+	if normalizedName == "." || normalizedName == ".." || strings.Contains(normalizedName, "/") {
+		return "", newContainerFileAPIError(http.StatusBadRequest, "INVALID_PATH", "名称不能包含路径分隔符")
+	}
+	targetPath := pathpkg.Join(dir, normalizedName)
+	if !strings.HasPrefix(targetPath, "/") {
+		targetPath = "/" + targetPath
+	}
+	return targetPath, nil
+}
+
+func isHighRiskContainerWritePath(pathValue string) bool {
+	switch pathValue {
+	case "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHighRiskContainerWriteTarget(pathValue string) bool {
+	cleaned := pathpkg.Clean(pathValue)
+	if cleaned == "." {
+		cleaned = "/"
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	if isHighRiskContainerWritePath(cleaned) {
+		return true
+	}
+	return isHighRiskContainerWritePath(pathpkg.Dir(cleaned))
+}
+
+func getContainerFileClusterID(c *gin.Context) (uint, *containerFileAPIError) {
+	clusterIDStr := c.Query("cluster_id")
+	if clusterIDStr == "" {
+		clusterIDStr = c.Query("clusterId")
+	}
+	return parseContainerFileClusterID(clusterIDStr)
+}
+
+func getContainerFilePostClusterID(c *gin.Context) (uint, *containerFileAPIError) {
+	clusterIDStr := c.PostForm("cluster_id")
+	if clusterIDStr == "" {
+		clusterIDStr = c.PostForm("clusterId")
+	}
+	return parseContainerFileClusterID(clusterIDStr)
+}
+
+func parseContainerFileClusterIDValue(value interface{}) (uint, bool, *containerFileAPIError) {
+	switch v := value.(type) {
+	case nil:
+		return 0, false, nil
+	case float64:
+		if v <= 0 || v != float64(uint(v)) {
+			return 0, true, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "无效的集群ID")
+		}
+		return uint(v), true, nil
+	case int:
+		if v <= 0 {
+			return 0, true, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "无效的集群ID")
+		}
+		return uint(v), true, nil
+	case uint:
+		if v == 0 {
+			return 0, true, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "无效的集群ID")
+		}
+		return v, true, nil
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return 0, false, nil
+		}
+		clusterID, apiErr := parseContainerFileClusterID(v)
+		return clusterID, true, apiErr
+	default:
+		return 0, true, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "无效的集群ID")
+	}
+}
+
+func bindContainerFileOperationRequest(c *gin.Context) (containerFileOperationRequest, uint, *containerFileAPIError) {
+	var req containerFileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		return req, 0, newContainerFileAPIError(http.StatusBadRequest, "INVALID_REQUEST", "请求体无效: "+err.Error())
+	}
+	clusterID, found, apiErr := parseContainerFileClusterIDValue(req.ClusterID)
+	if apiErr != nil {
+		return req, 0, apiErr
+	}
+	if !found {
+		clusterID, found, apiErr = parseContainerFileClusterIDValue(req.ClusterIDAlt)
+		if apiErr != nil {
+			return req, 0, apiErr
+		}
+	}
+	if !found || clusterID == 0 {
+		return req, 0, newContainerFileAPIError(http.StatusBadRequest, "INVALID_CLUSTER_ID", "缺少集群ID")
+	}
+	if req.Namespace == "" || req.PodName == "" || req.ContainerName == "" {
+		return req, 0, newContainerFileAPIError(http.StatusBadRequest, "INVALID_REQUEST", "缺少 Pod 或容器参数")
+	}
+	return req, clusterID, nil
+}
+
+func containerFileExecURL(restConfig *rest.Config, namespace string, podName string, containerName string, command []string, stdin bool) (*url.URL, *containerFileAPIError) {
+	serverURL, err := url.Parse(restConfig.Host)
+	if err != nil {
+		return nil, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "解析集群 URL 失败: "+err.Error())
+	}
+	query := url.Values{}
+	query.Set("container", containerName)
+	query.Set("stdin", strconv.FormatBool(stdin))
+	query.Set("stdout", "true")
+	query.Set("stderr", "true")
+	query.Set("tty", "false")
+	for _, part := range command {
+		query.Add("command", part)
+	}
+	return &url.URL{
+		Scheme:   serverURL.Scheme,
+		Host:     serverURL.Host,
+		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", namespace, podName),
+		RawQuery: query.Encode(),
+	}, nil
+}
+
+func isContainerCommandMissing(lower string, command string) bool {
+	command = strings.ToLower(command)
+	patterns := []string{
+		fmt.Sprintf(`"%s": executable file not found`, command),
+		fmt.Sprintf(`'%s': executable file not found`, command),
+		command + ": executable file not found",
+		command + ": not found",
+		command + ": command not found",
+		" " + command + ": not found",
+		"/bin/" + command + ": not found",
+		"/usr/bin/" + command + ": not found",
+	}
+	for _, pattern := range patterns {
+		if strings.Contains(lower, pattern) {
+			return true
+		}
+	}
+	if command == "sh" {
+		return strings.Contains(lower, "exec: \"sh\"") ||
+			strings.Contains(lower, "exec: 'sh'") ||
+			strings.Contains(lower, "exec: \"/bin/sh\"") ||
+			strings.Contains(lower, "/bin/sh: no such file or directory")
+	}
+	return false
+}
+
+func classifyContainerFileExecError(err error, stderr string) *containerFileAPIError {
+	lower := strings.ToLower(stderr + " " + err.Error())
+	switch {
+	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "i/o timeout"):
+		return newContainerFileAPIError(http.StatusGatewayTimeout, "EXEC_TIMEOUT", "容器命令执行超时")
+	case strings.Contains(lower, "pods/exec") && strings.Contains(lower, "forbidden"):
+		return newContainerFileAPIError(http.StatusForbidden, "EXEC_FORBIDDEN", "当前账号无容器 exec 权限")
+	case isContainerCommandMissing(lower, "sh"):
+		return newContainerFileAPIError(http.StatusConflict, "SHELL_NOT_FOUND", "容器内缺少 shell，无法执行当前文件操作")
+	case isContainerCommandMissing(lower, "ls"):
+		return newContainerFileAPIError(http.StatusConflict, "LIST_COMMAND_NOT_FOUND", "容器内缺少 ls，无法列出目录")
+	case isContainerCommandMissing(lower, "base64"):
+		return newContainerFileAPIError(http.StatusConflict, "BASE64_NOT_FOUND", "容器内缺少 base64，无法执行当前文件操作")
+	case isContainerCommandMissing(lower, "tar"):
+		return newContainerFileAPIError(http.StatusConflict, "TAR_NOT_FOUND", "容器内缺少 tar，无法执行当前文件操作")
+	case strings.Contains(lower, "path_not_found") || strings.Contains(lower, "no such file or directory"):
+		return newContainerFileAPIError(http.StatusNotFound, "PATH_NOT_FOUND", "路径不存在")
+	case strings.Contains(lower, "path_is_directory") || strings.Contains(lower, "is a directory"):
+		return newContainerFileAPIError(http.StatusConflict, "PATH_IS_DIRECTORY", "目标路径是目录")
+	case strings.Contains(lower, "path_not_directory"):
+		return newContainerFileAPIError(http.StatusConflict, "PATH_NOT_DIRECTORY", "当前路径不是目录")
+	case strings.Contains(lower, "path_is_file") || strings.Contains(lower, "not a directory"):
+		return newContainerFileAPIError(http.StatusConflict, "PATH_IS_FILE", "目标路径不是目录")
+	case strings.Contains(lower, "file_too_large"):
+		return newContainerFileAPIError(http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "文件超过允许下载大小")
+	case strings.Contains(lower, "upload_too_large"):
+		return newContainerFileAPIError(http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE", "上传文件超过 100 MiB 限制")
+	case strings.Contains(lower, "path_exists") || strings.Contains(lower, "file exists"):
+		return newContainerFileAPIError(http.StatusConflict, "PATH_EXISTS", "目标路径已存在")
+	case strings.Contains(lower, "directory_not_empty") || strings.Contains(lower, "directory not empty"):
+		return newContainerFileAPIError(http.StatusConflict, "DIRECTORY_NOT_EMPTY", "目录非空，当前不支持递归删除")
+	case strings.Contains(lower, "permission denied") || strings.Contains(lower, "forbidden"):
+		return newContainerFileAPIError(http.StatusForbidden, "PERMISSION_DENIED", "没有权限访问该路径或执行容器命令")
+	case strings.Contains(lower, "not found") && (strings.Contains(lower, "sh") || strings.Contains(lower, "ls") || strings.Contains(lower, "base64") || strings.Contains(lower, "tar")):
+		return newContainerFileAPIError(http.StatusConflict, "COMMAND_NOT_FOUND", "容器内缺少必要命令")
+	default:
+		message := strings.TrimSpace(stderr)
+		if message == "" {
+			message = err.Error()
+		}
+		return newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "执行容器命令失败: "+message)
+	}
+}
+
+func (h *ResourceHandler) prepareContainerFileExec(c *gin.Context, clusterID uint, namespace string, podName string, containerName string) (*rest.Config, *containerFileAPIError) {
+	if namespace == "" || podName == "" || containerName == "" {
+		return nil, newContainerFileAPIError(http.StatusBadRequest, "INVALID_REQUEST", "缺少必要参数")
+	}
+
+	currentUserID, ok := GetCurrentUserID(c)
+	if !ok {
+		return nil, newContainerFileAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "未授权")
+	}
+
+	clientset, err := h.clusterService.GetClientsetForUser(c.Request.Context(), clusterID, currentUserID)
+	if err != nil {
+		return nil, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "获取集群连接失败: "+err.Error())
+	}
+
+	pod, err := clientset.CoreV1().Pods(namespace).Get(c.Request.Context(), podName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, newContainerFileAPIError(http.StatusNotFound, "POD_NOT_FOUND", "Pod 不存在")
+		}
+		if apierrors.IsForbidden(err) {
+			return nil, newContainerFileAPIError(http.StatusForbidden, "PERMISSION_DENIED", "没有权限读取 Pod")
+		}
+		return nil, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "获取 Pod 失败: "+err.Error())
+	}
+
+	if pod.Status.Phase != v1.PodRunning {
+		return nil, newContainerFileAPIError(http.StatusConflict, "POD_NOT_RUNNING", "Pod 当前不是 Running 状态")
+	}
+
+	status, found := findContainerStatusForFileBrowser(pod, containerName)
+	if !found {
+		return nil, newContainerFileAPIError(http.StatusNotFound, "CONTAINER_NOT_FOUND", "容器不存在")
+	}
+	if status.State.Running == nil {
+		switch {
+		case status.State.Waiting != nil:
+			message := "容器未运行"
+			if status.State.Waiting.Reason != "" {
+				message += ": " + status.State.Waiting.Reason
+			}
+			return nil, newContainerFileAPIError(http.StatusConflict, "CONTAINER_NOT_RUNNING", message)
+		case status.State.Terminated != nil:
+			message := "容器已终止"
+			if status.State.Terminated.Reason != "" {
+				message += ": " + status.State.Terminated.Reason
+			}
+			return nil, newContainerFileAPIError(http.StatusConflict, "CONTAINER_NOT_RUNNING", message)
+		default:
+			return nil, newContainerFileAPIError(http.StatusConflict, "CONTAINER_NOT_RUNNING", "容器未运行")
+		}
+	}
+
+	restConfig, err := h.clusterService.GetRESTConfigForUser(c.Request.Context(), clusterID, currentUserID)
+	if err != nil {
+		return nil, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "获取集群配置失败: "+err.Error())
+	}
+	return restConfig, nil
+}
+
+func findContainerStatusForFileBrowser(pod *v1.Pod, containerName string) (v1.ContainerStatus, bool) {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == containerName {
+			return status, true
+		}
+	}
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.Name == containerName {
+			return status, true
+		}
+	}
+	for _, status := range pod.Status.EphemeralContainerStatuses {
+		if status.Name == containerName {
+			return status, true
+		}
+	}
+	return v1.ContainerStatus{}, false
+}
+
+func (h *ResourceHandler) streamContainerFileCommand(ctx context.Context, restConfig *rest.Config, namespace string, podName string, containerName string, command []string, stdin io.Reader, stdout io.Writer, stderr *bytes.Buffer, timeout time.Duration) *containerFileAPIError {
+	execURL, apiErr := containerFileExecURL(restConfig, namespace, podName, containerName, command, stdin != nil)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	executor, err := remotecommand.NewSPDYExecutor(restConfig, http.MethodPost, execURL)
+	if err != nil {
+		return newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "创建 executor 失败: "+err.Error())
+	}
+
+	streamCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if err := executor.StreamWithContext(streamCtx, remotecommand.StreamOptions{
+		Stdin:  stdin,
+		Stdout: stdout,
+		Stderr: stderr,
+		Tty:    false,
+	}); err != nil {
+		if errors.Is(streamCtx.Err(), context.DeadlineExceeded) {
+			return newContainerFileAPIError(http.StatusGatewayTimeout, "EXEC_TIMEOUT", "容器命令执行超时")
+		}
+		return classifyContainerFileExecError(err, stderr.String())
+	}
+	return nil
+}
+
+func removeBase64Whitespace(value string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\n', '\r', '\t', ' ':
+			return -1
+		default:
+			return r
+		}
+	}, value)
+}
+
+func newContainerFileCapabilities() containerFileCapabilities {
+	return containerFileCapabilities{
+		Mode:              "unknown",
+		MissingCommands:   []string{},
+		AvailableCommands: []string{},
+		DisabledReasons:   map[string]string{},
+	}
+}
+
+func containerFileCapabilityCommandState(caps containerFileCapabilities) map[string]bool {
+	return map[string]bool{
+		"sh":      caps.HasSh,
+		"/bin/sh": caps.HasBinSh,
+		"ls":      caps.HasLs || caps.HasLsDirect,
+		"stat":    caps.HasStat,
+		"find":    caps.HasFind,
+		"cat":     caps.HasCat,
+		"wc":      caps.HasWc,
+		"tr":      caps.HasTr,
+		"dd":      caps.HasDD,
+		"dirname": caps.HasDirname,
+		"base64":  caps.HasBase64,
+		"tar":     caps.HasTar,
+		"mkdir":   caps.HasMkdir,
+		"rm":      caps.HasRm,
+		"rmdir":   caps.HasRmdir,
+		"mv":      caps.HasMv,
+	}
+}
+
+func missingContainerFileCommands(caps containerFileCapabilities, deps ...string) []string {
+	if !caps.HasSh {
+		for _, dep := range deps {
+			if dep == "sh" {
+				return []string{"sh"}
+			}
+		}
+	}
+	state := containerFileCapabilityCommandState(caps)
+	missing := make([]string, 0, len(deps))
+	for _, dep := range deps {
+		if !state[dep] {
+			missing = append(missing, dep)
+		}
+	}
+	return missing
+}
+
+func formatContainerFileDisabledReason(action string, missing []string) string {
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("缺少 %s，无法%s", strings.Join(missing, "/"), action)
+}
+
+func setContainerFileDisabledReason(caps *containerFileCapabilities, key string, action string, deps ...string) {
+	if caps.DisabledReasons == nil {
+		caps.DisabledReasons = map[string]string{}
+	}
+	if reason := formatContainerFileDisabledReason(action, missingContainerFileCommands(*caps, deps...)); reason != "" {
+		caps.DisabledReasons[key] = reason
+	}
+}
+
+func finalizeContainerFileCapabilities(caps *containerFileCapabilities) {
+	if caps.DisabledReasons == nil {
+		caps.DisabledReasons = map[string]string{}
+	}
+	if caps.HasLsDirect {
+		caps.HasLs = true
+	}
+
+	caps.CanList = caps.HasLsDirect || (caps.HasSh && caps.HasLs)
+	caps.CanReadFile = caps.HasSh && caps.HasBase64 && caps.HasWc && caps.HasTr
+	caps.CanDownloadFile = caps.CanReadFile
+	caps.CanDownloadDirectory = caps.HasSh && caps.HasTar
+	caps.CanUploadFile = caps.HasSh && caps.HasBase64 && caps.HasDirname
+	caps.CanCreateFile = caps.HasSh && caps.HasDirname
+	caps.CanCreateDirectory = caps.HasSh && caps.HasMkdir
+	caps.CanRename = caps.HasSh && caps.HasDirname && caps.HasMv
+	caps.CanDelete = caps.HasSh && caps.HasRm && caps.HasRmdir
+	caps.CanPreview = caps.HasSh && caps.HasBase64 && caps.HasWc && caps.HasTr && caps.HasDD
+	caps.CanEdit = caps.HasSh && caps.HasBase64 && caps.HasDirname
+	caps.CanOpenTerminal = caps.HasBinSh
+
+	// Legacy fields kept for older frontends.
+	caps.CanDownload = caps.CanDownloadFile
+	caps.CanUpload = caps.CanUploadFile
+	caps.CanWrite = caps.CanUploadFile || caps.CanCreateFile || caps.CanCreateDirectory || caps.CanRename || caps.CanDelete || caps.CanEdit
+
+	state := containerFileCapabilityCommandState(*caps)
+	order := []string{"sh", "/bin/sh", "ls", "stat", "find", "cat", "wc", "tr", "dd", "dirname", "base64", "tar", "mkdir", "rm", "rmdir", "mv"}
+	availableCommands := make([]string, 0, len(order))
+	missingCommands := make([]string, 0, len(order))
+	for _, command := range order {
+		if state[command] {
+			availableCommands = append(availableCommands, command)
+			continue
+		}
+		if caps.HasSh || command == "sh" || command == "ls" {
+			missingCommands = append(missingCommands, command)
+		}
+	}
+	caps.AvailableCommands = availableCommands
+	caps.MissingCommands = missingCommands
+
+	if !caps.CanList {
+		switch {
+		case !caps.HasSh && !caps.HasLs:
+			caps.UnsupportedReason = "UNSUPPORTED_CONTAINER"
+			caps.DisabledReasons["list"] = "缺少 sh/ls，无法列出目录"
+		case !caps.HasSh:
+			caps.UnsupportedReason = "SHELL_NOT_FOUND"
+			caps.DisabledReasons["list"] = "缺少 sh，无法列出目录"
+		case !caps.HasLs:
+			caps.UnsupportedReason = "LIST_COMMAND_NOT_FOUND"
+			caps.DisabledReasons["list"] = "缺少 ls，无法列出目录"
+		default:
+			caps.UnsupportedReason = "UNSUPPORTED_CONTAINER"
+			caps.DisabledReasons["list"] = "当前容器不支持列出目录"
+		}
+		caps.Mode = "unsupported"
+	} else {
+		caps.UnsupportedReason = ""
+		coreWrites := []bool{caps.CanUploadFile, caps.CanCreateFile, caps.CanCreateDirectory, caps.CanRename, caps.CanDelete}
+		hasAnyWrite := false
+		hasAllCoreWrite := true
+		for _, enabled := range coreWrites {
+			hasAnyWrite = hasAnyWrite || enabled
+			hasAllCoreWrite = hasAllCoreWrite && enabled
+		}
+		hasAnyRead := caps.CanReadFile || caps.CanPreview || caps.CanDownloadFile
+		switch {
+		case hasAnyRead && hasAllCoreWrite:
+			caps.Mode = "full"
+		case hasAnyRead && hasAnyWrite:
+			caps.Mode = "partial"
+		case hasAnyRead:
+			caps.Mode = "readonly"
+		default:
+			caps.Mode = "listOnly"
+		}
+	}
+
+	if !caps.CanDownloadFile {
+		setContainerFileDisabledReason(caps, "download", "下载文件", "sh", "base64", "wc", "tr")
+	}
+	if !caps.CanDownloadDirectory {
+		setContainerFileDisabledReason(caps, "downloadDirectory", "下载目录", "sh", "tar")
+	}
+	if !caps.CanUploadFile {
+		setContainerFileDisabledReason(caps, "upload", "上传文件", "sh", "base64", "dirname")
+	}
+	if !caps.CanCreateFile {
+		setContainerFileDisabledReason(caps, "createFile", "创建文件", "sh", "dirname")
+	}
+	if !caps.CanCreateDirectory {
+		setContainerFileDisabledReason(caps, "createDirectory", "创建目录", "sh", "mkdir")
+	}
+	if !caps.CanRename {
+		setContainerFileDisabledReason(caps, "rename", "重命名", "sh", "dirname", "mv")
+	}
+	if !caps.CanDelete {
+		setContainerFileDisabledReason(caps, "delete", "删除文件或目录", "sh", "rm", "rmdir")
+	}
+	if !caps.CanPreview {
+		setContainerFileDisabledReason(caps, "preview", "预览文件", "sh", "base64", "wc", "tr", "dd")
+	}
+	if !caps.CanEdit {
+		setContainerFileDisabledReason(caps, "edit", "保存编辑", "sh", "base64", "dirname")
+	}
+	if !caps.CanOpenTerminal {
+		caps.DisabledReasons["terminal"] = "缺少 /bin/sh，无法打开交互式终端"
+	}
+}
+
+func parseContainerFileCapabilityOutput(output string) containerFileCapabilities {
+	caps := newContainerFileCapabilities()
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		value := strings.TrimSpace(parts[1])
+		boolValue := value == "true" || value == "1" || value == "yes"
+		switch key {
+		case "hasSh":
+			caps.HasSh = boolValue
+		case "hasBinSh":
+			caps.HasBinSh = boolValue
+		case "hasLs":
+			caps.HasLs = boolValue
+		case "hasLsDirect":
+			caps.HasLsDirect = boolValue
+		case "hasStat":
+			caps.HasStat = boolValue
+		case "hasFind":
+			caps.HasFind = boolValue
+		case "hasCat":
+			caps.HasCat = boolValue
+		case "hasWc":
+			caps.HasWc = boolValue
+		case "hasTr":
+			caps.HasTr = boolValue
+		case "hasDd":
+			caps.HasDD = boolValue
+		case "hasDirname":
+			caps.HasDirname = boolValue
+		case "hasBase64":
+			caps.HasBase64 = boolValue
+		case "hasTar":
+			caps.HasTar = boolValue
+		case "hasMkdir":
+			caps.HasMkdir = boolValue
+		case "hasRm":
+			caps.HasRm = boolValue
+		case "hasRmdir":
+			caps.HasRmdir = boolValue
+		case "hasMv":
+			caps.HasMv = boolValue
+		case "user":
+			caps.User = value
+		case "uid":
+			caps.UID = value
+		case "gid":
+			caps.GID = value
+		case "home":
+			caps.Home = value
+		case "workdir":
+			caps.Workdir = value
+		}
+	}
+	finalizeContainerFileCapabilities(&caps)
+	return caps
+}
+
+func (h *ResourceHandler) collectContainerFileCapabilities(ctx context.Context, restConfig *rest.Config, namespace string, podName string, containerName string) (containerFileCapabilities, *containerFileAPIError) {
+	caps := newContainerFileCapabilities()
+
+	var directStdout bytes.Buffer
+	var directStderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(ctx, restConfig, namespace, podName, containerName, []string{"ls", "-lan", "/"}, nil, &directStdout, &directStderr, containerFileCapabilityTimeout); apiErr == nil {
+		caps.HasLsDirect = true
+		caps.HasLs = true
+	} else {
+		switch containerFileErrorCode(apiErr) {
+		case "EXEC_FORBIDDEN", "EXEC_TIMEOUT":
+			return caps, apiErr
+		}
+	}
+
+	var binShStdout bytes.Buffer
+	var binShStderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(ctx, restConfig, namespace, podName, containerName, []string{"/bin/sh", "-c", "echo shell-ok"}, nil, &binShStdout, &binShStderr, containerFileCapabilityTimeout); apiErr == nil {
+		caps.HasBinSh = true
+	} else {
+		switch containerFileErrorCode(apiErr) {
+		case "EXEC_FORBIDDEN", "EXEC_TIMEOUT":
+			return caps, apiErr
+		}
+	}
+
+	shellProbeScript := `set +e
+has(){ command -v "$1" >/dev/null 2>&1 && echo true || echo false; }
+printf 'hasSh=%s\n' "$(has sh)"
+printf 'hasBinSh=%s\n' "$([ -x /bin/sh ] && echo true || echo false)"
+printf 'hasLs=%s\n' "$(has ls)"
+printf 'hasStat=%s\n' "$(has stat)"
+printf 'hasFind=%s\n' "$(has find)"
+printf 'hasCat=%s\n' "$(has cat)"
+printf 'hasWc=%s\n' "$(has wc)"
+printf 'hasTr=%s\n' "$(has tr)"
+printf 'hasDd=%s\n' "$(has dd)"
+printf 'hasDirname=%s\n' "$(has dirname)"
+printf 'hasBase64=%s\n' "$(has base64)"
+printf 'hasTar=%s\n' "$(has tar)"
+printf 'hasMkdir=%s\n' "$(has mkdir)"
+printf 'hasRm=%s\n' "$(has rm)"
+printf 'hasRmdir=%s\n' "$(has rmdir)"
+printf 'hasMv=%s\n' "$(has mv)"
+printf 'user=%s\n' "$(id -un 2>/dev/null || whoami 2>/dev/null || echo unknown)"
+printf 'uid=%s\n' "$(id -u 2>/dev/null || echo '')"
+printf 'gid=%s\n' "$(id -g 2>/dev/null || echo '')"
+printf 'home=%s\n' "${HOME:-}"
+printf 'workdir=%s\n' "$(pwd 2>/dev/null || echo /)"`
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	shellCommand := []string{"sh", "-c", shellProbeScript}
+	apiErr := h.streamContainerFileCommand(ctx, restConfig, namespace, podName, containerName, shellCommand, nil, &stdout, &stderr, containerFileCapabilityTimeout)
+	if apiErr != nil && containerFileErrorCode(apiErr) == "SHELL_NOT_FOUND" && caps.HasBinSh {
+		stdout.Reset()
+		stderr.Reset()
+		shellCommand = []string{"/bin/sh", "-c", shellProbeScript}
+		apiErr = h.streamContainerFileCommand(ctx, restConfig, namespace, podName, containerName, shellCommand, nil, &stdout, &stderr, containerFileCapabilityTimeout)
+	}
+	if apiErr != nil {
+		switch containerFileErrorCode(apiErr) {
+		case "SHELL_NOT_FOUND", "COMMAND_NOT_FOUND":
+			finalizeContainerFileCapabilities(&caps)
+			return caps, nil
+		case "EXEC_FORBIDDEN", "EXEC_TIMEOUT":
+			return caps, apiErr
+		default:
+			if caps.HasLsDirect {
+				finalizeContainerFileCapabilities(&caps)
+				return caps, nil
+			}
+			return caps, apiErr
+		}
+	}
+
+	shellCaps := parseContainerFileCapabilityOutput(stdout.String())
+	if caps.HasBinSh {
+		shellCaps.HasBinSh = true
+	}
+	if caps.HasLsDirect {
+		shellCaps.HasLsDirect = true
+		shellCaps.HasLs = true
+		finalizeContainerFileCapabilities(&shellCaps)
+	}
+	return shellCaps, nil
+}
+
+func parseContainerFilePreviewOutput(output string, requestPath string) (containerFilePreviewResponse, *containerFileAPIError) {
+	payload := containerFilePreviewResponse{
+		Path:     requestPath,
+		Encoding: "utf-8",
+	}
+	const marker = "\nCONTENT_BEGIN\n"
+	markerIndex := strings.Index(output, marker)
+	if markerIndex < 0 {
+		return payload, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "解析预览输出失败")
+	}
+
+	meta := output[:markerIndex]
+	content := output[markerIndex+len(marker):]
+	for _, line := range strings.Split(meta, "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		value := strings.TrimSpace(parts[1])
+		switch key {
+		case "SIZE":
+			size, _ := strconv.ParseInt(value, 10, 64)
+			payload.Size = size
+		case "TRUNCATED":
+			payload.Truncated = value == "true" || value == "1"
+		}
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(removeBase64Whitespace(content))
+	if err != nil {
+		return payload, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "解析预览内容失败: "+err.Error())
+	}
+	payload.Content = string(decoded)
+	return payload, nil
+}
+
+func (h *ResourceHandler) recordContainerFileAudit(ctx context.Context, c *gin.Context, clusterID uint, namespace string, podName string, podUID string, containerName string, pathValue string, targetPath string, action string, result string, errorCode string, message string, bytesValue int64) {
+	if h == nil || h.db == nil || clusterID == 0 || action == "" {
+		return
+	}
+	userID, _ := GetCurrentUserID(c)
+	item := model.ContainerFileAudit{
+		ClusterID:     uint64(clusterID),
+		Namespace:     namespace,
+		PodName:       podName,
+		PodUID:        podUID,
+		ContainerName: containerName,
+		Path:          pathValue,
+		TargetPath:    targetPath,
+		Action:        action,
+		Result:        result,
+		ErrorCode:     errorCode,
+		Message:       message,
+		Bytes:         bytesValue,
+		OperatorID:    uint64(userID),
+		OperatorName:  currentKubernetesUsername(c),
+		ClientIP:      c.ClientIP(),
+	}
+	_ = h.db.WithContext(ctx).Create(&item).Error
+}
+
+func (h *ResourceHandler) failContainerFileWrite(c *gin.Context, err error, clusterID uint, namespace string, podName string, containerName string, pathValue string, targetPath string, action string, bytesValue int64) {
+	errorCode, message := containerFileErrorDetails(err)
+	h.recordContainerFileAudit(c.Request.Context(), c, clusterID, namespace, podName, "", containerName, pathValue, targetPath, action, "failed", errorCode, message, bytesValue)
+	writeContainerFileAPIError(c, err)
+}
+
+func (h *ResourceHandler) successContainerFileWrite(c *gin.Context, clusterID uint, namespace string, podName string, containerName string, pathValue string, targetPath string, action string, message string, bytesValue int64) {
+	h.recordContainerFileAudit(c.Request.Context(), c, clusterID, namespace, podName, "", containerName, pathValue, targetPath, action, "success", "", message, bytesValue)
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "success",
+		"msg":     message,
+		"data": gin.H{
+			"path":       pathValue,
+			"targetPath": targetPath,
+			"action":     action,
+		},
+	})
 }
 
 // GetPodDetail 获取 Pod 详情
@@ -9944,123 +10708,76 @@ func (h *ResourceHandler) GetPodEvents(c *gin.Context) {
 
 // ListContainerFiles 列出容器文件
 func (h *ResourceHandler) ListContainerFiles(c *gin.Context) {
-	clusterIDStr := c.Query("cluster_id")
-	if clusterIDStr == "" {
-		clusterIDStr = c.Query("clusterId")
-	}
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "无效的集群ID",
-		})
+	clusterID, apiErr := getContainerFileClusterID(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
 	namespace := c.Query("namespace")
 	podName := c.Query("podName")
 	containerName := c.Query("containerName")
-	path := c.Query("path")
-
-	if namespace == "" || podName == "" || containerName == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "缺少必要参数",
-		})
+	requestPath, apiErr := cleanContainerPath(c.Query("path"), true)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
-	if path == "" {
-		path = "/"
-	}
-
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, namespace, podName, containerName)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "获取集群配置失败: " + err.Error(),
-		})
-		return
+	directListPath := requestPath
+	if strings.HasSuffix(directListPath, "/") {
+		directListPath += "."
+	} else {
+		directListPath += "/."
 	}
-
-	serverURL, err := url.Parse(restConfig.Host)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "解析集群 URL 失败: " + err.Error(),
-		})
-		return
-	}
-
-	query := url.Values{}
-	query.Set("container", containerName)
-	query.Set("stdin", "true")
-	query.Set("stdout", "true")
-	query.Set("stderr", "true")
-	query.Set("tty", "false")
-
-	cmdStr := fmt.Sprintf("ls -la '%s'", path)
-	query.Add("command", "sh")
-	query.Add("command", "-c")
-	query.Add("command", cmdStr)
-
-	execURL := &url.URL{
-		Scheme:   serverURL.Scheme,
-		Host:     serverURL.Host,
-		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", namespace, podName),
-		RawQuery: query.Encode(),
-	}
-
-	executor, err := remotecommand.NewSPDYExecutor(restConfig, "POST", execURL)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "创建 executor 失败: " + err.Error(),
-		})
-		return
+	directCommand := []string{"ls", "-lan", directListPath}
+	shellCommand := []string{
+		"sh",
+		"-c",
+		`set -eu
+p="$1"
+if [ ! -e "$p" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ ! -d "$p" ]; then echo "PATH_NOT_DIRECTORY" >&2; exit 45; fi
+ls -lan "$p"`,
+		"sh",
+		requestPath,
 	}
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-
-	go func() {
-		pw.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  pr,
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Tty:    false,
-	})
-
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "执行命令失败: " + err.Error(),
-		})
-		return
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, namespace, podName, containerName, directCommand, nil, &stdout, &stderr, containerFileListTimeout); apiErr != nil {
+		switch containerFileErrorCode(apiErr) {
+		case "LIST_COMMAND_NOT_FOUND", "COMMAND_NOT_FOUND":
+			stdout.Reset()
+			stderr.Reset()
+			if shellErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, namespace, podName, containerName, shellCommand, nil, &stdout, &stderr, containerFileListTimeout); shellErr != nil {
+				writeContainerFileAPIError(c, shellErr)
+				return
+			}
+		case "PATH_IS_FILE":
+			writeContainerFileAPIError(c, newContainerFileAPIError(http.StatusConflict, "PATH_NOT_DIRECTORY", "当前路径不是目录"))
+			return
+		default:
+			writeContainerFileAPIError(c, apiErr)
+			return
+		}
 	}
 
-	output := stdout.String()
-	files := parseLsOutput(output)
+	files, truncated := parseLsOutputWithPath(stdout.String(), requestPath, containerFileListLimit)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"files": files,
+			"files":     files,
+			"path":      requestPath,
+			"limit":     containerFileListLimit,
+			"truncated": truncated,
 		},
 		"msg": "获取成功",
 	})
@@ -10068,286 +10785,525 @@ func (h *ResourceHandler) ListContainerFiles(c *gin.Context) {
 
 // DownloadContainerFile 下载容器文件
 func (h *ResourceHandler) DownloadContainerFile(c *gin.Context) {
-	clusterIDStr := c.Query("cluster_id")
-	if clusterIDStr == "" {
-		clusterIDStr = c.Query("clusterId")
-	}
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "无效的集群ID",
-		})
+	clusterID, apiErr := getContainerFileClusterID(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
 	namespace := c.Query("namespace")
 	podName := c.Query("podName")
 	containerName := c.Query("containerName")
-	path := c.Query("path")
-
-	if namespace == "" || podName == "" || containerName == "" || path == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "缺少必要参数",
-		})
+	requestPath, apiErr := cleanContainerPath(c.Query("path"), false)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, namespace, podName, containerName)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "获取集群配置失败: " + err.Error(),
-		})
-		return
-	}
-
-	serverURL, err := url.Parse(restConfig.Host)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "解析集群 URL 失败: " + err.Error(),
-		})
-		return
-	}
-
-	query := url.Values{}
-	query.Set("container", containerName)
-	query.Set("stdin", "true")
-	query.Set("stdout", "true")
-	query.Set("stderr", "true")
-	query.Set("tty", "false")
-
-	cmdStr := fmt.Sprintf("cat '%s' | base64", path)
-	query.Add("command", "sh")
-	query.Add("command", "-c")
-	query.Add("command", cmdStr)
-
-	execURL := &url.URL{
-		Scheme:   serverURL.Scheme,
-		Host:     serverURL.Host,
-		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", namespace, podName),
-		RawQuery: query.Encode(),
-	}
-
-	executor, err := remotecommand.NewSPDYExecutor(restConfig, "POST", execURL)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "创建 executor 失败: " + err.Error(),
-		})
-		return
+	command := []string{
+		"sh",
+		"-c",
+		`set -eu
+p="$1"
+max="$2"
+if [ ! -e "$p" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then echo "PATH_IS_DIRECTORY" >&2; exit 45; fi
+size="$(wc -c < "$p" 2>/dev/null | tr -d '[:space:]')"
+case "$size" in ''|*[!0-9]*) size=0;; esac
+if [ "$size" -gt "$max" ]; then echo "FILE_TOO_LARGE" >&2; exit 46; fi
+base64 "$p"`,
+		"sh",
+		requestPath,
+		strconv.FormatInt(containerFileMaxDownloadBytes, 10),
 	}
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-
-	go func() {
-		pw.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  pr,
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Tty:    false,
-	})
-
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "读取文件失败: " + err.Error(),
-		})
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, namespace, podName, containerName, command, nil, &stdout, &stderr, containerFileDownloadTimeout); apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
-	decodedData, err := base64.StdEncoding.DecodeString(stdout.String())
+	decodedData, err := base64.StdEncoding.DecodeString(removeBase64Whitespace(stdout.String()))
 	if err != nil {
-		decodedData = stdout.Bytes()
+		writeContainerFileAPIError(c, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "解析文件内容失败: "+err.Error()))
+		return
 	}
 
 	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filepath.Base(path)))
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%s", pathpkg.Base(requestPath)))
 	c.Data(http.StatusOK, "application/octet-stream", decodedData)
+}
+
+// PreviewContainerFile 预览容器内小文件
+func (h *ResourceHandler) PreviewContainerFile(c *gin.Context) {
+	clusterID, apiErr := getContainerFileClusterID(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	namespace := c.Query("namespace")
+	podName := c.Query("podName")
+	containerName := c.Query("containerName")
+	requestPath, apiErr := cleanContainerPath(c.Query("path"), false)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	maxBytes, err := strconv.ParseInt(c.DefaultQuery("maxBytes", strconv.FormatInt(containerFileMaxPreviewBytes, 10)), 10, 64)
+	if err != nil || maxBytes <= 0 || maxBytes > containerFileMaxPreviewBytes {
+		maxBytes = containerFileMaxPreviewBytes
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, namespace, podName, containerName)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	command := []string{
+		"sh",
+		"-c",
+		`set -eu
+p="$1"
+max="$2"
+if [ ! -e "$p" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then echo "PATH_IS_DIRECTORY" >&2; exit 45; fi
+size="$(wc -c < "$p" 2>/dev/null | tr -d '[:space:]')"
+case "$size" in ''|*[!0-9]*) size=0;; esac
+truncated=false
+if [ "$size" -gt "$max" ]; then truncated=true; fi
+printf 'SIZE=%s\nTRUNCATED=%s\nCONTENT_BEGIN\n' "$size" "$truncated"
+if [ "$truncated" = "true" ]; then
+  dd if="$p" bs="$max" count=1 2>/dev/null | base64
+else
+  base64 "$p"
+fi`,
+		"sh",
+		requestPath,
+		strconv.FormatInt(maxBytes, 10),
+	}
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, namespace, podName, containerName, command, nil, &stdout, &stderr, containerFileDownloadTimeout); apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	payload, apiErr := parseContainerFilePreviewOutput(stdout.String(), requestPath)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	h.recordContainerFileAudit(c.Request.Context(), c, clusterID, namespace, podName, "", containerName, requestPath, "", "preview", "success", "", "文件预览成功", payload.Size)
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "success",
+		"data":    payload,
+	})
 }
 
 // UploadContainerFile 上传文件到容器
 func (h *ResourceHandler) UploadContainerFile(c *gin.Context) {
-	clusterIDStr := c.PostForm("cluster_id")
-	if clusterIDStr == "" {
-		clusterIDStr = c.PostForm("clusterId")
-	}
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "无效的集群ID",
-		})
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, containerFileMaxUploadBytes+containerFileMultipartOverhead)
+
+	clusterID, apiErr := getContainerFilePostClusterID(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
 	namespace := c.PostForm("namespace")
 	podName := c.PostForm("podName")
 	containerName := c.PostForm("containerName")
-	path := c.PostForm("path")
-
-	if namespace == "" || podName == "" || containerName == "" || path == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "缺少必要参数",
-		})
+	dirPath, apiErr := cleanContainerPath(c.PostForm("path"), false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, namespace, podName, containerName, c.PostForm("path"), "", "upload", 0)
 		return
 	}
 
 	file, err := c.FormFile("file")
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 400,
-			"msg":  "获取上传文件失败: " + err.Error(),
-		})
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusBadRequest, "INVALID_REQUEST", "获取上传文件失败: "+err.Error()), clusterID, namespace, podName, containerName, dirPath, "", "upload", 0)
+		return
+	}
+	if file.Size > containerFileMaxUploadBytes {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE", "上传文件超过 100 MiB 限制"), clusterID, namespace, podName, containerName, dirPath, "", "upload", file.Size)
 		return
 	}
 
-	// 构造完整的文件路径（目录 + 文件名）
-	fileName := filepath.Base(file.Filename)
-	targetPath := path
-	if !strings.HasSuffix(targetPath, "/") {
-		targetPath += "/"
+	if isHighRiskContainerWritePath(dirPath) || isHighRiskContainerWriteTarget(dirPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许直接向高危系统目录上传文件"), clusterID, namespace, podName, containerName, dirPath, "", "upload", file.Size)
+		return
 	}
-	targetPath += fileName
+
+	targetPath, apiErr := sanitizeContainerUploadTarget(dirPath, file.Filename)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, namespace, podName, containerName, dirPath, "", "upload", file.Size)
+		return
+	}
+	overwrite := strings.EqualFold(c.PostForm("overwrite"), "true")
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, namespace, podName, containerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, namespace, podName, containerName, targetPath, "", "upload", file.Size)
+		return
+	}
 
 	src, err := file.Open()
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "打开文件失败: " + err.Error(),
-		})
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusInternalServerError, "UNKNOWN_ERROR", "打开文件失败: "+err.Error()), clusterID, namespace, podName, containerName, targetPath, "", "upload", file.Size)
 		return
 	}
 	defer src.Close()
 
-	fileData, err := io.ReadAll(src)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "读取文件失败: " + err.Error(),
-		})
-		return
-	}
-
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
-		return
-	}
-
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "获取集群配置失败: " + err.Error(),
-		})
-		return
-	}
-
-	serverURL, err := url.Parse(restConfig.Host)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "解析集群 URL 失败: " + err.Error(),
-		})
-		return
-	}
-
-	query := url.Values{}
-	query.Set("container", containerName)
-	query.Set("stdin", "true")
-	query.Set("stdout", "true")
-	query.Set("stderr", "true")
-	query.Set("tty", "false")
-
-	// 使用 base64 -d 从 stdin 读取并解码到文件
-	cmdStr := fmt.Sprintf("base64 -d > '%s'", targetPath)
-	query.Add("command", "sh")
-	query.Add("command", "-c")
-	query.Add("command", cmdStr)
-
-	execURL := &url.URL{
-		Scheme:   serverURL.Scheme,
-		Host:     serverURL.Host,
-		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", namespace, podName),
-		RawQuery: query.Encode(),
-	}
-
-	executor, err := remotecommand.NewSPDYExecutor(restConfig, "POST", execURL)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "创建 executor 失败: " + err.Error(),
-		})
-		return
+	command := []string{
+		"sh",
+		"-c",
+		`set -eu
+p="$1"
+overwrite="$2"
+dir="$(dirname "$p")"
+if [ ! -d "$dir" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then echo "PATH_IS_DIRECTORY" >&2; exit 45; fi
+if [ -e "$p" ] && [ "$overwrite" != "true" ]; then echo "PATH_EXISTS" >&2; exit 47; fi
+base64 -d > "$p"`,
+		"sh",
+		targetPath,
+		strconv.FormatBool(overwrite),
 	}
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	// 创建 pipe 用于 stdin
 	pr, pw := io.Pipe()
 	defer pr.Close()
-	defer pw.Close()
 
-	// 在 goroutine 中写入 base64 编码的文件内容到 stdin
 	go func() {
-		encodedContent := base64.StdEncoding.EncodeToString(fileData)
-		pw.Write([]byte(encodedContent))
-		pw.Close()
+		encoder := base64.NewEncoder(base64.StdEncoding, pw)
+		_, copyErr := io.Copy(encoder, io.LimitReader(src, containerFileMaxUploadBytes+1))
+		closeErr := encoder.Close()
+		if copyErr != nil {
+			_ = pw.CloseWithError(copyErr)
+			return
+		}
+		_ = pw.CloseWithError(closeErr)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, namespace, podName, containerName, command, pr, &stdout, &stderr, containerFileUploadTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, namespace, podName, containerName, targetPath, "", "upload", file.Size)
+		return
+	}
 
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  pr,
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Tty:    false,
-	})
+	h.successContainerFileWrite(c, clusterID, namespace, podName, containerName, targetPath, "", "upload", "文件上传成功", file.Size)
+}
 
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code": 500,
-			"msg":  "上传文件失败: " + err.Error() + ", stderr: " + stderr.String(),
-		})
+// GetContainerFileCapabilities 探测容器文件浏览能力
+func (h *ResourceHandler) GetContainerFileCapabilities(c *gin.Context) {
+	clusterID, apiErr := getContainerFileClusterID(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	namespace := c.Query("namespace")
+	podName := c.Query("podName")
+	containerName := c.Query("containerName")
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, namespace, podName, containerName)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+
+	caps, apiErr := h.collectContainerFileCapabilities(c.Request.Context(), restConfig, namespace, podName, containerName)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"msg":  "文件上传成功",
+		"code":    0,
+		"message": "success",
+		"data":    caps,
 	})
+}
+
+// CreateContainerFile 创建空文件
+func (h *ResourceHandler) CreateContainerFile(c *gin.Context) {
+	req, clusterID, apiErr := bindContainerFileOperationRequest(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	parentPath, apiErr := cleanContainerPath(req.Path, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, req.Path, "", "create_file", 0)
+		return
+	}
+	targetPath, apiErr := sanitizeContainerFileChildPath(parentPath, req.TargetPath)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, parentPath, "", "create_file", 0)
+		return
+	}
+	if isHighRiskContainerWriteTarget(targetPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许在高危系统目录创建文件"), clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "create_file", 0)
+		return
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, req.Namespace, req.PodName, req.ContainerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "create_file", 0)
+		return
+	}
+
+	command := []string{
+		"sh", "-c",
+		`set -eu
+p="$1"
+overwrite="$2"
+dir="$(dirname "$p")"
+if [ ! -d "$dir" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then echo "PATH_IS_DIRECTORY" >&2; exit 45; fi
+if [ -e "$p" ] && [ "$overwrite" != "true" ]; then echo "PATH_EXISTS" >&2; exit 47; fi
+: > "$p"`,
+		"sh", targetPath, strconv.FormatBool(req.Overwrite),
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, req.Namespace, req.PodName, req.ContainerName, command, nil, &stdout, &stderr, containerFileWriteTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "create_file", 0)
+		return
+	}
+	h.successContainerFileWrite(c, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "create_file", "文件创建成功", 0)
+}
+
+// MkdirContainerFile 创建目录
+func (h *ResourceHandler) MkdirContainerFile(c *gin.Context) {
+	req, clusterID, apiErr := bindContainerFileOperationRequest(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	parentPath, apiErr := cleanContainerPath(req.Path, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, req.Path, "", "mkdir", 0)
+		return
+	}
+	targetPath, apiErr := sanitizeContainerFileChildPath(parentPath, req.TargetPath)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, parentPath, "", "mkdir", 0)
+		return
+	}
+	if isHighRiskContainerWriteTarget(targetPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许在高危系统目录创建目录"), clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "mkdir", 0)
+		return
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, req.Namespace, req.PodName, req.ContainerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "mkdir", 0)
+		return
+	}
+	command := []string{
+		"sh", "-c",
+		`set -eu
+p="$1"
+if [ -e "$p" ]; then echo "PATH_EXISTS" >&2; exit 47; fi
+mkdir "$p"`,
+		"sh", targetPath,
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, req.Namespace, req.PodName, req.ContainerName, command, nil, &stdout, &stderr, containerFileWriteTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "mkdir", 0)
+		return
+	}
+	h.successContainerFileWrite(c, clusterID, req.Namespace, req.PodName, req.ContainerName, targetPath, "", "mkdir", "目录创建成功", 0)
+}
+
+// RenameContainerFile 重命名文件或目录
+func (h *ResourceHandler) RenameContainerFile(c *gin.Context) {
+	req, clusterID, apiErr := bindContainerFileOperationRequest(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	sourcePath, apiErr := cleanContainerPath(req.Path, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, req.Path, req.TargetPath, "rename", 0)
+		return
+	}
+	targetPath, apiErr := cleanContainerPath(req.TargetPath, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, sourcePath, req.TargetPath, "rename", 0)
+		return
+	}
+	if isHighRiskContainerWriteTarget(sourcePath) || isHighRiskContainerWriteTarget(targetPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许重命名高危系统路径"), clusterID, req.Namespace, req.PodName, req.ContainerName, sourcePath, targetPath, "rename", 0)
+		return
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, req.Namespace, req.PodName, req.ContainerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, sourcePath, targetPath, "rename", 0)
+		return
+	}
+	command := []string{
+		"sh", "-c",
+		`set -eu
+from="$1"
+to="$2"
+overwrite="$3"
+dir="$(dirname "$to")"
+if [ ! -e "$from" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ ! -d "$dir" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -e "$to" ] && [ "$overwrite" != "true" ]; then echo "PATH_EXISTS" >&2; exit 47; fi
+mv "$from" "$to"`,
+		"sh", sourcePath, targetPath, strconv.FormatBool(req.Overwrite),
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, req.Namespace, req.PodName, req.ContainerName, command, nil, &stdout, &stderr, containerFileWriteTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, sourcePath, targetPath, "rename", 0)
+		return
+	}
+	h.successContainerFileWrite(c, clusterID, req.Namespace, req.PodName, req.ContainerName, sourcePath, targetPath, "rename", "重命名成功", 0)
+}
+
+// DeleteContainerFile 删除文件或空目录
+func (h *ResourceHandler) DeleteContainerFile(c *gin.Context) {
+	req, clusterID, apiErr := bindContainerFileOperationRequest(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	requestPath, apiErr := cleanContainerPath(req.Path, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, req.Path, "", "delete", 0)
+		return
+	}
+	if isHighRiskContainerWriteTarget(requestPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许删除高危系统路径"), clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "delete", 0)
+		return
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, req.Namespace, req.PodName, req.ContainerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "delete", 0)
+		return
+	}
+	command := []string{
+		"sh", "-c",
+		`set -eu
+p="$1"
+if [ ! -e "$p" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then
+  output="$(rmdir "$p" 2>&1)" || { echo "$output" >&2; echo "DIRECTORY_NOT_EMPTY" >&2; exit 48; }
+else
+  rm -f "$p"
+fi`,
+		"sh", requestPath,
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, req.Namespace, req.PodName, req.ContainerName, command, nil, &stdout, &stderr, containerFileWriteTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "delete", 0)
+		return
+	}
+	h.successContainerFileWrite(c, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "delete", "删除成功", 0)
+}
+
+// SaveContainerFile 保存容器内小文本文件
+func (h *ResourceHandler) SaveContainerFile(c *gin.Context) {
+	req, clusterID, apiErr := bindContainerFileOperationRequest(c)
+	if apiErr != nil {
+		writeContainerFileAPIError(c, apiErr)
+		return
+	}
+	requestPath, apiErr := cleanContainerPath(req.Path, false)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, req.Path, "", "edit", 0)
+		return
+	}
+	contentBytes := []byte(req.Content)
+	if int64(len(contentBytes)) > containerFileMaxEditBytes {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "在线编辑内容不能超过 1 MiB"), clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "edit", int64(len(contentBytes)))
+		return
+	}
+	if isHighRiskContainerWriteTarget(requestPath) {
+		h.failContainerFileWrite(c, newContainerFileAPIError(http.StatusForbidden, "HIGH_RISK_PATH", "不允许编辑高危系统路径"), clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "edit", int64(len(contentBytes)))
+		return
+	}
+
+	restConfig, apiErr := h.prepareContainerFileExec(c, clusterID, req.Namespace, req.PodName, req.ContainerName)
+	if apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "edit", int64(len(contentBytes)))
+		return
+	}
+
+	command := []string{
+		"sh", "-c",
+		`set -eu
+p="$1"
+dir="$(dirname "$p")"
+if [ ! -d "$dir" ]; then echo "PATH_NOT_FOUND" >&2; exit 44; fi
+if [ -d "$p" ]; then echo "PATH_IS_DIRECTORY" >&2; exit 45; fi
+base64 -d > "$p"`,
+		"sh", requestPath,
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	go func() {
+		encoder := base64.NewEncoder(base64.StdEncoding, pw)
+		_, copyErr := io.Copy(encoder, bytes.NewReader(contentBytes))
+		closeErr := encoder.Close()
+		if copyErr != nil {
+			_ = pw.CloseWithError(copyErr)
+			return
+		}
+		_ = pw.CloseWithError(closeErr)
+	}()
+
+	if apiErr := h.streamContainerFileCommand(c.Request.Context(), restConfig, req.Namespace, req.PodName, req.ContainerName, command, pr, &stdout, &stderr, containerFileWriteTimeout); apiErr != nil {
+		h.failContainerFileWrite(c, apiErr, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "edit", int64(len(contentBytes)))
+		return
+	}
+	h.successContainerFileWrite(c, clusterID, req.Namespace, req.PodName, req.ContainerName, requestPath, "", "edit", "文件保存成功", int64(len(contentBytes)))
 }
 
 // parseLsOutput 解析 ls -la 命令的输出
 func parseLsOutput(output string) []FileInfo {
+	files, _ := parseLsOutputWithPath(output, "/", 0)
+	return files
+}
+
+func parseLsOutputWithPath(output string, basePath string, limit int) ([]FileInfo, bool) {
 	lines := strings.Split(output, "\n")
 	var files []FileInfo
+	truncated := false
 
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "total") || strings.HasPrefix(line, "ERROR:") {
 			continue
+		}
+
+		if limit > 0 && len(files) >= limit {
+			truncated = true
+			break
 		}
 
 		fields := strings.Fields(line)
@@ -10362,7 +11318,15 @@ func parseLsOutput(output string) []FileInfo {
 			Size:  fields[4],
 		}
 
-		fileInfo.IsDir = strings.HasPrefix(fileInfo.Mode, "d")
+		switch {
+		case strings.HasPrefix(fileInfo.Mode, "d"):
+			fileInfo.Type = "directory"
+			fileInfo.IsDir = true
+		case strings.HasPrefix(fileInfo.Mode, "l"):
+			fileInfo.Type = "symlink"
+		default:
+			fileInfo.Type = "file"
+		}
 
 		nameAndLink := strings.Join(fields[8:], " ")
 
@@ -10383,10 +11347,16 @@ func parseLsOutput(output string) []FileInfo {
 			fileInfo.ModTime = timeStr
 		}
 
+		if basePath == "/" {
+			fileInfo.Path = "/" + fileInfo.Name
+		} else {
+			fileInfo.Path = pathpkg.Join(basePath, fileInfo.Name)
+		}
+
 		files = append(files, fileInfo)
 	}
 
-	return files
+	return files, truncated
 }
 
 // ==================== Storage 相关 ====================
@@ -10398,6 +11368,7 @@ type PVCInfo struct {
 	Status       string            `json:"status"`
 	Capacity     string            `json:"capacity"`
 	AccessModes  []string          `json:"accessModes"`
+	VolumeMode   string            `json:"volumeMode"`
 	StorageClass string            `json:"storageClass"`
 	VolumeName   string            `json:"volumeName"`
 	Age          string            `json:"age"`
@@ -10505,12 +11476,18 @@ func (h *ResourceHandler) ListPersistentVolumeClaims(c *gin.Context) {
 			volumeName = pvc.Spec.VolumeName
 		}
 
+		volumeMode := string(v1.PersistentVolumeFilesystem)
+		if pvc.Spec.VolumeMode != nil {
+			volumeMode = string(*pvc.Spec.VolumeMode)
+		}
+
 		claim := PVCInfo{
 			Name:         pvc.Name,
 			Namespace:    pvc.Namespace,
 			Status:       string(pvc.Status.Phase),
 			Capacity:     capacity,
 			AccessModes:  accessModes,
+			VolumeMode:   volumeMode,
 			StorageClass: storageClass,
 			VolumeName:   volumeName,
 			Age:          calculateAge(pvc.CreationTimestamp.Time),
@@ -10576,6 +11553,9 @@ func (h *ResourceHandler) GetPersistentVolumeClaimYAML(c *gin.Context) {
 
 // UpdatePersistentVolumeClaimYAML 更新 PVC YAML
 func (h *ResourceHandler) UpdatePersistentVolumeClaimYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolumeClaim", "update") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -10640,7 +11620,10 @@ func (h *ResourceHandler) UpdatePersistentVolumeClaimYAML(c *gin.Context) {
 		return
 	}
 
-	pvc.ResourceVersion = existingPVC.ResourceVersion
+	if err := validateStorageMutationIdentity(&pvc, existingPVC, namespace, name); err != nil {
+		writeStorageIdentityError(c, err)
+		return
+	}
 
 	_, err = clientset.CoreV1().PersistentVolumeClaims(namespace).Update(c.Request.Context(), &pvc, metav1.UpdateOptions{})
 	if err != nil {
@@ -10656,6 +11639,9 @@ func (h *ResourceHandler) UpdatePersistentVolumeClaimYAML(c *gin.Context) {
 
 // DeletePersistentVolumeClaim 删除 PVC
 func (h *ResourceHandler) DeletePersistentVolumeClaim(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolumeClaim", "delete") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -10686,7 +11672,11 @@ func (h *ResourceHandler) DeletePersistentVolumeClaim(c *gin.Context) {
 		return
 	}
 
-	err = clientset.CoreV1().PersistentVolumeClaims(namespace).Delete(c.Request.Context(), name, metav1.DeleteOptions{})
+	deleteOptions, ok := storageDeleteOptions(c)
+	if !ok {
+		return
+	}
+	err = clientset.CoreV1().PersistentVolumeClaims(namespace).Delete(c.Request.Context(), name, deleteOptions)
 	if err != nil {
 		HandleK8sError(c, err, "PVC")
 		return
@@ -10700,6 +11690,9 @@ func (h *ResourceHandler) DeletePersistentVolumeClaim(c *gin.Context) {
 
 // CreatePersistentVolumeClaimYAML 通过 YAML 创建 PVC
 func (h *ResourceHandler) CreatePersistentVolumeClaimYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolumeClaim", "create") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -10914,6 +11907,9 @@ func (h *ResourceHandler) GetPersistentVolumeYAML(c *gin.Context) {
 
 // UpdatePersistentVolumeYAML 更新 PV YAML
 func (h *ResourceHandler) UpdatePersistentVolumeYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolume", "update") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -10977,7 +11973,10 @@ func (h *ResourceHandler) UpdatePersistentVolumeYAML(c *gin.Context) {
 		return
 	}
 
-	pv.ResourceVersion = existingPV.ResourceVersion
+	if err := validateStorageMutationIdentity(&pv, existingPV, "", name); err != nil {
+		writeStorageIdentityError(c, err)
+		return
+	}
 
 	_, err = clientset.CoreV1().PersistentVolumes().Update(c.Request.Context(), &pv, metav1.UpdateOptions{})
 	if err != nil {
@@ -10993,6 +11992,9 @@ func (h *ResourceHandler) UpdatePersistentVolumeYAML(c *gin.Context) {
 
 // DeletePersistentVolume 删除 PV
 func (h *ResourceHandler) DeletePersistentVolume(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolume", "delete") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -11022,7 +12024,11 @@ func (h *ResourceHandler) DeletePersistentVolume(c *gin.Context) {
 		return
 	}
 
-	err = clientset.CoreV1().PersistentVolumes().Delete(c.Request.Context(), name, metav1.DeleteOptions{})
+	deleteOptions, ok := storageDeleteOptions(c)
+	if !ok {
+		return
+	}
+	err = clientset.CoreV1().PersistentVolumes().Delete(c.Request.Context(), name, deleteOptions)
 	if err != nil {
 		HandleK8sError(c, err, "PV")
 		return
@@ -11036,6 +12042,9 @@ func (h *ResourceHandler) DeletePersistentVolume(c *gin.Context) {
 
 // CreatePersistentVolumeYAML 通过 YAML 创建 PV
 func (h *ResourceHandler) CreatePersistentVolumeYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "PersistentVolume", "create") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -11234,6 +12243,9 @@ func (h *ResourceHandler) GetStorageClassYAML(c *gin.Context) {
 
 // UpdateStorageClassYAML 更新 StorageClass YAML
 func (h *ResourceHandler) UpdateStorageClassYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "StorageClass", "update") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -11297,7 +12309,10 @@ func (h *ResourceHandler) UpdateStorageClassYAML(c *gin.Context) {
 		return
 	}
 
-	sc.ResourceVersion = existingSC.ResourceVersion
+	if err := validateStorageMutationIdentity(&sc, existingSC, "", name); err != nil {
+		writeStorageIdentityError(c, err)
+		return
+	}
 
 	_, err = clientset.StorageV1().StorageClasses().Update(c.Request.Context(), &sc, metav1.UpdateOptions{})
 	if err != nil {
@@ -11313,6 +12328,9 @@ func (h *ResourceHandler) UpdateStorageClassYAML(c *gin.Context) {
 
 // DeleteStorageClass 删除 StorageClass
 func (h *ResourceHandler) DeleteStorageClass(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "StorageClass", "delete") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -11342,7 +12360,11 @@ func (h *ResourceHandler) DeleteStorageClass(c *gin.Context) {
 		return
 	}
 
-	err = clientset.StorageV1().StorageClasses().Delete(c.Request.Context(), name, metav1.DeleteOptions{})
+	deleteOptions, ok := storageDeleteOptions(c)
+	if !ok {
+		return
+	}
+	err = clientset.StorageV1().StorageClasses().Delete(c.Request.Context(), name, deleteOptions)
 	if err != nil {
 		HandleK8sError(c, err, "StorageClass")
 		return
@@ -11356,6 +12378,9 @@ func (h *ResourceHandler) DeleteStorageClass(c *gin.Context) {
 
 // CreateStorageClassYAML 通过 YAML 创建 StorageClass
 func (h *ResourceHandler) CreateStorageClassYAML(c *gin.Context) {
+	if h.legacyStorageWriteMigration(c, "StorageClass", "create") {
+		return
+	}
 	clusterIDStr := c.Query("clusterId")
 	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
 	if err != nil {
@@ -11368,6 +12393,10 @@ func (h *ResourceHandler) CreateStorageClassYAML(c *gin.Context) {
 
 	currentUserID, ok := GetCurrentUserID(c)
 	if !ok {
+		return
+	}
+
+	if !h.requireStorageClassCreatePolicy(c, currentUserID) {
 		return
 	}
 
@@ -11411,6 +12440,10 @@ func (h *ResourceHandler) CreateStorageClassYAML(c *gin.Context) {
 		return
 	}
 
+	if _, err := dryRunCreateStorageClass(c.Request.Context(), clientset, &sc); err != nil {
+		HandleK8sError(c, err, "StorageClass")
+		return
+	}
 	_, err = clientset.StorageV1().StorageClasses().Create(c.Request.Context(), &sc, metav1.CreateOptions{})
 	if err != nil {
 		HandleK8sError(c, err, "StorageClass")
@@ -12716,169 +13749,6 @@ func (h *ResourceHandler) CreatePDBFromYAML(c *gin.Context) {
 		"data": gin.H{
 			"needRefresh": true,
 		},
-	})
-}
-
-// ==================== 终端审计相关 ====================
-
-// TerminalSessionInfo 终端会话信息
-type TerminalSessionInfo struct {
-	ID            uint   `json:"id"`
-	ClusterID     uint   `json:"clusterId"`
-	ClusterName   string `json:"clusterName"`
-	Namespace     string `json:"namespace"`
-	PodName       string `json:"podName"`
-	ContainerName string `json:"containerName"`
-	UserID        uint   `json:"userId"`
-	Username      string `json:"username"`
-	Duration      int    `json:"duration"`
-	FileSize      int64  `json:"fileSize"`
-	CreatedAt     string `json:"createdAt"`
-}
-
-// ListTerminalSessions 获取终端会话列表
-func (h *ResourceHandler) ListTerminalSessions(c *gin.Context) {
-	// 获取当前用户ID
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
-		return
-	}
-
-	var sessions []model.TerminalSession
-	err := h.db.Where("user_id = ?", currentUserID).Order("created_at DESC").Find(&sessions).Error
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "获取会话列表失败: " + err.Error(),
-		})
-		return
-	}
-
-	// 转换为前端格式
-	result := make([]TerminalSessionInfo, 0, len(sessions))
-	for _, session := range sessions {
-		// 获取集群名称
-		var cluster models.Cluster
-		clusterName := ""
-		if session.ClusterID > 0 {
-			h.db.First(&cluster, session.ClusterID)
-			clusterName = cluster.Alias
-			if clusterName == "" {
-				clusterName = cluster.Name
-			}
-		}
-
-		result = append(result, TerminalSessionInfo{
-			ID:            session.ID,
-			ClusterID:     session.ClusterID,
-			ClusterName:   clusterName,
-			Namespace:     session.Namespace,
-			PodName:       session.PodName,
-			ContainerName: session.ContainerName,
-			UserID:        session.UserID,
-			Username:      session.Username,
-			Duration:      session.Duration,
-			FileSize:      session.FileSize,
-			CreatedAt:     session.CreatedAt.Format("2006-01-02 15:04:05"),
-		})
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    result,
-	})
-}
-
-// PlayTerminalSession 播放终端会话
-func (h *ResourceHandler) PlayTerminalSession(c *gin.Context) {
-	sessionID := c.Param("id")
-	if sessionID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "会话ID不能为空",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
-		return
-	}
-
-	var session model.TerminalSession
-	err := h.db.Where("id = ? AND user_id = ?", sessionID, currentUserID).First(&session).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"code":    404,
-			"message": "会话不存在",
-		})
-		return
-	}
-
-	// 读取录制文件
-	data, err := os.ReadFile(session.RecordingPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "读取录制文件失败: " + err.Error(),
-		})
-		return
-	}
-
-	// 设置响应头
-	c.Header("Content-Type", "application/json")
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=terminal-%d.cast", session.ID))
-
-	c.Data(http.StatusOK, "application/json", data)
-}
-
-// DeleteTerminalSession 删除终端会话
-func (h *ResourceHandler) DeleteTerminalSession(c *gin.Context) {
-	sessionID := c.Param("id")
-	if sessionID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "会话ID不能为空",
-		})
-		return
-	}
-
-	// 获取当前用户ID
-	currentUserID, ok := GetCurrentUserID(c)
-	if !ok {
-		return
-	}
-
-	var session model.TerminalSession
-	err := h.db.Where("id = ? AND user_id = ?", sessionID, currentUserID).First(&session).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"code":    404,
-			"message": "会话不存在",
-		})
-		return
-	}
-
-	// 删除录制文件
-	if session.RecordingPath != "" {
-		os.Remove(session.RecordingPath)
-	}
-
-	// 删除数据库记录
-	err = h.db.Delete(&session).Error
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "删除会话失败: " + err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "删除成功",
 	})
 }
 
@@ -14573,11 +15443,23 @@ func (h *ResourceHandler) CreateSecretFromYAML(c *gin.Context) {
 	if err := c.ShouldBindJSON(&secret); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
-			"message": "解析请求失败: " + err.Error(),
+			"message": "Secret 请求体格式无效",
 		})
 		return
 	}
 
+	for _, value := range secret.StringData {
+		if value == resourceYAMLRedactedValue {
+			c.JSON(400, gin.H{"code": 400, "message": "创建 Secret 时必须提供真实值，不能使用隐藏占位符"})
+			return
+		}
+	}
+	for _, value := range secret.Annotations {
+		if value == resourceYAMLRedactedValue {
+			c.JSON(400, gin.H{"code": 400, "message": "创建 Secret 时不能使用隐藏注解占位符"})
+			return
+		}
+	}
 	// 确保命名空间正确
 	secret.Namespace = namespace
 

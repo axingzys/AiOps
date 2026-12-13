@@ -1,34 +1,46 @@
 <template>
-  <div class="desktop-page">
-    <input
-      ref="fileInputRef"
-      class="desktop-file-input"
-      type="file"
-      multiple
-      @change="handleFileInputChange"
-    />
-
+  <div ref="desktopPage" class="desktop-page">
     <div class="desktop-header">
       <div class="desktop-title-group">
         <div class="desktop-title">{{ hostName || '远程桌面' }}</div>
         <div class="desktop-subtitle">
-          <span>RDP / Guacamole</span>
-          <span class="desktop-upload-tip">文件会上传到映射盘根目录</span>
+          <span>Windows 远程桌面</span>
+          <span v-if="siteGatewayName">经站点网关 {{ siteGatewayName }}</span>
+          <span class="desktop-upload-tip">文件管理可上传到 Windows 指定目录</span>
         </div>
       </div>
       <div class="desktop-actions">
-        <el-button :loading="uploading" @click="openFilePicker">上传文件</el-button>
-        <el-button @click="handleFullscreen">全屏</el-button>
-        <el-button type="danger" @click="handleClose">关闭</el-button>
+        <label class="desktop-mode-control">
+          <span>连接模式</span>
+          <select v-model="selectedMode" aria-label="连接模式" :disabled="settingsDisabled">
+            <option value="high_quality">高清</option>
+            <option value="low_bandwidth">省带宽</option>
+          </select>
+        </label>
+        <label v-if="selectedMode === 'low_bandwidth'" class="desktop-fixed-setting">
+          <input v-model="selectedFixedResolution" type="checkbox" :disabled="settingsDisabled" />
+          <span>固定 {{ desktopFixedSize.width }} × {{ desktopFixedSize.height }}</span>
+        </label>
+        <el-button v-if="connectionStarted && (settingsChanged || connectionEnded || resizeNeedsReconnect)" type="primary" :disabled="closing || (!connected && !connectionEnded)" :loading="reconnecting" @click="handleReconnect">{{ reconnecting ? '正在保存并重连' : settingsChanged && !connectionEnded ? '应用并重新连接' : '重新连接' }}</el-button>
+        <el-button v-if="connectionStarted" :aria-expanded="diagnosticsVisible" @click="diagnosticsVisible = true">会话诊断</el-button>
+        <el-button :disabled="(!connected && !remoteSessionActive) || Boolean(errorMessage)" :aria-expanded="filePanelVisible" @click="openFilePanel()">{{ persistedUnfinishedCount > 0 ? `文件管理 (${persistedUnfinishedCount})` : '文件管理' }}</el-button>
+        <el-button :disabled="!connected" @click="desktopRef?.openClipboard()">剪贴板</el-button>
+        <el-button :disabled="!connected" @click="desktopRef?.ctrlAltDel()">Ctrl+Alt+Del</el-button>
+        <el-dropdown :disabled="!connected" trigger="click" @command="handleShortcutCommand">
+          <el-button :disabled="!connected">组合键</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="ctrl_shift_esc">任务管理器 (Ctrl+Shift+Esc)</el-dropdown-item>
+              <el-dropdown-item command="win_r">运行 (Win+R)</el-dropdown-item>
+              <el-dropdown-item command="win_e">资源管理器 (Win+E)</el-dropdown-item>
+              <el-dropdown-item command="win_d">显示桌面 (Win+D)</el-dropdown-item>
+              <el-dropdown-item command="win">开始菜单 (Win)</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button @click="handleFullscreen">{{ fullscreen ? '退出全屏' : '全屏' }}</el-button>
+        <el-button type="danger" :disabled="reconnecting" :loading="closing" @click="handleClose">{{ closing ? '正在保存并关闭' : '关闭' }}</el-button>
       </div>
-    </div>
-
-    <div v-if="uploading" class="desktop-upload-banner">
-      <div class="desktop-upload-banner-text">
-        正在上传 {{ uploadingFileName }}
-        <span v-if="uploadQueueTotal > 1">（{{ uploadQueueIndex }}/{{ uploadQueueTotal }}）</span>
-      </div>
-      <el-progress :percentage="uploadProgress" :stroke-width="6" />
     </div>
 
     <div v-if="errorMessage" class="desktop-error">
@@ -39,41 +51,137 @@
       </el-result>
     </div>
 
-    <div v-else class="desktop-body">
-      <iframe
-        v-if="launchUrl"
-        ref="iframeRef"
-        class="desktop-iframe"
-        :src="launchUrl"
-        @load="handleIframeLoad"
-        frameborder="0"
-        allow="clipboard-read; clipboard-write"
+    <div v-else ref="desktopBody" class="desktop-body" @dragenter.capture="handleDragOver" @dragover.capture="handleDragOver" @drop.capture="handleDrop">
+      <IronRDPDesktop
+        v-if="sessionId && connectionStarted"
+        :key="sessionId"
+        ref="desktopRef"
+        :session-id="sessionId"
+        :connection-mode="activeMode"
+        :fixed-resolution="activeFixedResolution"
+        @connected="handleConnected"
+        @closed="handleDisconnected"
+        @resize-retry="resizeNeedsReconnect = $event"
       />
+      <div v-else class="desktop-connect-panel">
+        <div class="desktop-connect-card">
+          <h1>连接 Windows 远程桌面</h1>
+          <p>{{ selectedProfile.description }}</p>
+          <p class="desktop-connect-detail" v-if="fixedResolutionSelected">全屏时等比例显示，远程分辨率保持固定。</p>
+          <p class="desktop-connect-detail" v-else>分辨率随窗口调整，最高 {{ desktopDisplayBounds.maxWidth }} × {{ desktopDisplayBounds.maxHeight }}。</p>
+          <p v-if="remoteSessionActive" class="desktop-resume-banner" role="status">
+            当前桌面已在原标签页连接；可直接点击右上角「文件管理」查看实时传输进度，或点击下方建立独立桌面会话。
+          </p>
+          <p v-else-if="persistedUnfinishedCount > 0" class="desktop-resume-banner" role="status">
+            检测到 {{ persistedUnfinishedCount }} 个未完成的文件上传任务，连接桌面后将自动继续断点续传。
+          </p>
+          <el-button type="primary" :loading="preparing" :disabled="closing || !sessionId" @click="startConnection">{{ persistedUnfinishedCount > 0 && !remoteSessionActive ? '连接桌面并继续续传' : '连接桌面' }}</el-button>
+          <p class="desktop-connect-detail">将记住本次选择；连接后切换模式会保存录像并重新连接。</p>
+        </div>
+      </div>
     </div>
+
+    <el-drawer v-model="filePanelVisible" title="Windows 文件管理" size="min(640px, 100vw)" :close-on-click-modal="false" class="desktop-file-drawer">
+      <div class="desktop-file-content" v-loading="fileLoading">
+        <HostFilePanel
+          v-if="fileCapabilities?.available && fileCapabilities.browse && desktopHostId"
+          ref="filePanelRef"
+          :host-id="desktopHostId"
+          :host-name="hostName"
+          host-os-type="windows"
+          :desktop-session-id="sessionId"
+          :desktop-user-id="desktopUserId"
+          :session-active="connected || remoteSessionActive"
+          :file-capabilities="fileCapabilities"
+          :active="filePanelVisible"
+          :show-header="false"
+          compact
+        />
+        <el-empty v-else-if="!fileLoading" :description="fileUnavailableReason">
+          <el-button @click="loadFileCapabilities">重新检查</el-button>
+        </el-empty>
+      </div>
+    </el-drawer>
+    <DesktopDiagnosticsDrawer v-if="diagnosticsVisible" v-model="diagnosticsVisible" :session-id="sessionId" :connected="connected" :site-gateway-name="siteGatewayName" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { closeDesktopSession, heartbeatDesktopSession, uploadDesktopSessionFile } from '@/api/host'
+import { closeDesktopSession, createDesktopSession, getDesktopSession, heartbeatDesktopSession } from '@/api/host'
+import { getDesktopFileCapabilities, type DesktopFileCapabilities } from '@/api/desktopFiles'
+import {
+  TAB_ID,
+  claimDesktopSessionLease,
+  consumeDesktopReloadState,
+  countUnfinishedPersistedTasks,
+  isDesktopSessionOwnedByAnotherTab,
+  refreshDesktopSessionLease,
+  releaseDesktopSessionLease,
+  releaseTabTransferLeases,
+  saveDesktopReloadState,
+  subscribeTransferEvents,
+} from '@/utils/desktopTransferStore'
+import HostFilePanel from './components/HostFilePanel.vue'
+import IronRDPDesktop from '@/components/desktop/IronRDPDesktop.vue'
+import type { DesktopShortcutPreset } from '@/components/desktop/ironRdpClient'
+import DesktopDiagnosticsDrawer from '@/components/desktop/DesktopDiagnosticsDrawer.vue'
+import {
+  desktopDimensions, desktopDisplayBounds, desktopDisplayProfiles, desktopFixedSize,
+  readDesktopConnectionMode, readDesktopFixedResolution, rememberDesktopConnectionMode, rememberDesktopFixedResolution, type DesktopConnectionMode,
+} from '@/components/desktop/desktopDisplay'
 
 const route = useRoute()
 const router = useRouter()
-const iframeRef = ref<HTMLIFrameElement | null>(null)
-const fileInputRef = ref<HTMLInputElement | null>(null)
-const launchUrl = ref('')
+const desktopPage = ref<HTMLElement | null>(null)
+const desktopBody = ref<HTMLElement | null>(null)
+const desktopRef = ref<InstanceType<typeof IronRDPDesktop> | null>(null)
+const connected = ref(false)
+const siteGatewayName = ref('')
+const closing = ref(false)
+const preparing = ref(true)
+const reconnecting = ref(false)
+const connectionStarted = ref(false)
+const connectionEnded = ref(false)
+const fullscreen = ref(false)
+const selectedMode = ref<DesktopConnectionMode>('high_quality')
+const activeMode = ref<DesktopConnectionMode>('high_quality')
+const selectedFixedResolution = ref(false)
+const activeFixedResolution = ref(false)
+const resizeNeedsReconnect = ref(false)
+const diagnosticsVisible = ref(false)
+const fixedResolutionSelected = computed(() => selectedMode.value === 'low_bandwidth' && selectedFixedResolution.value)
+const settingsDisabled = computed(() => preparing.value || closing.value || reconnecting.value || (connectionStarted.value && !connected.value && !connectionEnded.value))
+const settingsChanged = computed(() => selectedMode.value !== activeMode.value || fixedResolutionSelected.value !== activeFixedResolution.value)
+const selectedProfile = computed(() => desktopDisplayProfiles[selectedMode.value])
+const desktopUserId = ref(0)
+const ownsCurrentSession = ref(false)
+const remoteSessionActive = ref(false)
+const persistedUnfinishedCount = ref(0)
+let pendingAutoOpenDrawer = false
+let disposed = false
+let recordingFailureShown = false
+const filePanelRef = ref<InstanceType<typeof HostFilePanel> | null>(null)
+const filePanelVisible = ref(false)
+const fileLoading = ref(false)
+const fileCapabilities = ref<DesktopFileCapabilities | null>(null)
+const desktopHostId = ref(0)
+const desktopHostName = ref('')
+const fileUnavailableReason = ref('正在检查文件访问能力')
 const errorMessage = ref('')
 const closeSubmitted = ref(false)
-const uploading = ref(false)
-const uploadingFileName = ref('')
-const uploadProgress = ref(0)
-const uploadQueueIndex = ref(0)
-const uploadQueueTotal = ref(0)
-const GUAC_AUTH_TOKEN_KEY = 'GUAC_AUTH_TOKEN'
-let detachIframeDropGuards: (() => void) | null = null
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+let leaseRefreshTimer: ReturnType<typeof setInterval> | null = null
+let unsubscribeTransferBus: (() => void) | null = null
+let closePromise: Promise<void> | undefined
+
+const syncPersistedTransferCount = () => {
+  persistedUnfinishedCount.value = desktopHostId.value
+    ? countUnfinishedPersistedTasks(desktopUserId.value, desktopHostId.value)
+    : 0
+}
 
 type FileSystemEntryLike = {
   isDirectory: boolean
@@ -84,24 +192,54 @@ type TransferItemWithEntry = DataTransferItem & {
   getAsEntry?: () => FileSystemEntryLike | null
 }
 
-const sessionId = computed(() => Number(route.query.sessionId || 0))
-const hostName = computed(() => String(route.query.hostName || ''))
+const sessionId = ref(Number(route.query.sessionId || 0))
+const hostName = computed(() => desktopHostName.value || String(route.query.hostName || ''))
 
-const buildCloseUrl = () => {
-  const token = localStorage.getItem('token')
-  return token && sessionId.value
-    ? `/api/v1/desktop-sessions/${sessionId.value}/close?token=${encodeURIComponent(token)}`
-    : ''
+const loadFileCapabilities = async () => {
+  if (fileLoading.value || !sessionId.value) return
+  fileLoading.value = true
+  const requestedSessionId = sessionId.value
+  try {
+    const [session, capabilities] = await Promise.all([
+      getDesktopSession(sessionId.value), getDesktopFileCapabilities(sessionId.value)
+    ])
+    if (disposed || requestedSessionId !== sessionId.value) return
+    desktopHostId.value = Number(session.hostId)
+    desktopHostName.value = session.hostName || ''
+    fileCapabilities.value = capabilities
+    fileUnavailableReason.value = capabilities.reason || '当前主机暂不可访问文件，请检查 Windows Agent 是否在线并支持文件管理。'
+  } catch (error: any) {
+    if (disposed || requestedSessionId !== sessionId.value) return
+    fileCapabilities.value = null
+    fileUnavailableReason.value = error?.response?.data?.message || error?.message || '无法检查文件访问能力，请稍后重试。'
+  } finally {
+    fileLoading.value = false
+  }
+}
+
+const openFilePanel = async (files: File[] = []) => {
+  filePanelVisible.value = true
+  if (!fileCapabilities.value) await loadFileCapabilities()
+  await nextTick()
+  if (files.length && fileCapabilities.value?.available && fileCapabilities.value.upload) {
+    filePanelRef.value?.prepareUpload(files)
+  }
 }
 
 const stopHeartbeat = () => {
-  if (!heartbeatTimer) return
-  clearInterval(heartbeatTimer)
-  heartbeatTimer = null
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+  if (leaseRefreshTimer) {
+    clearInterval(leaseRefreshTimer)
+    leaseRefreshTimer = null
+  }
 }
 
 const sendHeartbeat = async () => {
-  if (!sessionId.value || closeSubmitted.value) return
+  if (!sessionId.value || closeSubmitted.value || !ownsCurrentSession.value) return
+  refreshDesktopSessionLease(sessionId.value)
   try {
     await heartbeatDesktopSession(sessionId.value)
   } catch {
@@ -111,58 +249,48 @@ const sendHeartbeat = async () => {
 
 const startHeartbeat = () => {
   stopHeartbeat()
+  if (!ownsCurrentSession.value || !sessionId.value) return
+  claimDesktopSessionLease(sessionId.value)
   void sendHeartbeat()
   heartbeatTimer = setInterval(() => {
     void sendHeartbeat()
   }, 30_000)
+  leaseRefreshTimer = setInterval(() => {
+    if (ownsCurrentSession.value && sessionId.value && !closeSubmitted.value) {
+      refreshDesktopSessionLease(sessionId.value)
+    }
+  }, 4_000)
 }
 
 const submitCloseDuringUnload = () => {
-  const closeUrl = buildCloseUrl()
-  if (!closeUrl) return false
-
-  if (navigator.sendBeacon) {
-    try {
-      if (navigator.sendBeacon(closeUrl, new Blob([], { type: 'text/plain;charset=UTF-8' }))) {
-        return true
-      }
-    } catch {
-      // 继续尝试 keepalive fetch
-    }
-  }
-
+  const token = localStorage.getItem('token')
+  if (!token || !sessionId.value || !ownsCurrentSession.value) return false
   try {
-    fetch(closeUrl, {
-      method: 'POST',
-      credentials: 'include',
-      keepalive: true
+    void fetch(`/api/v1/desktop-sessions/${sessionId.value}/close`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}` }, credentials: 'include', keepalive: true,
     }).catch(() => {})
     return true
-  } catch {
-    return false
-  }
+  } catch { return false }
 }
 
 type CloseMode = 'normal' | 'unload'
 
 const closeSession = async (mode: CloseMode = 'normal') => {
-  if (closeSubmitted.value || !sessionId.value) return
+  if (!ownsCurrentSession.value || closeSubmitted.value || !sessionId.value) return
+  const closingId = sessionId.value
   stopHeartbeat()
+  releaseDesktopSessionLease(closingId)
 
   if (mode === 'unload' && submitCloseDuringUnload()) {
     closeSubmitted.value = true
-    localStorage.removeItem(GUAC_AUTH_TOKEN_KEY)
     return
   }
-
-  try {
-    await closeDesktopSession(sessionId.value)
-    closeSubmitted.value = true
-  } catch {
-    // 页面关闭时忽略关闭失败
-  }
-
-  localStorage.removeItem(GUAC_AUTH_TOKEN_KEY)
+  if (closePromise) return closePromise
+  closePromise = closeDesktopSession(closingId).then(() => { closeSubmitted.value = true }).catch(() => {
+    // A pagehide request or the server expiry scanner can retry a failed close.
+    closePromise = undefined
+  })
+  return closePromise
 }
 
 const hasDirectoryDrop = (dataTransfer: DataTransfer | null) => {
@@ -201,199 +329,296 @@ const stopDropEvent = (event: DragEvent) => {
   }
 }
 
-const clearGuacamoleDropState = (iframeDocument: Document) => {
-  iframeDocument.querySelectorAll('.drop-pending').forEach((element) => {
-    element.classList.remove('drop-pending')
-  })
+const handleDragOver = (event: DragEvent) => {
+  if (!hasFileDrop(event.dataTransfer)) return
+  stopDropEvent(event)
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
 }
 
-const openFilePicker = () => {
-  if (!sessionId.value) {
-    ElMessage.error('桌面会话不存在，无法上传文件')
-    return
-  }
-  fileInputRef.value?.click()
-}
-
-const uploadFiles = async (files: File[]) => {
-  if (!files.length) return
-  if (!sessionId.value) {
-    ElMessage.error('桌面会话不存在，无法上传文件')
-    return
-  }
-  if (uploading.value) {
-    ElMessage.warning('已有文件正在上传，请稍候')
-    return
-  }
-
-  uploading.value = true
-  uploadQueueTotal.value = files.length
-
-  try {
-    for (const [index, file] of files.entries()) {
-      uploadQueueIndex.value = index + 1
-      uploadingFileName.value = file.name
-      uploadProgress.value = 0
-
-      await uploadDesktopSessionFile(sessionId.value, file, (event) => {
-        const total = event.total || file.size || 0
-        if (!total) return
-        uploadProgress.value = Math.max(1, Math.min(100, Math.round((event.loaded / total) * 100)))
-      })
-
-      uploadProgress.value = 100
-    }
-
-    ElMessage.success('文件已上传到映射盘根目录，请在 Windows 资源管理器中刷新查看')
-  } catch {
-    // 请求层已统一提示错误，这里只负责重置上传状态
-  } finally {
-    uploading.value = false
-    uploadingFileName.value = ''
-    uploadProgress.value = 0
-    uploadQueueIndex.value = 0
-    uploadQueueTotal.value = 0
-  }
-}
-
-const handleFileInputChange = async (event: Event) => {
-  const input = event.target as HTMLInputElement
-  const files = Array.from(input.files || [])
-  input.value = ''
-  await uploadFiles(files)
-}
-
-const installIframeDropGuards = () => {
-  detachIframeDropGuards?.()
-  detachIframeDropGuards = null
-
-  const iframeWindow = iframeRef.value?.contentWindow
-  const iframeDocument = iframeWindow?.document
-  if (!iframeWindow || !iframeDocument) return
-
-  const handleDragEnter = (event: DragEvent) => {
-    if (!hasFileDrop(event.dataTransfer)) return
-    stopDropEvent(event)
-    clearGuacamoleDropState(iframeDocument)
-  }
-
-  const handleDragOver = (event: DragEvent) => {
-    if (!hasFileDrop(event.dataTransfer)) return
-    stopDropEvent(event)
-    clearGuacamoleDropState(iframeDocument)
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = hasDirectoryDrop(event.dataTransfer) ? 'none' : 'copy'
-    }
-  }
-
-  const handleDragLeave = (event: DragEvent) => {
-    if (!hasFileDrop(event.dataTransfer)) return
-    stopDropEvent(event)
-    clearGuacamoleDropState(iframeDocument)
-  }
-
-  const handleDrop = (event: DragEvent) => {
-    if (!hasFileDrop(event.dataTransfer)) return
-    stopDropEvent(event)
-    clearGuacamoleDropState(iframeDocument)
-    if (hasDirectoryDrop(event.dataTransfer)) {
-      ElMessage.warning('暂不支持拖拽上传文件夹，请先压缩后再上传')
+const handleDrop = async (event: DragEvent) => {
+  if (!hasFileDrop(event.dataTransfer)) return
+  stopDropEvent(event)
+  const dataTransfer = event.dataTransfer
+  if (hasDirectoryDrop(dataTransfer)) {
+    if (connected.value && desktopRef.value?.stageDroppedDataTransfer) {
+      await desktopRef.value.stageDroppedDataTransfer(dataTransfer)
       return
     }
-
-    const files = getDroppedFiles(event.dataTransfer)
-    if (!files.length) return
-
-    void uploadFiles(files)
+    ElMessage.warning('请先连接远程桌面后再拖拽文件夹')
+    return
   }
+  const files = getDroppedFiles(dataTransfer)
+  if (!files.length) return
 
-  iframeDocument.addEventListener('dragenter', handleDragEnter, true)
-  iframeDocument.addEventListener('dragover', handleDragOver, true)
-  iframeDocument.addEventListener('dragleave', handleDragLeave, true)
-  iframeDocument.addEventListener('drop', handleDrop, true)
+  if (!filePanelVisible.value && !fileCapabilities.value) {
+    await loadFileCapabilities()
+  }
+  if (fileCapabilities.value?.available && fileCapabilities.value.upload) {
+    void openFilePanel(files)
+    return
+  }
+  if (connected.value && desktopRef.value?.stageDroppedDataTransfer) {
+    await desktopRef.value.stageDroppedDataTransfer(dataTransfer)
+    return
+  }
+  void openFilePanel(files)
+}
 
-  detachIframeDropGuards = () => {
-    iframeDocument.removeEventListener('dragenter', handleDragEnter, true)
-    iframeDocument.removeEventListener('dragover', handleDragOver, true)
-    iframeDocument.removeEventListener('dragleave', handleDragLeave, true)
-    iframeDocument.removeEventListener('drop', handleDrop, true)
+const handleShortcutCommand = (command: DesktopShortcutPreset) => {
+  desktopRef.value?.sendShortcut(command)
+}
+
+const handleConnected = (gatewayName = '') => {
+  connected.value = true
+  siteGatewayName.value = gatewayName
+  syncPersistedTransferCount()
+  if (pendingAutoOpenDrawer || persistedUnfinishedCount.value > 0) {
+    pendingAutoOpenDrawer = false
+    void openFilePanel()
+  }
+}
+
+const handleDisconnected = () => {
+  connected.value = false
+  siteGatewayName.value = ''
+  connectionEnded.value = true
+  if (!reconnecting.value) void closeSession('normal')
+}
+
+const startConnection = async () => {
+  if (preparing.value || closing.value || !sessionId.value) return
+  if (!ownsCurrentSession.value && desktopHostId.value) {
+    preparing.value = true
+    try {
+      const dimensions = fixedResolutionSelected.value
+        ? desktopFixedSize
+        : desktopDimensions(desktopBody.value?.clientWidth || 1280, desktopBody.value?.clientHeight || 720)
+      const next = await createDesktopSession(desktopHostId.value, dimensions)
+      if (disposed) {
+        void closeDesktopSession(next.sessionId).catch(() => {})
+        return
+      }
+      sessionId.value = Number(next.sessionId)
+      ownsCurrentSession.value = true
+      remoteSessionActive.value = false
+      closeSubmitted.value = false
+      closePromise = undefined
+      connectionEnded.value = false
+      recordingFailureShown = false
+      fileCapabilities.value = null
+      await router.replace({ path: '/desktop', query: { sessionId: String(sessionId.value), hostName: hostName.value } })
+      if (disposed) return
+      startHeartbeat()
+    } catch (error: any) {
+      ElMessage.error(error?.response?.data?.message || error?.message || '创建桌面会话失败，请重试')
+      return
+    } finally {
+      preparing.value = false
+    }
+  }
+  activeMode.value = selectedMode.value
+  activeFixedResolution.value = fixedResolutionSelected.value
+  resizeNeedsReconnect.value = false
+  rememberDesktopConnectionMode(desktopUserId.value, activeMode.value)
+  if (activeMode.value === 'low_bandwidth') rememberDesktopFixedResolution(desktopUserId.value, selectedFixedResolution.value)
+  connectionStarted.value = true
+}
+
+const handleReconnect = async () => {
+  if (reconnecting.value || closing.value || !desktopHostId.value) return
+  reconnecting.value = true
+  syncPersistedTransferCount()
+  const reopenDrawer = filePanelVisible.value || persistedUnfinishedCount.value > 0
+  filePanelVisible.value = false
+  diagnosticsVisible.value = false
+  try {
+    // A consumed RDP ticket and a WebM recording belong to one session. Finish
+    // both before creating a replacement so recordings never get concatenated.
+    await desktopRef.value?.shutdown()
+    if (ownsCurrentSession.value) {
+      await closeSession('normal')
+      if (disposed) return
+      if (desktopRef.value?.recordingFailed) {
+        ElMessage.error('当前录像未完整保存，请先查看录像提示。')
+        return
+      }
+      if (!closeSubmitted.value) throw new Error('旧桌面会话尚未确认关闭，请重试')
+    }
+    const dimensions = fixedResolutionSelected.value ? desktopFixedSize : desktopDimensions(desktopBody.value?.clientWidth || 1280, desktopBody.value?.clientHeight || 720)
+    const next = await createDesktopSession(desktopHostId.value, dimensions)
+    if (disposed) { void closeDesktopSession(next.sessionId).catch(() => {}); return }
+    connectionStarted.value = false
+    sessionId.value = Number(next.sessionId)
+    ownsCurrentSession.value = true
+    remoteSessionActive.value = false
+    closeSubmitted.value = false
+    closePromise = undefined
+    connectionEnded.value = false
+    recordingFailureShown = false
+    fileCapabilities.value = null
+    pendingAutoOpenDrawer = reopenDrawer
+    await router.replace({ path: '/desktop', query: { sessionId: String(sessionId.value), hostName: hostName.value } })
+    if (disposed) return
+    await nextTick()
+    startHeartbeat()
+    await startConnection()
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.message || error?.message || '重新连接失败，请重试')
+  } finally {
+    reconnecting.value = false
   }
 }
 
 const handleClose = async () => {
+  if (closing.value || reconnecting.value) return
+  closing.value = true
+  await desktopRef.value?.shutdown()
   await closeSession('normal')
+  if (desktopRef.value?.recordingFailed && !recordingFailureShown) {
+    recordingFailureShown = true
+    closing.value = false
+    ElMessage.error('桌面已断开，但录像未完整保存。请查看页面提示，再关闭此页。')
+    return
+  }
   window.close()
   router.push('/asset/hosts')
 }
 
 const handleFullscreen = async () => {
-  const element = iframeRef.value
+  const element = desktopPage.value
   if (!element) return
-  if (document.fullscreenElement) {
-    await document.exitFullscreen()
-    return
-  }
-  await element.requestFullscreen()
-}
-
-const handleIframeLoad = () => {
   try {
-    installIframeDropGuards()
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await element.requestFullscreen()
   } catch {
-    // Guacamole 页面如果不在同源上下文，无法注入拖拽保护，静默跳过
+    ElMessage.info('浏览器暂不支持全屏，请使用浏览器的全屏功能')
   }
 }
+const handleFullscreenChange = () => { fullscreen.value = document.fullscreenElement === desktopPage.value }
 
-const handleBeforeUnload = () => {
-  void closeSession('unload')
+const hasActiveManagedDesktop = () =>
+  ownsCurrentSession.value && connected.value && !closing.value && !reconnecting.value
+
+const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+  if (filePanelRef.value?.hasActiveLocalTransfers?.() || hasActiveManagedDesktop()) {
+    event.preventDefault()
+    event.returnValue = ''
+  }
 }
 
 const handlePageHide = () => {
+  if (ownsCurrentSession.value && connected.value && !closing.value && sessionId.value) {
+    saveDesktopReloadState({
+      sessionId: sessionId.value,
+      hostId: desktopHostId.value,
+      drawerOpen: filePanelVisible.value || Boolean(filePanelRef.value?.hasActiveLocalTransfers?.()),
+    })
+  }
+  if (ownsCurrentSession.value && !closing.value) {
+    void desktopRef.value?.shutdown(true, { keepalive: true })
+  }
+  releaseTabTransferLeases()
   void closeSession('unload')
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('pagehide', handlePageHide)
+  document.addEventListener('fullscreenchange', handleFullscreenChange)
+  unsubscribeTransferBus = subscribeTransferEvents(event => {
+    if (disposed) return
+    syncPersistedTransferCount()
+    if (event.type === 'tab-released' && event.tabId !== TAB_ID && remoteSessionActive.value) {
+      // Original tab closed or reloaded; prompt / switch cleanly when user connects here.
+      if (!isDesktopSessionOwnedByAnotherTab(sessionId.value)) {
+        remoteSessionActive.value = false
+      }
+    }
+  })
 
   if (!sessionId.value) {
     errorMessage.value = '缺少桌面会话 ID'
+    preparing.value = false
     return
   }
 
-  const storageKey = `desktop-launch:${sessionId.value}`
-  const storedLaunchUrl = localStorage.getItem(storageKey)
-  if (!storedLaunchUrl) {
-    errorMessage.value = '桌面启动地址不存在或已过期，请重新发起连接'
-    return
+  let autoReconnectFromReload = false
+  try {
+    const session = await getDesktopSession(sessionId.value)
+    if (disposed) return
+    desktopHostId.value = Number(session.hostId)
+    desktopHostName.value = session.hostName || ''
+    desktopUserId.value = Number(session.userId || 0)
+    selectedMode.value = readDesktopConnectionMode(desktopUserId.value)
+    selectedFixedResolution.value = readDesktopFixedResolution(desktopUserId.value)
+    syncPersistedTransferCount()
+
+    const reloadState = consumeDesktopReloadState(sessionId.value)
+    const anotherTabOwns = isDesktopSessionOwnedByAnotherTab(sessionId.value)
+    const status = typeof session.status === 'string' ? session.status : ''
+
+    if (!anotherTabOwns && (!status || status === 'creating')) {
+      ownsCurrentSession.value = true
+      remoteSessionActive.value = false
+      startHeartbeat()
+    } else if (anotherTabOwns || status === 'active') {
+      // Cloned / duplicated tab: never disturb or close the original tab's active session.
+      ownsCurrentSession.value = false
+      remoteSessionActive.value = status === 'active'
+      if (remoteSessionActive.value && persistedUnfinishedCount.value > 0) {
+        void openFilePanel()
+      }
+    } else {
+      // Closed/expired session (e.g. after F5 reload or revisiting URL).
+      ownsCurrentSession.value = false
+      remoteSessionActive.value = false
+      if (reloadState) {
+        pendingAutoOpenDrawer = reloadState.drawerOpen || persistedUnfinishedCount.value > 0
+        autoReconnectFromReload = true
+      }
+    }
+  } catch (error: any) {
+    if (!disposed) errorMessage.value = error?.response?.data?.message || '无法加载桌面会话，请重新打开远程桌面'
+  } finally {
+    preparing.value = false
   }
 
-  localStorage.removeItem(GUAC_AUTH_TOKEN_KEY)
-  launchUrl.value = storedLaunchUrl
-  localStorage.removeItem(storageKey)
-  startHeartbeat()
+  if (autoReconnectFromReload && !disposed && !errorMessage.value) {
+    await startConnection()
+  }
 })
 
 onBeforeUnmount(() => {
-  detachIframeDropGuards?.()
-  detachIframeDropGuards = null
+  disposed = true
+  stopHeartbeat()
+  unsubscribeTransferBus?.()
+  unsubscribeTransferBus = null
   window.removeEventListener('beforeunload', handleBeforeUnload)
   window.removeEventListener('pagehide', handlePageHide)
+  document.removeEventListener('fullscreenchange', handleFullscreenChange)
+  releaseTabTransferLeases()
   void closeSession('unload')
 })
 </script>
 
 <style scoped>
 .desktop-page {
-  height: 100vh;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: #0f172a;
 }
 
 .desktop-header {
-  height: 64px;
-  padding: 0 20px;
+  flex-shrink: 0;
+  min-height: 64px;
+  padding: 10px 20px;
+  gap: 12px;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -405,6 +630,7 @@ onBeforeUnmount(() => {
 .desktop-title {
   font-size: 16px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .desktop-subtitle {
@@ -418,35 +644,46 @@ onBeforeUnmount(() => {
 
 .desktop-actions {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.desktop-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.desktop-mode-control { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.desktop-mode-control select { min-height: 32px; padding: 4px 24px 4px 10px; border: 1px solid #64748b; border-radius: 4px; background: #1e293b; color: #f1f5f9; font: inherit; cursor: pointer; }
+.desktop-mode-control select:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+.desktop-mode-control select:disabled { opacity: 0.6; cursor: default; }
+.desktop-fixed-setting { display: flex; align-items: center; gap: 6px; min-height: 32px; font-size: 13px; }
+.desktop-fixed-setting input { accent-color: #60a5fa; }
+.desktop-fixed-setting input:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+.desktop-page:fullscreen { width: 100vw; height: 100dvh; }
+.desktop-connect-panel { height: 100%; overflow: auto; display: grid; align-items: center; justify-items: center; padding: 24px; box-sizing: border-box; color: #e2e8f0; }
+.desktop-connect-card { max-width: 540px; }
+.desktop-connect-card h1 { margin: 0 0 16px; font-size: 22px; }
+.desktop-connect-card p { font-size: 14px; line-height: 1.7; }
+.desktop-connect-card .el-button { margin: 12px 0; }
+.desktop-connect-detail { color: #94a3b8; }
+.desktop-resume-banner {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  border-radius: 6px;
+  background: rgba(30, 58, 138, 0.35);
+  color: #bfdbfe;
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .desktop-upload-tip {
   color: #60a5fa;
 }
 
-.desktop-upload-banner {
-  padding: 12px 20px;
-  background: rgba(15, 23, 42, 0.96);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-}
-
-.desktop-upload-banner-text {
-  margin-bottom: 8px;
-  font-size: 13px;
-  color: #cbd5e1;
-}
-
 .desktop-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
-}
-
-.desktop-iframe {
-  width: 100%;
-  height: 100%;
-  border: 0;
-  background: #020617;
+  overflow: hidden;
 }
 
 .desktop-error {
@@ -457,7 +694,26 @@ onBeforeUnmount(() => {
   background: #f8fafc;
 }
 
-.desktop-file-input {
-  display: none;
+.desktop-file-content {
+  height: 100%;
+  min-height: 240px;
+}
+
+:deep(.desktop-file-drawer .el-drawer__body) {
+  padding: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 640px) {
+  .desktop-header {
+    height: auto;
+    min-height: 64px;
+    padding: 12px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .desktop-actions { gap: 8px; }
+  .desktop-actions :deep(.el-button), .desktop-mode-control select { min-height: 44px; }
+  .desktop-fixed-setting { min-height: 44px; }
 }
 </style>

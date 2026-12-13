@@ -112,8 +112,8 @@ func buildSyntheticAutoDecision(policy *DatabaseBackupPolicyConfig, rule synthet
 	if len(preview.BlockingReasons) > 0 {
 		return syntheticAutoDecision{Degraded: true, Reason: "自动 Synthetic Full 阻塞：" + strings.Join(preview.BlockingReasons, "；")}
 	}
-	if len(preview.SelectedIncrementalRecordIDs) != rule.MergeOldestIncrementals {
-		return syntheticAutoDecision{Degraded: true, Reason: fmt.Sprintf("自动 Synthetic Full 阻塞：预览选择增量数 %d 与规则要求 %d 不一致", len(preview.SelectedIncrementalRecordIDs), rule.MergeOldestIncrementals)}
+	if len(preview.SelectedIncrementalRecordIDs) < rule.MergeOldestIncrementals {
+		return syntheticAutoDecision{Degraded: true, Reason: fmt.Sprintf("自动 Synthetic Full 阻塞：预览选择增量数 %d 小于规则要求 %d", len(preview.SelectedIncrementalRecordIDs), rule.MergeOldestIncrementals)}
 	}
 	if preview.NewSyntheticFullAfterRecordID != triggerRecord.ID {
 		return syntheticAutoDecision{Degraded: true, Reason: fmt.Sprintf("自动 Synthetic Full 阻塞：当前链已有 %d 条增量，第一版只自动合并完整窗口，请先人工处理旧窗口", incrementalCount)}

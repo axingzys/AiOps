@@ -16,8 +16,11 @@
       <!-- 基本信息 -->
       <div class="info-section">
         <div class="section-header">
-          <span class="section-icon">📋</span>
-          <span class="section-title">基本信息</span>
+          <div class="section-title-group">
+            <span class="section-icon">📋</span>
+            <span class="section-title">基本信息</span>
+          </div>
+
         </div>
         <div class="info-grid">
           <div class="info-item">
@@ -473,10 +476,17 @@ defineExpose({
 .section-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   margin-bottom: 16px;
   padding-bottom: 12px;
   border-bottom: 2px solid #d4af37;
+}
+
+.section-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .section-icon {

@@ -1,41 +1,25 @@
 <template>
   <div class="alert-channels-container">
-    <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Bell /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">告警通道配置</h2>
-          <p class="page-subtitle">配置邮件、企业微信、钉钉、飞书等告警通知通道</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button class="black-button" @click="handleAdd">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          新增通道
-        </el-button>
-        <el-button @click="loadData">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-      </div>
-    </div>
+    <AssetPageHeader title="告警通道配置" description="配置邮件、企业微信、钉钉、飞书等告警通知通道">
+      <template #icon><el-icon><Bell /></el-icon></template>
+      <template #actions>
+        <el-button :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
+        <el-button class="asset-primary-action" :icon="Plus" @click="handleAdd">新增通道</el-button>
+      </template>
+    </AssetPageHeader>
 
     <!-- 表格容器 -->
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         :data="tableData"
         v-loading="loading"
-        class="modern-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table"
       >
         <el-table-column label="通道名称" prop="name" min-width="200" />
 
         <el-table-column label="通道类型" width="120" align="center">
           <template #default="{ row }">
-            <el-tag :type="getChannelTypeColor(row.channelType)" effect="dark">
+            <el-tag :type="getChannelTypeColor(row.channelType)" size="small" effect="light">
               {{ getChannelTypeName(row.channelType) }}
             </el-tag>
           </template>
@@ -43,14 +27,8 @@
 
         <el-table-column label="状态" width="100" align="center">
           <template #default="{ row }">
-            <el-tag v-if="row.enabled" type="success" effect="dark">启用</el-tag>
-            <el-tag v-else type="info" effect="dark">禁用</el-tag>
-          </template>
-        </el-table-column>
-
-        <el-table-column label="配置预览" min-width="300">
-          <template #default="{ row }">
-            <div class="config-preview">{{ getConfigPreview(row) }}</div>
+            <el-tag v-if="row.enabled" type="success" size="small" effect="light">启用</el-tag>
+            <el-tag v-else type="info" size="small" effect="light">禁用</el-tag>
           </template>
         </el-table-column>
 
@@ -60,21 +38,21 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="200" fixed="right" align="center">
+        <el-table-column label="操作" width="144" fixed="right" align="right">
           <template #default="{ row }">
-            <div class="action-buttons">
+            <div class="asset-row-actions">
               <el-tooltip content="编辑" placement="top">
-                <el-button link class="action-btn action-edit" @click="handleEdit(row)">
+                <el-button link class="monitor-icon-action" :aria-label="'编辑 ' + row.name" @click="handleEdit(row)">
                   <el-icon><Edit /></el-icon>
                 </el-button>
               </el-tooltip>
               <el-tooltip content="测试" placement="top">
-                <el-button link class="action-btn action-check" @click="handleTest(row)">
+                <el-button link class="monitor-icon-action" :aria-label="`测试 ${row.name}`" @click="handleTest(row)">
                   <el-icon><Message /></el-icon>
                 </el-button>
               </el-tooltip>
               <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn action-delete" @click="handleDelete(row)">
+                <el-button link class="monitor-icon-action" :aria-label="'删除 ' + row.name" @click="handleDelete(row)">
                   <el-icon><Delete /></el-icon>
                 </el-button>
               </el-tooltip>
@@ -112,6 +90,10 @@
           <el-switch v-model="form.enabled" />
         </el-form-item>
 
+        <el-form-item v-if="form.id" label="已保存配置">
+          <span class="masked-config-note">星号表示已保存的值。保留原值可直接保存，替换时填写新值。</span>
+        </el-form-item>
+
         <!-- 邮件配置 -->
         <template v-if="form.channelType === 'email'">
           <el-divider content-position="left">邮件服务器配置</el-divider>
@@ -120,6 +102,14 @@
           </el-form-item>
           <el-form-item label="SMTP端口" prop="config.smtpPort">
             <el-input-number v-model="form.config.smtpPort" :min="1" :max="65535" style="width: 100%;" />
+          </el-form-item>
+          <el-form-item label="加密方式" prop="config.smtpSecurity">
+            <el-select v-model="form.config.smtpSecurity" style="width: 100%;">
+              <el-option label="自动" value="auto" />
+              <el-option label="SSL" value="ssl" />
+              <el-option label="STARTTLS" value="starttls" />
+              <el-option label="不加密" value="none" />
+            </el-select>
           </el-form-item>
           <el-form-item label="发件人邮箱" prop="config.fromEmail">
             <el-input v-model="form.config.fromEmail" placeholder="noreply@example.com" />
@@ -174,17 +164,50 @@
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="dialogVisible = false">取消</el-button>
-          <el-button class="black-button" @click="handleSubmit" :loading="submitting">确定</el-button>
+          <el-button class="asset-primary-action" @click="handleSubmit" :loading="submitting">确定</el-button>
         </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="testVisible"
+      title="测试告警通道"
+      width="min(480px, calc(100vw - 32px))"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!testSending"
+      :show-close="!testSending"
+    >
+      <template v-if="testChannel">
+        <div class="channel-test-target">
+          <strong>{{ testChannel.name }}</strong>
+          <el-tag :type="getChannelTypeColor(testChannel.channelType)" size="small">
+            {{ getChannelTypeName(testChannel.channelType) }}
+          </el-tag>
+        </div>
+        <el-form v-if="testChannel.channelType === 'email'" label-position="top" @submit.prevent="sendTest">
+          <el-form-item label="测试收件邮箱">
+            <el-input v-model.trim="testRecipient" type="email" maxlength="254" aria-label="测试收件邮箱"
+              placeholder="name@example.com" :disabled="testSending" />
+          </el-form-item>
+        </el-form>
+        <p v-else class="channel-test-note">使用该通道已保存的接收地址发送一条测试通知。</p>
+        <el-alert v-if="testResult" :title="testResult.message" :type="testResult.ok ? 'success' : 'error'"
+          :description="testResult.elapsedMs == null ? undefined : `耗时 ${testResult.elapsedMs} ms`" show-icon :closable="false" />
+      </template>
+      <template #footer>
+        <el-button :disabled="testSending" @click="testVisible = false">关闭</el-button>
+        <el-button class="asset-primary-action" :loading="testSending"
+          :disabled="testChannel?.channelType === 'email' && !testRecipient" @click="sendTest">发送测试通知</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from '@/views/asset/components/AssetPageHeader.vue'
 import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import type { FormInstance, FormRules } from 'element-plus'
+import type { FormInstance, FormRules, TagProps } from 'element-plus'
 import {
   Plus,
   Refresh,
@@ -195,9 +218,11 @@ import {
 } from '@element-plus/icons-vue'
 import {
   getAlertChannels,
+  getAlertChannel,
   createAlertChannel,
   updateAlertChannel,
   deleteAlertChannel,
+  testAlertChannel,
   type AlertChannel
 } from '@/api/alert-config'
 
@@ -206,6 +231,11 @@ const dialogVisible = ref(false)
 const dialogTitle = ref('')
 const submitting = ref(false)
 const formRef = ref<FormInstance>()
+const testVisible = ref(false)
+const testChannel = ref<Pick<AlertChannel, 'id' | 'name' | 'channelType'>>()
+const testRecipient = ref('')
+const testSending = ref(false)
+const testResult = ref<{ ok: boolean; message: string; elapsedMs?: number }>()
 
 // 表格数据
 const tableData = ref<any[]>([])
@@ -219,6 +249,7 @@ const form = reactive({
   config: {
     smtpHost: '',
     smtpPort: 465,
+    smtpSecurity: 'auto',
     fromEmail: '',
     fromName: '',
     smtpUser: '',
@@ -237,15 +268,15 @@ const rules: FormRules = {
 }
 
 // 获取通道类型颜色
-const getChannelTypeColor = (type: string) => {
-  const colorMap: Record<string, string> = {
+const getChannelTypeColor = (type: string): TagProps['type'] => {
+  const colorMap: Record<string, TagProps['type']> = {
     email: 'primary',
     webhook: 'success',
     wechat: 'warning',
     dingtalk: 'danger',
     feishu: 'info'
   }
-  return colorMap[type] || ''
+  return colorMap[type] || 'info'
 }
 
 // 获取通道类型名称
@@ -258,27 +289,6 @@ const getChannelTypeName = (type: string) => {
     feishu: '飞书'
   }
   return nameMap[type] || type
-}
-
-// 获取配置预览
-const getConfigPreview = (row: any) => {
-  try {
-    const config = typeof row.config === 'string' ? JSON.parse(row.config) : row.config
-    if (row.channelType === 'email') {
-      return `SMTP: ${config.smtpHost}:${config.smtpPort} | 发件人: ${config.fromEmail}`
-    } else if (row.channelType === 'webhook') {
-      return `URL: ${config.webhookUrl || '-'}`
-    } else if (row.channelType === 'wechat') {
-      return `Webhook: ${config.wechatWebhook?.substring(0, 50) || '-'}...`
-    } else if (row.channelType === 'dingtalk') {
-      return `Webhook: ${config.dingtalkWebhook?.substring(0, 50) || '-'}...`
-    } else if (row.channelType === 'feishu') {
-      return `Webhook: ${config.feishuWebhook?.substring(0, 50) || '-'}...`
-    }
-    return '-'
-  } catch {
-    return row.config || '-'
-  }
 }
 
 // 格式化时间
@@ -311,6 +321,7 @@ const handleAdd = () => {
     config: {
       smtpHost: '',
       smtpPort: 465,
+      smtpSecurity: 'auto',
       fromEmail: '',
       fromName: '',
       smtpUser: '',
@@ -326,34 +337,68 @@ const handleAdd = () => {
 }
 
 // 编辑
-const handleEdit = (row: any) => {
-  dialogTitle.value = '编辑告警通道'
-  const config = typeof row.config === 'string' ? JSON.parse(row.config) : row.config
-  Object.assign(form, {
-    id: row.id,
-    name: row.name,
-    channelType: row.channelType,
-    enabled: row.enabled,
-    config: {
-      smtpHost: config.smtpHost || '',
-      smtpPort: config.smtpPort || 465,
-      fromEmail: config.fromEmail || '',
-      fromName: config.fromName || '',
-      smtpUser: config.smtpUser || '',
-      smtpPassword: config.smtpPassword || '',
-      webhookUrl: config.webhookUrl || '',
-      wechatWebhook: config.wechatWebhook || '',
-      dingtalkWebhook: config.dingtalkWebhook || '',
-      dingtalkSecret: config.dingtalkSecret || '',
-      feishuWebhook: config.feishuWebhook || ''
-    }
-  })
-  dialogVisible.value = true
+const handleEdit = async (row: AlertChannel) => {
+  if (!row.id || loading.value) return
+  loading.value = true
+  try {
+    const channel = await getAlertChannel(row.id) as unknown as AlertChannel
+    const config = typeof channel.config === 'string' ? JSON.parse(channel.config || '{}') : (channel.config || {})
+    dialogTitle.value = '编辑告警通道'
+    Object.assign(form, {
+      id: channel.id,
+      name: channel.name,
+      channelType: channel.channelType,
+      enabled: channel.enabled,
+      config: {
+        smtpHost: config.smtpHost || '',
+        smtpPort: config.smtpPort,
+        smtpSecurity: config.smtpSecurity || '',
+        fromEmail: config.fromEmail || '',
+        fromName: config.fromName || '',
+        smtpUser: config.smtpUser || '',
+        smtpPassword: config.smtpPassword || '',
+        webhookUrl: config.webhookUrl || '',
+        wechatWebhook: config.wechatWebhook || '',
+        dingtalkWebhook: config.dingtalkWebhook || '',
+        dingtalkSecret: config.dingtalkSecret || '',
+        feishuWebhook: config.feishuWebhook || ''
+      }
+    })
+    dialogVisible.value = true
+  } catch {
+    ElMessage.error('加载告警通道配置失败')
+  } finally {
+    loading.value = false
+  }
 }
 
 // 测试
-const handleTest = async (row: any) => {
-  ElMessage.info('测试功能开发中...')
+const handleTest = (row: AlertChannel) => {
+  testChannel.value = { id: row.id, name: row.name, channelType: row.channelType }
+  testRecipient.value = ''
+  testResult.value = undefined
+  testVisible.value = true
+}
+
+const sendTest = async () => {
+  const channel = testChannel.value
+  if (!channel?.id || testSending.value || (channel.channelType === 'email' && !testRecipient.value)) return
+  testSending.value = true
+  testResult.value = undefined
+  try {
+    const result = await testAlertChannel(channel.id, channel.channelType === 'email' ? testRecipient.value : undefined)
+    testResult.value = { ok: true, ...result }
+  } catch (cause) {
+    const error = cause as { response?: { data?: { message?: string; data?: { elapsedMs?: number } } } }
+    const result = error.response?.data
+    testResult.value = {
+      ok: false,
+      message: result?.message || '无法获取测试结果，请检查连接后重试',
+      elapsedMs: result?.data?.elapsedMs,
+    }
+  } finally {
+    testSending.value = false
+  }
 }
 
 // 删除
@@ -416,137 +461,9 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.alert-channels-container {
-  padding: 0;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.config-preview {
-  font-size: 13px;
-  color: #606266;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 操作按钮 */
-.action-buttons {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
-}
-
-.action-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.2s ease;
-}
-
-.action-btn :deep(.el-icon) {
-  font-size: 16px;
-}
-
-.action-btn:hover {
-  transform: scale(1.1);
-}
-
-.action-edit:hover {
-  background-color: #e8f4ff;
-  color: #409eff;
-}
-
-.action-check:hover {
-  background-color: #e8f5e9;
-  color: #67c23a;
-}
-
-.action-delete:hover {
-  background-color: #fee;
-  color: #f56c6c;
-}
-
-.black-button {
-  background-color: #000000 !important;
-  color: #ffffff !important;
-  border-color: #000000 !important;
-  border-radius: 8px;
-  padding: 10px 20px;
-  font-weight: 500;
-}
-
-.black-button:hover {
-  background-color: #333333 !important;
-  border-color: #333333 !important;
+.masked-config-note {
+  color: var(--el-text-color-secondary);
+  line-height: 1.5;
 }
 
 /* 对话框样式 */
@@ -554,6 +471,28 @@ onMounted(() => {
   display: flex;
   justify-content: flex-end;
   gap: 12px;
+}
+
+.channel-test-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-primary);
+}
+
+.channel-test-target strong {
+  overflow-wrap: anywhere;
+}
+
+.channel-test-note {
+  margin: 0 0 14px;
+  color: var(--el-text-color-regular);
 }
 
 :deep(.channel-edit-dialog) {

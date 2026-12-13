@@ -30,6 +30,15 @@ type ReplicationCheckRepo interface {
 	GetByID(ctx context.Context, id uint) (*DatabaseReplicationCheck, error)
 	LatestByInstanceID(ctx context.Context, instanceID uint) (*DatabaseReplicationCheck, error)
 	List(ctx context.Context, req *DatabaseReplicationCheckListRequest) ([]*DatabaseReplicationCheck, int64, error)
+	DeleteExpiredBatch(ctx context.Context, req DatabaseReplicationCheckCleanupRequest) (int64, error)
+}
+
+// DatabaseReplicationCheckCleanupRequest describes one bounded hard-delete
+// batch. The repository always protects the newest check for every instance and
+// checks referenced by replica relationships, incident guides, or Apply history.
+type DatabaseReplicationCheckCleanupRequest struct {
+	RoutineBefore time.Time
+	BatchSize     int
 }
 
 type ReplicaIncidentGuideRepo interface {
@@ -58,6 +67,12 @@ type DatabasePermissionRepo interface {
 	ValidateTarget(ctx context.Context, roleID, instanceID uint) error
 	Upsert(ctx context.Context, item *DatabaseInstancePermission) error
 	Delete(ctx context.Context, id uint) error
+}
+
+// DatabaseWholeInstancePermissionRepo restricts PostgreSQL instance-wide operations
+// to grants that cover every database.
+type DatabaseWholeInstancePermissionRepo interface {
+	GetUserAccessibleWholeInstanceIDs(ctx context.Context, userID, required uint) ([]uint, error)
 }
 
 type SchemaRepo interface {
@@ -225,6 +240,20 @@ type SecretProfileRepo interface {
 	List(ctx context.Context, req *DatabaseSecretProfileListRequest) ([]*DatabaseSecretProfile, int64, error)
 }
 
+type RestoreRuntimeProfileRepo interface {
+	Create(ctx context.Context, item *DatabaseRestoreRuntimeProfile) error
+	Update(ctx context.Context, item *DatabaseRestoreRuntimeProfile) error
+	Delete(ctx context.Context, id uint) error
+	GetByID(ctx context.Context, id uint) (*DatabaseRestoreRuntimeProfile, error)
+	List(ctx context.Context, req *DatabaseRestoreRuntimeProfileListRequest) ([]*DatabaseRestoreRuntimeProfile, int64, error)
+}
+
+type InstanceRuntimeManifestRepo interface {
+	UpsertByInstanceID(ctx context.Context, item *DatabaseInstanceRuntimeManifest) error
+	GetByInstanceID(ctx context.Context, instanceID uint) (*DatabaseInstanceRuntimeManifest, error)
+	List(ctx context.Context, req *DatabaseInstanceRuntimeManifestListRequest) ([]*DatabaseInstanceRuntimeManifest, int64, error)
+}
+
 type RunnerHostRepo interface {
 	Create(ctx context.Context, item *DatabaseRunnerHost) error
 	Update(ctx context.Context, item *DatabaseRunnerHost) error
@@ -251,6 +280,18 @@ type RunnerJobRepo interface {
 	Update(ctx context.Context, item *DatabaseRunnerJob) error
 	GetByID(ctx context.Context, id uint) (*DatabaseRunnerJob, error)
 	List(ctx context.Context, req *DatabaseRunnerJobListRequest) ([]*DatabaseRunnerJob, int64, error)
+}
+
+type OperationLockRepo interface {
+	TryAcquire(ctx context.Context, key, owner string, ttl time.Duration) (bool, error)
+	Release(ctx context.Context, key, owner string) error
+}
+
+type ProtectionBootstrapJobRepo interface {
+	Create(ctx context.Context, item *DatabaseProtectionBootstrapJob) error
+	Update(ctx context.Context, item *DatabaseProtectionBootstrapJob) error
+	GetByID(ctx context.Context, id uint) (*DatabaseProtectionBootstrapJob, error)
+	List(ctx context.Context, req *DatabaseProtectionBootstrapJobListRequest) ([]*DatabaseProtectionBootstrapJob, int64, error)
 }
 
 type BarmanServerRepo interface {

@@ -1,0 +1,97 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createDesktopResize } from './desktopResize'
+
+const initial = { width: 1920, height: 1080 }
+const small = { width: 1280, height: 720 }
+const tall = { width: 1200, height: 1000 }
+const large = { width: 2560, height: 1440 }
+const callbacks = () => ({ request: vi.fn(), confirmed: vi.fn(), state: vi.fn() })
+beforeEach(() => vi.useFakeTimers())
+afterEach(() => vi.useRealTimers())
+
+describe('desktop resize negotiation', () => {
+  it('fits locally while coalescing repeated changes and waits for each server acknowledgement', () => {
+    const sink = callbacks(), resize = createDesktopResize(initial, sink)
+    resize.viewport(small)
+    vi.advanceTimersByTime(200)
+    resize.viewport(tall)
+    vi.advanceTimersByTime(299)
+    expect(sink.request).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(sink.request).toHaveBeenCalledWith(tall)
+    resize.viewport(small)
+    resize.viewport(large)
+    vi.advanceTimersByTime(1000)
+    expect(sink.request).toHaveBeenCalledTimes(1)
+    expect(sink.confirmed).not.toHaveBeenCalled()
+    resize.acknowledge(tall)
+    expect(sink.confirmed).toHaveBeenLastCalledWith(tall)
+    expect(sink.request).toHaveBeenLastCalledWith(large)
+    resize.acknowledge(large)
+    expect(sink.state).toHaveBeenLastCalledWith('idle')
+    vi.advanceTimersByTime(9000)
+    expect(sink.request).toHaveBeenCalledTimes(2)
+    expect(sink.state).not.toHaveBeenCalledWith('fallback')
+    resize.dispose()
+  })
+
+  it('continues debouncing an active drag even when the previous resize completes', () => {
+    const sink = callbacks(), resize = createDesktopResize(initial, sink)
+    resize.viewport(small)
+    vi.advanceTimersByTime(300)
+    resize.viewport(tall)
+    vi.advanceTimersByTime(100)
+    resize.acknowledge(small)
+    expect(sink.request).toHaveBeenCalledTimes(1)
+    resize.viewport(large)
+    vi.advanceTimersByTime(300)
+    expect(sink.request).toHaveBeenLastCalledWith(large)
+    resize.dispose()
+  })
+
+  it('accepts a server-clamped resolution without an endless retry loop', () => {
+    const sink = callbacks(), resize = createDesktopResize(initial, sink)
+    resize.viewport(large)
+    vi.advanceTimersByTime(300)
+    resize.acknowledge({ width: 2048, height: 1152 })
+    resize.viewport(large)
+    vi.advanceTimersByTime(20_000)
+    expect(sink.confirmed).toHaveBeenLastCalledWith({ width: 2048, height: 1152 })
+    expect(sink.request).toHaveBeenCalledTimes(1)
+    resize.viewport(small)
+    vi.advanceTimersByTime(300)
+    expect(sink.request).toHaveBeenLastCalledWith(small)
+    resize.dispose()
+  })
+
+  it('retains the confirmed frame on timeout and recovers from a late response without overlapping requests', () => {
+    const sink = callbacks(), resize = createDesktopResize(initial, sink)
+    resize.viewport(small)
+    vi.advanceTimersByTime(8300)
+    expect(sink.state).toHaveBeenLastCalledWith('fallback')
+    resize.viewport(large)
+    vi.advanceTimersByTime(20_000)
+    expect(sink.request).toHaveBeenCalledTimes(1)
+    expect(sink.confirmed).not.toHaveBeenCalled()
+    resize.acknowledge(small)
+    expect(sink.request).toHaveBeenLastCalledWith(large)
+    resize.acknowledge(large)
+    expect(sink.state).toHaveBeenLastCalledWith('idle')
+    resize.dispose()
+  })
+
+  it('ignores hidden surfaces and drops timers and late callbacks after closing', () => {
+    const sink = callbacks(), resize = createDesktopResize(initial, sink)
+    resize.viewport({ width: 0, height: 0 })
+    resize.viewport({ width: NaN, height: 720 })
+    vi.advanceTimersByTime(500)
+    expect(sink.request).not.toHaveBeenCalled()
+    resize.viewport(small)
+    resize.dispose()
+    resize.acknowledge(tall)
+    vi.advanceTimersByTime(20_000)
+    expect(sink.request).not.toHaveBeenCalled()
+    expect(sink.confirmed).not.toHaveBeenCalled()
+    expect(sink.state).not.toHaveBeenCalled()
+  })
+})

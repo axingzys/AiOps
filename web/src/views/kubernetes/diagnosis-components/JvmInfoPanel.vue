@@ -292,7 +292,7 @@ watch(() => props.attached, (newVal) => {
     rawOutput.value = ''
     jvmInfo.value = {}
   }
-})
+}, { immediate: true })
 </script>
 
 <style scoped>

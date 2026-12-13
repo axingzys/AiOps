@@ -75,6 +75,8 @@
               <div class="session-meta">
                 <span>{{ row.protocol?.toUpperCase() || 'RDP' }}</span>
                 <span>{{ row.resolution || '默认分辨率' }}</span>
+                <span v-if="row.connectionMode === 'low_bandwidth'">省带宽</span>
+                <span v-else-if="row.connectionMode === 'high_quality'">高清</span>
               </div>
             </div>
           </template>
@@ -107,6 +109,7 @@
           <template #default="{ row }">
             <span v-if="row.recordingAvailable">{{ formatFileSize(row.fileSize) }}</span>
             <span v-else class="muted-text">无录屏</span>
+            <div v-if="row.recordingSource === 'browser'" class="muted-text">浏览器录像{{ row.recordingComplete ? '' : ' · 不完整' }}</div>
           </template>
         </el-table-column>
 
@@ -148,16 +151,6 @@
                 </el-button>
               </el-tooltip>
 
-              <el-tooltip content="删除会话" placement="top">
-                <el-button
-                  link
-                  class="action-btn action-delete"
-                  :loading="deletingSession === row.id"
-                  @click="handleDelete(row)"
-                >
-                  <el-icon><Delete /></el-icon>
-                </el-button>
-              </el-tooltip>
             </div>
           </template>
         </el-table-column>
@@ -184,10 +177,27 @@
       destroy-on-close
       :close-on-click-modal="false"
       class="desktop-playback-dialog responsive-dialog"
-      @closed="currentPlaybackSession = null"
+      @closed="clearPlayback"
     >
+      <div v-if="currentPlaybackSession && isWebM(currentPlaybackSession)" style="min-height: 240px">
+        <el-alert title="此录像由操作浏览器生成并上传，用于会话回放。关闭页面或网络中断可能导致片段缺失。" type="info" :closable="false" show-icon />
+        <el-alert v-if="!currentPlaybackSession.recordingComplete" title="这段录像不完整，可能缺少会话末尾或部分操作。" type="warning" :closable="false" show-icon style="margin-top: 8px" />
+        <el-alert v-if="playbackError" :title="playbackError" type="error" :closable="false" show-icon style="margin-top: 8px" />
+        <video
+          ref="playbackVideoRef"
+          :src="`/api/v1/desktop-sessions/${currentPlaybackSession.id}/recording/play`"
+          controls
+          autoplay
+          playsinline
+          preload="metadata"
+          aria-label="桌面会话录像"
+          style="width: 100%; max-height: 70vh; background: #020617; margin-top: 12px"
+          @loadedmetadata="handleVideoLoadedMetadata"
+          @error="playbackError = '无法播放录像，请确认登录未过期且具有审计权限；文件不完整时可下载后尝试播放'"
+        />
+      </div>
       <GuacamoleRecordingPlayer
-        v-if="currentPlaybackSession"
+        v-else-if="currentPlaybackSession"
         :src="`/api/v1/desktop-sessions/${currentPlaybackSession.id}/recording/play`"
         :autoplay="true"
       />
@@ -196,10 +206,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Download, Monitor, RefreshLeft, Search, User, VideoPlay } from '@element-plus/icons-vue'
-import { deleteDesktopSession, downloadDesktopSessionRecording, getDesktopSessions } from '@/api/host'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { Download, Monitor, RefreshLeft, Search, User, VideoPlay } from '@element-plus/icons-vue'
+import { downloadDesktopSessionRecording, getDesktopSessions } from '@/api/host'
 import GuacamoleRecordingPlayer from '@/views/asset/components/GuacamoleRecordingPlayer.vue'
 
 interface DesktopSession {
@@ -215,8 +225,12 @@ interface DesktopSession {
   status: string
   clientIp: string
   resolution: string
+  connectionMode?: string
   recordingPath: string
   recordingAvailable: boolean
+  recordingFormat?: string
+  recordingSource?: string
+  recordingComplete?: boolean
   fileSize: number
   durationSeconds: number
   startedAt?: string
@@ -228,7 +242,6 @@ interface DesktopSession {
 
 const loading = ref(false)
 const downloadingSession = ref(0)
-const deletingSession = ref(0)
 const sessions = ref<DesktopSession[]>([])
 const searchKeyword = ref('')
 const status = ref('')
@@ -237,6 +250,55 @@ const pageSize = ref(10)
 const total = ref(0)
 const playbackVisible = ref(false)
 const currentPlaybackSession = ref<DesktopSession | null>(null)
+const playbackError = ref('')
+const playbackVideoRef = ref<HTMLVideoElement | null>(null)
+let cleanupDurationProbe: (() => void) | null = null
+const isWebM = (session: DesktopSession) => session.recordingFormat === 'webm' || session.provider === 'ironrdp'
+const clearPlayback = () => {
+  cleanupDurationProbe?.()
+  cleanupDurationProbe = null
+  playbackError.value = ''
+  currentPlaybackSession.value = null
+}
+
+const handleVideoLoadedMetadata = (event: Event) => {
+  const video = (event.currentTarget as HTMLVideoElement | null) || playbackVideoRef.value
+  if (!video || Number.isFinite(video.duration)) {
+    return
+  }
+  cleanupDurationProbe?.()
+  const wasPlaying = !video.paused
+  video.pause()
+  const finishProbe = () => {
+    video.removeEventListener('timeupdate', onProbeUpdate)
+    video.removeEventListener('error', finishProbe)
+    cleanupDurationProbe = null
+  }
+  const onProbeUpdate = () => {
+    if (video.currentTime === 0 && !Number.isFinite(video.duration)) return
+    finishProbe()
+    try {
+      video.currentTime = 0
+    } catch {
+      // ignore reset errors on empty stream
+    }
+    if (wasPlaying) {
+      void video.play().catch(() => {})
+    }
+  }
+  cleanupDurationProbe = finishProbe
+  video.addEventListener('timeupdate', onProbeUpdate)
+  video.addEventListener('error', finishProbe, { once: true })
+  try {
+    video.currentTime = 1e101
+  } catch {
+    finishProbe()
+    if (wasPlaying) {
+      void video.play().catch(() => {})
+    }
+  }
+}
+onBeforeUnmount(clearPlayback)
 
 const playbackTitle = computed(() => {
   if (!currentPlaybackSession.value) {
@@ -317,37 +379,15 @@ const handlePlay = (row: DesktopSession) => {
     return
   }
 
+  clearPlayback()
   currentPlaybackSession.value = row
   playbackVisible.value = true
-}
-
-const handleDelete = async (row: DesktopSession) => {
-  ElMessageBox.confirm('确定删除此桌面会话及其录屏文件吗？', '提示', {
-    confirmButtonText: '确定',
-    cancelButtonText: '取消',
-    type: 'warning'
-  }).then(async () => {
-    deletingSession.value = row.id
-    try {
-      await deleteDesktopSession(row.id)
-      if (currentPlaybackSession.value?.id === row.id) {
-        playbackVisible.value = false
-        currentPlaybackSession.value = null
-      }
-      ElMessage.success('桌面会话删除成功')
-      loadSessions()
-    } catch (error: any) {
-      ElMessage.error('删除桌面会话失败: ' + (error.message || '未知错误'))
-    } finally {
-      deletingSession.value = 0
-    }
-  }).catch(() => {})
 }
 
 const buildDownloadName = (row: DesktopSession) => {
   const host = sanitizeFileName(row.hostName || row.hostIp || `desktop-session-${row.id}`)
   const session = sanitizeFileName(row.sessionUuid || String(row.id))
-  return `${host}-${session}.guac`
+  return `${host}-${session}.${isWebM(row) ? 'webm' : 'guac'}`
 }
 
 const sanitizeFileName = (value: string) => value.replace(/[\\/:*?"<>|\s]+/g, '_')

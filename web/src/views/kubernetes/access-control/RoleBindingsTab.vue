@@ -90,6 +90,7 @@ interface Props {
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
+  yaml: [row: RoleBindingInfo]
   'count-update': [count: number]
 }>()
 const loading = ref(false)
@@ -177,6 +178,11 @@ roleRef:
 
 // 编辑 YAML
 const handleEdit = async (row: RoleBindingInfo) => {
+  if (props.clusterId) {
+    emit('yaml', row)
+    return
+  }
+
   selectedRoleBinding.value = row
   isCreateMode.value = false
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect NFS directory usage every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+RandomizedDelaySec=30
+Unit=opshub-nfs-directory.service
+
+[Install]
+WantedBy=timers.target

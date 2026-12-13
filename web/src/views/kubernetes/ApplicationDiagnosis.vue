@@ -1,26 +1,17 @@
 <template>
   <div class="app-diagnosis-container">
     <!-- 页面标题 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Cpu /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">应用诊断</h2>
-          <p class="page-subtitle">基于 Arthas 的 Java 应用诊断工具</p>
-        </div>
-      </div>
-    </div>
+    <KubernetesPageHeader title="应用诊断" description="基于 Arthas 的 Java 应用诊断工具" :icon="Cpu" />
 
     <!-- 选择器栏 -->
-    <div class="selector-bar">
+    <div class="selector-bar k8s-page-toolbar">
       <div class="selector-inputs">
         <div class="selector-item">
           <span class="selector-label">集群</span>
           <el-select
             v-model="selectedCluster"
             placeholder="请选择集群"
+            :disabled="attaching || ending"
             @change="handleClusterChange"
             class="selector-select"
           >
@@ -39,7 +30,7 @@
             v-model="selectedNamespace"
             placeholder="请选择命名空间"
             @change="handleNamespaceChange"
-            :disabled="!selectedCluster"
+            :disabled="!selectedCluster || attaching || ending"
             class="selector-select"
           >
             <el-option
@@ -57,7 +48,7 @@
             v-model="selectedPod"
             placeholder="请选择Pod"
             @change="handlePodChange"
-            :disabled="!selectedNamespace"
+            :disabled="!selectedNamespace || attaching || ending"
             class="selector-select"
           >
             <el-option
@@ -75,7 +66,7 @@
             v-model="selectedContainer"
             placeholder="请选择容器"
             @change="handleContainerChange"
-            :disabled="!selectedPod"
+            :disabled="!selectedPod || attaching || ending"
             class="selector-select"
           >
             <el-option
@@ -92,7 +83,7 @@
           <el-select
             v-model="selectedProcess"
             placeholder="请选择进程"
-            :disabled="!selectedContainer"
+            :disabled="!selectedContainer || attaching || ending"
             :loading="loadingProcesses"
             class="selector-select process-select"
             @change="handleProcessChange"
@@ -112,114 +103,128 @@
           type="primary"
           :icon="attached ? Link : Download"
           @click="handleAttach"
-          :disabled="!selectedProcess"
+          :disabled="!selectedProcess || attached || ending"
           :loading="attaching"
           class="attach-btn"
         >
-          {{ attached ? '已连接' : '连接' }}
+          {{ attached ? '已连接' : (attaching ? '准备并连接' : '连接') }}
         </el-button>
+        <el-button v-if="attached" :loading="ending" @click="handleEnd">结束诊断</el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="diagnosticNotice"
+      :title="diagnosticNotice"
+      :type="diagnosticError ? 'error' : 'info'"
+      :closable="false"
+      show-icon
+      class="diagnostic-notice"
+    />
 
     <!-- Tab 内容区 -->
     <div class="content-wrapper">
       <el-tabs v-model="activeTab" class="diagnosis-tabs" @tab-change="handleTabChange">
-        <el-tab-pane label="控制面板" name="dashboard">
+        <el-tab-pane label="控制面板" name="dashboard" lazy>
           <DashboardPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :attached="attached && !ending && activeTab === 'dashboard'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="线程清单" name="threads">
+        <el-tab-pane label="线程清单" name="threads" lazy>
           <ThreadListPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :attached="attached && !ending && activeTab === 'threads'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="JVM信息" name="jvm">
+        <el-tab-pane label="JVM信息" name="jvm" lazy>
           <JvmInfoPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :attached="attached && !ending && activeTab === 'jvm'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="系统信息" name="sysinfo">
+        <el-tab-pane label="系统信息" name="sysinfo" lazy>
           <SystemInfoPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :attached="attached && !ending && activeTab === 'sysinfo'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="线程堆栈" name="stack">
+        <el-tab-pane label="线程堆栈" name="stack" lazy>
           <ThreadStackPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :attached="attached && !ending && activeTab === 'stack'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="火焰图" name="flame">
+        <el-tab-pane label="火焰图" name="flame" lazy>
           <FlameGraphPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :pod-uid="selectedPodUID"
+            :attached="attached && !ending && activeTab === 'flame'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="方法追踪" name="trace">
+        <el-tab-pane label="方法追踪" name="trace" lazy>
           <MethodTracePanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :pod-uid="selectedPodUID"
+            :attached="attached && !ending && activeTab === 'trace'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="方法监测" name="watch">
+        <el-tab-pane label="方法监测" name="watch" lazy>
           <MethodWatchPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :pod-uid="selectedPodUID"
+            :attached="attached && !ending && activeTab === 'watch'"
           />
         </el-tab-pane>
 
-        <el-tab-pane label="方法监控" name="monitor">
+        <el-tab-pane label="方法监控" name="monitor" lazy>
           <MethodMonitorPanel
             :cluster-id="selectedCluster"
             :namespace="selectedNamespace"
             :pod="selectedPod"
             :container="selectedContainer"
             :process-id="selectedProcess"
-            :attached="attached"
+            :pod-uid="selectedPodUID"
+            :attached="attached && !ending && activeTab === 'monitor'"
           />
         </el-tab-pane>
       </el-tabs>
@@ -228,12 +233,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
+import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Download, Link, Cpu } from '@element-plus/icons-vue'
 import { getClusterList, getNamespaces, getPods, getPodDetail } from '@/api/kubernetes'
-import { listJavaProcesses, checkArthasInstalled, installArthas, type JavaProcess } from '@/api/arthas'
+import { listJavaProcesses, checkArthasInstalled, installArthas, executeArthasCommand, type JavaProcess, type ArthasCheckResult } from '@/api/arthas'
 
 // 导入子组件
 import DashboardPanel from './diagnosis-components/DashboardPanel.vue'
@@ -249,8 +256,6 @@ import MethodMonitorPanel from './diagnosis-components/MethodMonitorPanel.vue'
 const route = useRoute()
 const router = useRouter()
 
-// 状态存储的 key
-const STORAGE_KEY = 'arthas_diagnosis_state'
 
 // 选择器数据
 const clusters = ref<any[]>([])
@@ -263,76 +268,37 @@ const processes = ref<JavaProcess[]>([])
 const selectedCluster = ref<number | null>(null)
 const selectedNamespace = ref<string>('')
 const selectedPod = ref<string>('')
+const selectedPodUID = ref('')
 const selectedContainer = ref<string>('')
 const selectedProcess = ref<string>('')
 
 // 状态
 const activeTab = ref('dashboard')
 const attaching = ref(false)
+const ending = ref(false)
+const diagnosticNotice = ref('')
+const diagnosticError = ref(false)
+let connectionAttempt = 0
+const selectionKey = () => [selectedCluster.value, selectedNamespace.value, selectedPod.value, selectedContainer.value, selectedProcess.value].join('/')
+watch([selectedCluster, selectedNamespace, selectedPod, selectedContainer, selectedProcess], () => {
+  connectionAttempt++
+  attached.value = false
+  diagnosticNotice.value = ''
+  diagnosticError.value = false
+})
+onBeforeUnmount(() => { connectionAttempt++ })
 const attached = ref(false)
 const loadingProcesses = ref(false)
 
-// 保存状态到 localStorage
-const saveState = () => {
-  const state = {
-    clusterId: selectedCluster.value,
-    namespace: selectedNamespace.value,
-    pod: selectedPod.value,
-    container: selectedContainer.value,
-    processId: selectedProcess.value,
-    activeTab: activeTab.value,
-    attached: attached.value
-  }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
-}
-
-// 从 localStorage 恢复状态
-const restoreState = async () => {
-  const savedState = localStorage.getItem(STORAGE_KEY)
-  if (!savedState) return
-
-  try {
-    const state = JSON.parse(savedState)
-
-    // 恢复 Tab 状态
-    if (state.activeTab) {
-      activeTab.value = state.activeTab
-    }
-
-    // 恢复选择状态（需要按顺序恢复，因为有依赖关系）
-    if (state.clusterId) {
-      selectedCluster.value = state.clusterId
-      await loadNamespaces()
-
-      if (state.namespace) {
-        selectedNamespace.value = state.namespace
-        await loadPods()
-
-        if (state.pod) {
-          selectedPod.value = state.pod
-          await loadContainers()
-
-          if (state.container) {
-            selectedContainer.value = state.container
-            await loadProcesses()
-
-            if (state.processId) {
-              selectedProcess.value = state.processId
-              attached.value = state.attached || false
-            }
-          }
-        }
-      }
-    }
-  } catch (e) {
-  }
-}
+const pagePreferences = useKubernetesPreferences({ page: 'application-diagnosis', cluster: selectedCluster, namespace: selectedNamespace, fields: { activeTab: preferenceField(activeTab, { values: ['dashboard', 'threads', 'jvm', 'sysinfo', 'stack', 'flame', 'trace', 'watch', 'monitor'] }) }, onReset: () => handleNamespaceChange() })
+const saveState = () => pagePreferences.persist()
 
 // 加载集群列表
 const loadClusters = async () => {
   try {
     const res = await getClusterList()
     clusters.value = res || []
+    selectedCluster.value = pagePreferences.resolveCluster(clusters.value) || null
   } catch (error) {
   }
 }
@@ -343,6 +309,7 @@ const loadNamespaces = async () => {
   try {
     const res = await getNamespaces(selectedCluster.value)
     namespaces.value = res || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -362,6 +329,7 @@ const loadContainers = async () => {
   if (!selectedCluster.value || !selectedNamespace.value || !selectedPod.value) return
   try {
     const res = await getPodDetail(selectedCluster.value, selectedNamespace.value, selectedPod.value)
+    selectedPodUID.value = res?.metadata?.uid || ''
     const containerList = res?.spec?.containers?.map((c: any) => c.name) || []
     const initContainers = res?.spec?.initContainers?.map((c: any) => c.name) || []
     containers.value = [...containerList, ...initContainers]
@@ -387,11 +355,8 @@ const loadProcesses = async () => {
     }
   } catch (error: any) {
     processes.value = []
-    if (error.message && !error.message.includes('exit code')) {
-      ElMessage.error('获取Java进程失败: ' + (error.message || '未知错误'))
-    } else {
-      ElMessage.warning('该容器未检测到Java环境')
-    }
+    diagnosticNotice.value = error.message || 'Java 进程读取失败，请检查 Pod 状态和容器执行权限'
+    diagnosticError.value = true
   } finally {
     loadingProcesses.value = false
   }
@@ -399,7 +364,6 @@ const loadProcesses = async () => {
 
 // 集群变更
 const handleClusterChange = async () => {
-  selectedNamespace.value = ''
   selectedPod.value = ''
   selectedContainer.value = ''
   selectedProcess.value = ''
@@ -410,6 +374,7 @@ const handleClusterChange = async () => {
   attached.value = false
 
   await loadNamespaces()
+  if (pagePreferences.validateNamespaces(namespaces.value)) await loadPods()
   saveState()
 }
 
@@ -460,113 +425,84 @@ const handleTabChange = (tab: string) => {
   saveState()
 }
 
-// 安装/连接 Arthas
+// Only a successful JVM handshake can mark the selected process as connected.
 const handleAttach = async () => {
-  if (!selectedProcess.value) {
-    ElMessage.warning('请先选择要诊断的进程')
-    return
-  }
-
-  if (!selectedCluster.value || !selectedNamespace.value || !selectedPod.value || !selectedContainer.value) {
-    ElMessage.warning('请先选择集群、命名空间、Pod和容器')
-    return
-  }
-
+  if (attached.value || attaching.value || !selectedCluster.value || !selectedProcess.value) return
+  const params = { clusterId: selectedCluster.value, namespace: selectedNamespace.value, pod: selectedPod.value, container: selectedContainer.value, processId: selectedProcess.value, podUid: selectedPodUID.value }
+  const key = selectionKey()
+  const attempt = ++connectionAttempt
+  const current = () => attempt === connectionAttempt && key === selectionKey()
   attaching.value = true
+  diagnosticError.value = false
+  diagnosticNotice.value = '正在检查 Java 版本、Attach 能力和资源余量…'
   try {
-    // 先检查Arthas是否已安装
-    const checkRes = await checkArthasInstalled({
-      clusterId: selectedCluster.value,
-      namespace: selectedNamespace.value,
-      pod: selectedPod.value,
-      container: selectedContainer.value
-    })
-
-    const checkData = checkRes?.hasJava !== undefined ? checkRes : checkRes?.data
-
-    if (!checkData?.hasJava) {
-      ElMessage.error('容器中未检测到Java环境，无法使用Arthas诊断')
+    const checkRes = await checkArthasInstalled(params)
+    if (!current()) return
+    const check: ArthasCheckResult = checkRes?.hasJava !== undefined ? checkRes : checkRes?.data
+    if (!check?.canDiagnose) {
+      diagnosticError.value = true
+      diagnosticNotice.value = check?.reason || '无法确认 Java 诊断能力，请重新检测'
       return
     }
-
-    if (!checkData?.hasArthas) {
-      ElMessage.info('正在安装Arthas...')
-      await installArthas({
-        clusterId: selectedCluster.value,
-        namespace: selectedNamespace.value,
-        pod: selectedPod.value,
-        container: selectedContainer.value
-      })
+    diagnosticNotice.value = check.diagnosticMode === 'platform_java17'
+      ? `已检测到 Java ${check.javaVersion} JRE，正在准备平台诊断工具并连接进程 ${params.processId}…`
+      : `已检测到 Java ${check.javaVersion}，正在连接进程 ${params.processId}…`
+    const result = await installArthas(params)
+    if (!current()) return
+    const connection = result?.connected !== undefined ? result : result?.data
+    if (connection?.connected !== true || connection?.processId !== params.processId) {
+      throw new Error('工具准备完成，但尚未确认目标 JVM 连接，请重试')
     }
-
     attached.value = true
+    diagnosticNotice.value = `已连接 Java ${connection.javaVersion} · 进程 ${params.processId}${connection.diagnosticMode === 'platform_java17' ? ' · 使用平台诊断工具' : ''}`
     saveState()
     ElMessage.success('连接成功')
   } catch (error: any) {
-    ElMessage.error('连接失败: ' + (error.message || '未知错误'))
+    if (current()) {
+      diagnosticError.value = true
+      diagnosticNotice.value = error.message || '连接失败，请检查 Pod 状态和诊断权限'
+    }
   } finally {
     attaching.value = false
   }
 }
 
+const handleEnd = async () => {
+  if (!attached.value || !selectedCluster.value || ending.value) return
+  ending.value = true
+  const key = selectionKey()
+  try {
+    await executeArthasCommand({ clusterId: selectedCluster.value, namespace: selectedNamespace.value, pod: selectedPod.value, container: selectedContainer.value, processId: selectedProcess.value, command: 'stop' })
+    if (key === selectionKey()) {
+      attached.value = false
+      diagnosticNotice.value = '诊断已结束，可再次连接'
+      diagnosticError.value = false
+    }
+  } catch (error: any) {
+    diagnosticNotice.value = error.message || '结束诊断失败，请重试'
+    diagnosticError.value = true
+  } finally { ending.value = false }
+}
+
 onMounted(async () => {
   await loadClusters()
-  await restoreState()
+  await loadNamespaces()
+  if (pagePreferences.validateNamespaces(namespaces.value)) await loadPods()
 })
 </script>
 
 <style scoped>
+.diagnostic-notice { margin-bottom: 12px; }
 .app-diagnosis-container {
   padding: 0;
   background-color: transparent;
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
 /* 选择器栏 */
 .selector-bar {
@@ -617,15 +553,15 @@ onMounted(async () => {
 }
 
 .attach-btn {
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-color: #d4af37;
-  color: #d4af37;
+  background: #000000;
+  border-color: #000000;
+  color: #ffffff;
 }
 
 .attach-btn:hover {
-  background: linear-gradient(135deg, #1a1a1a 0%, #333 100%);
-  border-color: #e5c158;
-  color: #e5c158;
+  background: #333333;
+  border-color: #333333;
+  color: #ffffff;
 }
 
 .attach-btn:disabled {
@@ -644,12 +580,12 @@ onMounted(async () => {
 }
 
 .selector-bar :deep(.el-select .el-input__wrapper:hover) {
-  border-color: #d4af37;
+  border-color: #111827;
 }
 
 .selector-bar :deep(.el-select .el-input.is-focus .el-input__wrapper) {
-  border-color: #d4af37;
-  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.15);
+  border-color: #111827;
+  box-shadow: 0 0 0 2px rgba(17, 24, 39, 0.08);
 }
 
 /* 内容区域 */
@@ -687,16 +623,17 @@ onMounted(async () => {
 }
 
 :deep(.diagnosis-tabs .el-tabs__item:hover) {
-  color: #d4af37;
+  color: #111827;
 }
 
 :deep(.diagnosis-tabs .el-tabs__item.is-active) {
-  color: #d4af37;
+  color: #111827;
+  background: transparent;
   font-weight: 600;
 }
 
 :deep(.diagnosis-tabs .el-tabs__active-bar) {
-  background-color: #d4af37;
+  background-color: #111827;
   height: 3px;
 }
 

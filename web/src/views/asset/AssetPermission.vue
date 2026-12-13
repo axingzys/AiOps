@@ -1,36 +1,33 @@
 <template>
-  <div class="permission-container">
+  <div class="permission-container" :class="{ 'permission-embedded': roleId }">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Lock /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">权限配置</h2>
-          <p class="page-subtitle">配置角色对资产分组和主机的访问权限</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button class="black-button" @click="handleAdd">
+    <AssetPageHeader v-if="!roleId" title="权限配置" description="配置角色对资产分组和主机的访问权限">
+      <template #icon><el-icon><Lock /></el-icon></template>
+      <template #actions>
+        <el-button v-perm="'platform:permissions:manage'" class="asset-primary-action" @click="handleAdd">
           <el-icon style="margin-right: 6px;"><Plus /></el-icon>
           添加权限
         </el-button>
-      </div>
+      </template>
+    </AssetPageHeader>
+    <div v-else class="embedded-actions">
+      <el-button v-perm="'platform:permissions:manage'" type="primary" :icon="Plus" @click="handleAdd">
+        添加主机授权
+      </el-button>
     </div>
 
     <!-- 搜索栏 -->
-    <div class="search-bar">
-      <div class="search-inputs">
+    <div v-if="!roleId" class="asset-filter-bar">
+      <div class="asset-filter-fields">
         <el-input
           v-model="searchForm.roleName"
           placeholder="搜索角色名称..."
           clearable
-          class="search-input"
+          class="asset-filter-search"
           @input="handleSearch"
         >
           <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
+            <el-icon class="asset-filter-icon"><Search /></el-icon>
           </template>
         </el-input>
 
@@ -38,17 +35,17 @@
           v-model="searchForm.groupName"
           placeholder="搜索资产分组..."
           clearable
-          class="search-input"
+          class="asset-filter-search"
           @input="handleSearch"
         >
           <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
+            <el-icon class="asset-filter-icon"><Search /></el-icon>
           </template>
         </el-input>
       </div>
 
-      <div class="search-actions">
-        <el-button class="reset-btn" @click="handleReset">
+      <div class="asset-filter-actions">
+        <el-button @click="handleReset">
           <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
           重置
         </el-button>
@@ -56,16 +53,16 @@
     </div>
 
     <!-- 表格和分页容器 -->
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         :data="filteredPermissions"
         v-loading="loading"
-        class="modern-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table"
+        :scrollbar-tabindex="0"
       >
-        <el-table-column prop="id" label="ID" width="80" align="center" />
+        <el-table-column v-if="!roleId" prop="id" label="ID" width="80" align="center" />
 
-        <el-table-column label="角色" min-width="150">
+        <el-table-column v-if="!roleId" label="角色" min-width="150">
           <template #default="{ row }">
             <el-tag type="primary">{{ row.roleName }}</el-tag>
           </template>
@@ -73,7 +70,10 @@
 
         <el-table-column label="资产分组" min-width="180">
           <template #default="{ row }">
-            <el-tag type="success">{{ row.assetGroupName }}</el-tag>
+            <div class="permission-tags">
+              <el-tag type="success">{{ row.assetGroupName }}</el-tag>
+              <el-tag v-if="row.includeChildren" size="small" type="info">含子分组</el-tag>
+            </div>
           </template>
         </el-table-column>
 
@@ -101,19 +101,20 @@
           </template>
         </el-table-column>
 
-        <el-table-column prop="createdAt" label="创建时间" min-width="180">
+        <el-table-column v-if="!roleId" prop="createdAt" label="创建时间" min-width="180">
           <template #default="{ row }">
             {{ formatTime(row.createdAt) }}
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="120" align="center" fixed="right">
+        <el-table-column v-if="canManagePermissions" label="操作" width="100" align="center" fixed="right">
           <template #default="{ row }">
             <div class="action-buttons">
               <el-tooltip content="编辑" placement="top">
                 <el-button
                   link
                   class="action-btn action-edit"
+                  aria-label="编辑主机授权"
                   @click="handleEditClick(row)"
                 >
                   <el-icon><Edit /></el-icon>
@@ -123,6 +124,7 @@
                 <el-button
                   link
                   class="action-btn action-delete"
+                  aria-label="删除主机授权"
                   @click="handleDeleteClick(row)"
                 >
                   <el-icon><Delete /></el-icon>
@@ -134,7 +136,7 @@
       </el-table>
 
       <!-- 分页 -->
-      <div class="pagination-container">
+      <div class="asset-table-footer">
         <el-pagination
           v-model:current-page="page"
           v-model:page-size="pageSize"
@@ -151,7 +153,8 @@
     <el-dialog
       v-model="dialogVisible"
       title="添加权限"
-      width="50%"
+      :width="roleId ? 'min(720px, 96vw)' : '50%'"
+      :append-to-body="Boolean(roleId)"
       class="permission-dialog responsive-dialog"
       :close-on-click-modal="false"
       @close="handleDialogClose"
@@ -162,7 +165,7 @@
         :rules="formRules"
         label-width="100px"
       >
-        <el-form-item label="角色" prop="roleId">
+        <el-form-item v-if="!roleId" label="角色" prop="roleId">
           <el-select
             v-model="formData.roleId"
             placeholder="请选择角色"
@@ -191,6 +194,10 @@
           />
         </el-form-item>
 
+        <el-form-item label="覆盖范围">
+          <el-checkbox v-model="formData.includeChildren" @change="handleScopeChange">包含子分组</el-checkbox>
+        </el-form-item>
+
         <el-form-item label="主机">
           <el-radio-group v-model="hostSelectionType" @change="handleHostTypeChange">
             <el-radio value="all">全部主机</el-radio>
@@ -213,6 +220,17 @@
               :value="host.id"
             />
           </el-select>
+        </el-form-item>
+
+        <el-form-item>
+          <el-button
+            link
+            type="primary"
+            :disabled="!formData.assetGroupId || (hostSelectionType === 'specific' && !formData.hostIds.length)"
+            @click="showScopePreview(formData, hostSelectionType)"
+          >
+            预览覆盖主机
+          </el-button>
         </el-form-item>
 
         <el-form-item label="操作权限">
@@ -241,7 +259,8 @@
     <el-dialog
       v-model="editDialogVisible"
       title="编辑权限"
-      width="50%"
+      :width="roleId ? 'min(720px, 96vw)' : '50%'"
+      :append-to-body="Boolean(roleId)"
       class="permission-dialog responsive-dialog"
       :close-on-click-modal="false"
       @close="handleEditDialogClose"
@@ -252,7 +271,7 @@
         :rules="formRules"
         label-width="100px"
       >
-        <el-form-item label="角色" prop="roleId">
+        <el-form-item v-if="!roleId" label="角色" prop="roleId">
           <el-select
             v-model="editFormData.roleId"
             placeholder="请选择角色"
@@ -282,6 +301,10 @@
           />
         </el-form-item>
 
+        <el-form-item label="覆盖范围">
+          <el-checkbox v-model="editFormData.includeChildren" @change="handleEditScopeChange">包含子分组</el-checkbox>
+        </el-form-item>
+
         <el-form-item label="主机">
           <el-radio-group v-model="editHostSelectionType" @change="handleEditHostTypeChange">
             <el-radio value="all">全部主机</el-radio>
@@ -306,6 +329,17 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item>
+          <el-button
+            link
+            type="primary"
+            :disabled="!editFormData.assetGroupId || (editHostSelectionType === 'specific' && !editFormData.hostIds.length)"
+            @click="showScopePreview(editFormData, editHostSelectionType)"
+          >
+            预览覆盖主机
+          </el-button>
+        </el-form-item>
+
         <el-form-item label="操作权限">
           <el-checkbox-group v-model="editFormData.permissions">
             <el-checkbox :value="1">查看 - 查看主机详情</el-checkbox>
@@ -326,10 +360,34 @@
         </div>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="scopePreviewVisible"
+      title="授权覆盖的主机"
+      width="560px"
+      class="responsive-dialog"
+      append-to-body
+      @close="closeScopePreview"
+    >
+      <el-table :data="scopePreviewHosts" v-loading="scopePreviewLoading" empty-text="没有覆盖的主机">
+        <el-table-column prop="name" label="主机" min-width="160" show-overflow-tooltip />
+        <el-table-column prop="ip" label="IP 地址" min-width="140" />
+      </el-table>
+      <div class="asset-table-footer">
+        <el-pagination
+          v-model:current-page="scopePreviewPage"
+          :page-size="scopePreviewPageSize"
+          :total="scopePreviewTotal"
+          layout="total, prev, pager, next"
+          @current-change="loadScopePreview"
+        />
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from './components/AssetPageHeader.vue'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Delete, Search, RefreshLeft, Lock, Edit } from '@element-plus/icons-vue'
@@ -339,11 +397,18 @@ import {
   createAssetPermission,
   deleteAssetPermission,
   getAssetPermissionDetail,
+  previewAssetPermission,
   updateAssetPermission
 } from '@/api/assetPermission'
+import type { AssetPermissionPreviewHost, AssetPermissionScope } from '@/api/assetPermission'
 import { getAllRoles } from '@/api/role'
 import { getGroupTree } from '@/api/assetGroup'
 import { getHostList } from '@/api/host'
+import { usePermissionStore } from '@/stores/permission'
+
+const props = defineProps<{ roleId?: number }>()
+const permissionStore = usePermissionStore()
+const canManagePermissions = computed(() => permissionStore.has('platform:permissions:manage'))
 
 const loading = ref(false)
 const permissions = ref<any[]>([])
@@ -366,6 +431,7 @@ const editFormData = reactive({
   id: null as number | null,
   roleId: null as number | null,
   assetGroupId: null as number | null,
+  includeChildren: false,
   hostIds: [] as number[],
   permissions: [] as number[]
 })
@@ -390,8 +456,62 @@ const hostList = ref<any[]>([])
 const formData = reactive({
   roleId: null as number | null,
   assetGroupId: null as number | null,
+  includeChildren: false,
   hostIds: [] as number[]
 })
+
+const scopePreviewVisible = ref(false)
+const scopePreviewLoading = ref(false)
+const scopePreviewHosts = ref<AssetPermissionPreviewHost[]>([])
+const scopePreviewTotal = ref(0)
+const scopePreviewPage = ref(1)
+const scopePreviewPageSize = 20
+let previewScope: AssetPermissionScope | undefined
+let previewRequest = 0
+
+const loadScopePreview = async () => {
+  if (!previewScope) return
+
+  const requestId = ++previewRequest
+  scopePreviewLoading.value = true
+  scopePreviewHosts.value = []
+  try {
+    const data = await previewAssetPermission({
+      ...previewScope,
+      page: scopePreviewPage.value,
+      pageSize: scopePreviewPageSize
+    })
+    if (requestId === previewRequest) {
+      scopePreviewHosts.value = data.list
+      scopePreviewTotal.value = data.total
+    }
+  } catch {
+    if (requestId === previewRequest) {
+      ElMessage.error('加载授权覆盖主机失败')
+    }
+  } finally {
+    if (requestId === previewRequest) scopePreviewLoading.value = false
+  }
+}
+
+const showScopePreview = (form: typeof formData, selectionType: string) => {
+  if (!form.assetGroupId || (selectionType === 'specific' && !form.hostIds.length)) return
+  previewScope = {
+    assetGroupId: form.assetGroupId,
+    includeChildren: form.includeChildren,
+    hostIds: selectionType === 'all' ? [] : [...form.hostIds]
+  }
+  scopePreviewPage.value = 1
+  scopePreviewTotal.value = 0
+  scopePreviewVisible.value = true
+  loadScopePreview()
+}
+
+const closeScopePreview = () => {
+  previewRequest++
+  previewScope = undefined
+  scopePreviewLoading.value = false
+}
 
 // 过滤后的权限列表
 const filteredPermissions = computed(() => {
@@ -446,7 +566,8 @@ const loadPermissions = async () => {
   try {
     const response = await getAssetPermissions({
       page: page.value,
-      pageSize: pageSize.value
+      pageSize: pageSize.value,
+      roleId: props.roleId
     })
     permissions.value = (response.list || []).map((item: any) => ({
       ...item,
@@ -500,7 +621,7 @@ const loadHosts = async (groupId?: number) => {
 
   loadingHosts.value = true
   try {
-    const response = await getHostList({ page: 1, pageSize: 1000, groupId })
+    const response = await getHostList({ page: 1, pageSize: 1000, groupId, groupScope: formData.includeChildren ? undefined : 'direct' })
     hostList.value = (response.list || []).map((item: any) => ({
       id: item.id,
       name: item.name,
@@ -533,6 +654,13 @@ const handleGroupChange = (value: number) => {
   hostList.value = []
   if (value && hostSelectionType.value === 'specific') {
     loadHosts(value)
+  }
+}
+
+const handleScopeChange = () => {
+  if (!formData.includeChildren) formData.hostIds = []
+  if (hostSelectionType.value === 'specific' && formData.assetGroupId) {
+    loadHosts(formData.assetGroupId)
   }
 }
 
@@ -583,7 +711,8 @@ const handleEditClick = async (row: any) => {
     editFormData.id = detail.id
     editFormData.roleId = detail.roleId
     editFormData.assetGroupId = detail.assetGroupId
-    editFormData.hostIds = detail.hostIds || []
+    editFormData.includeChildren = Boolean(detail.includeChildren)
+    editFormData.hostIds = normalizeHostIds(detail.hostIds)
     editFormData.permissions = []
 
     // 根据权限位掩码设置checkbox
@@ -593,6 +722,7 @@ const handleEditClick = async (row: any) => {
     if ((detail.permissions & 8) > 0) editFormData.permissions.push(8)
     if ((detail.permissions & 16) > 0) editFormData.permissions.push(16)
     if ((detail.permissions & 32) > 0) editFormData.permissions.push(32)
+    if ((detail.permissions & 64) > 0) editFormData.permissions.push(64)
 
     // 设置主机选择类型：如果hostIds为空或长度为0，则为全部主机，否则为指定主机
     editHostSelectionType.value = (!detail.hostIds || detail.hostIds.length === 0) ? 'all' : 'specific'
@@ -614,7 +744,7 @@ const loadEditHosts = async (groupId?: number) => {
 
   editLoadingHosts.value = true
   try {
-    const response = await getHostList({ page: 1, pageSize: 1000, groupId })
+    const response = await getHostList({ page: 1, pageSize: 1000, groupId, groupScope: editFormData.includeChildren ? undefined : 'direct' })
     editHostList.value = (response.list || []).map((item: any) => ({
       id: item.id,
       name: item.name,
@@ -624,6 +754,13 @@ const loadEditHosts = async (groupId?: number) => {
     ElMessage.error('加载主机列表失败: ' + (error.message || '未知错误'))
   } finally {
     editLoadingHosts.value = false
+  }
+}
+
+const handleEditScopeChange = () => {
+  if (!editFormData.includeChildren) editFormData.hostIds = []
+  if (editHostSelectionType.value === 'specific' && editFormData.assetGroupId) {
+    loadEditHosts(editFormData.assetGroupId)
   }
 }
 
@@ -641,6 +778,7 @@ const handleEditDialogClose = () => {
   editFormData.id = null
   editFormData.roleId = null
   editFormData.assetGroupId = null
+  editFormData.includeChildren = false
   editFormData.hostIds = []
   editFormData.permissions = []
   editHostSelectionType.value = 'all'
@@ -650,7 +788,16 @@ const handleEditDialogClose = () => {
 
 // 提交编辑
 const handleEditSubmit = async () => {
-  if (editFormData.id === null) return
+  if (!canManagePermissions.value || editFormData.id === null) return
+  if (editHostSelectionType.value === 'specific' && !editFormData.hostIds.length) {
+    ElMessage.warning('请选择至少一台主机')
+    return
+  }
+
+  if (!editFormData.permissions.length) {
+    ElMessage.warning('请选择至少一项操作权限')
+    return
+  }
 
   editSubmitting.value = true
   try {
@@ -660,6 +807,7 @@ const handleEditSubmit = async () => {
     await updateAssetPermission(editFormData.id, {
       roleId: editFormData.roleId!,
       assetGroupId: editFormData.assetGroupId!,
+      includeChildren: editFormData.includeChildren,
       hostIds: editHostSelectionType.value === 'all' ? [] : editFormData.hostIds,
       permissions: permissions
     })
@@ -685,8 +833,9 @@ const handlePageChange = () => {
 
 // 重置表单
 const resetForm = () => {
-  formData.roleId = null
+  formData.roleId = props.roleId ?? null
   formData.assetGroupId = null
+  formData.includeChildren = false
   formData.hostIds = []
   hostSelectionType.value = 'all'
   hostList.value = []
@@ -702,19 +851,41 @@ const handleDialogClose = () => {
 
 // 提交表单
 const handleSubmit = async () => {
-  if (!formRef.value) return
+  if (!canManagePermissions.value || !formRef.value) return
 
   await formRef.value.validate(async (valid) => {
     if (!valid) return
+    if (hostSelectionType.value === 'specific' && !formData.hostIds.length) {
+      ElMessage.warning('请选择至少一台主机')
+      return
+    }
+
+    if (!selectedPermissions.value.length) {
+      ElMessage.warning('请选择至少一项操作权限')
+      return
+    }
 
     submitting.value = true
     try {
       // 计算权限位掩码
       const permissions = selectedPermissions.value.reduce((acc, val) => acc | val, 0)
 
+      if (props.roleId && formData.assetGroupId) {
+        const existing = await getAssetPermissions({
+          roleId: props.roleId,
+          assetGroupId: formData.assetGroupId,
+          page: 1,
+          pageSize: 1
+        })
+        if (existing.total > 0) {
+          ElMessage.warning('该分组已有授权，请在列表中编辑')
+          return
+        }
+      }
       await createAssetPermission({
         roleId: formData.roleId!,
         assetGroupId: formData.assetGroupId!,
+        includeChildren: formData.includeChildren,
         hostIds: hostSelectionType.value === 'all' ? [] : formData.hostIds,
         permissions: permissions
       })
@@ -737,7 +908,7 @@ const formatTime = (time: string) => {
 
 onMounted(() => {
   loadPermissions()
-  loadRoles()
+  if (!props.roleId) loadRoles()
   loadAssetGroupTree()
 })
 </script>
@@ -748,142 +919,19 @@ onMounted(() => {
   background-color: transparent;
 }
 
-/* 页面头部 */
-.page-header {
+.embedded-actions {
   display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+  justify-content: flex-end;
+  margin: 4px 0 12px;
 }
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
+.permission-embedded .asset-table-panel {
+  padding: 0;
+  border: 0;
 }
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 搜索栏 */
-.search-bar {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 12px;
-  flex: 1;
-}
-
-.search-input {
-  width: 280px;
-}
-
-.search-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.reset-btn {
-  background: #f5f7fa;
-  border-color: #dcdfe6;
-  color: #606266;
-}
-
-.reset-btn:hover {
-  background: #e6e8eb;
-  border-color: #c0c4cc;
-}
-
-.search-bar :deep(.el-input__wrapper) {
-  border-radius: 8px;
-  border: 1px solid #dcdfe6;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
-  transition: all 0.3s ease;
-  background-color: #fff;
-}
-
-.search-bar :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-}
-
-.search-bar :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
-}
-
-.search-icon {
-  color: #d4af37;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.modern-table :deep(.el-table__body-wrapper) {
-  border-radius: 0 0 12px 12px;
-}
-
-.modern-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.modern-table :deep(.el-table__row:hover) {
-  background-color: #f8fafc !important;
+.permission-embedded .asset-table-footer {
+  overflow-x: auto;
 }
 
 /* 操作按钮 */
@@ -933,16 +981,6 @@ onMounted(() => {
 .black-button:hover {
   background-color: #333333 !important;
   border-color: #333333 !important;
-}
-
-/* 分页 */
-.pagination-container {
-  padding: 12px 20px;
-  background: #fff;
-  border-top: 1px solid #f0f0f0;
-  border-radius: 0 0 12px 12px;
-  display: flex;
-  justify-content: flex-end;
 }
 
 /* 主机IP样式 */

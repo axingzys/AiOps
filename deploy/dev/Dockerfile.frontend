@@ -1,0 +1,7 @@
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+RUN test "$(cat /etc/opshub-runtime-kind)" = frontend-v1 && rm /etc/opshub-runtime-kind
+LABEL org.opshub.runtime.kind=""
+COPY dist/ /usr/share/nginx/html/
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+CMD ["nginx", "-g", "daemon off;"]

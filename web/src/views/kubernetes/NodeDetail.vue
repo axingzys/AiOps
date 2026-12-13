@@ -1,1322 +1,397 @@
 <template>
   <div class="node-detail-container">
-    <!-- 页面头部 -->
-    <div class="page-header">
-      <div class="header-content">
-        <div class="header-top">
-          <el-button class="back-btn" @click="goBack" :icon="ArrowLeft">返回列表</el-button>
-          <el-button class="black-button" @click="refreshData">
-            <el-icon><Refresh /></el-icon>
-            刷新
+    <header class="node-header panel">
+      <div class="header-toolbar">
+        <el-button :icon="ArrowLeft" @click="goBack">返回节点列表</el-button>
+        <div class="header-actions">
+          <el-button :icon="Refresh" :loading="loading" @click="refreshData">刷新</el-button>
+          <el-button @click="operationDrawerVisible = true">操作记录</el-button>
+          <el-button v-if="can('nodes.update')" :icon="nodeInfo.schedulable ? VideoPause : VideoPlay" :disabled="!nodeFresh || !nodeInfo.uid || submitting" @click="openAction('schedule')">
+            {{ nodeInfo.schedulable == null ? '读取调度状态…' : nodeInfo.schedulable ? '暂停调度' : '恢复调度' }}
           </el-button>
-        </div>
-        <div class="node-name-section">
-          <h1 class="node-title">
-            <el-icon class="title-icon" :size="28"><Monitor /></el-icon>
-            {{ nodeName }}
-          </h1>
-          <el-tag v-if="nodeInfo.status === 'Ready'" type="success" effect="dark" size="large" class="status-tag">正常</el-tag>
-          <el-tag v-else type="danger" effect="dark" size="large" class="status-tag">异常</el-tag>
-        </div>
-        <div class="node-meta">
-          <span class="meta-item">
-            <el-icon><Platform /></el-icon>
-            {{ clusterName }}
-          </span>
-          <span class="meta-item">
-            <el-icon><Connection /></el-icon>
-            {{ nodeInfo.internalIP }}
-          </span>
-          <span class="meta-item" v-if="nodeInfo.version">
-            <el-icon><InfoFilled /></el-icon>
-            {{ nodeInfo.version }}
-          </span>
+          <el-button v-if="can('nodes.drain')" type="danger" plain :icon="Remove" :disabled="!nodeFresh || !nodeInfo.uid || submitting" @click="openAction('drain')">排空节点</el-button>
         </div>
       </div>
-    </div>
-
-    <!-- 统计卡片 -->
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-icon stat-icon-cpu">
-          <el-icon><Cpu /></el-icon>
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">CPU 使用率</div>
-          <div class="stat-value">{{ cpuUsage }}%</div>
-          <div class="stat-detail">{{ formatResource(nodeInfo.cpuCapacity) }}</div>
-        </div>
-        <div class="stat-progress">
-          <div class="progress-bar" :style="{ width: cpuUsage + '%' }"></div>
+      <div class="node-identity">
+        <div class="node-emblem"><el-icon aria-hidden="true"><Monitor /></el-icon></div>
+        <div class="node-heading">
+          <div class="node-title-row">
+            <h1>{{ nodeName }}</h1>
+            <el-tag v-if="nodeInfo.status" :type="nodeInfo.status === 'Ready' ? 'success' : 'danger'">{{ nodeInfo.status === 'Ready' ? '运行正常' : '节点异常' }}</el-tag>
+            <el-tag v-if="nodeInfo.name" :type="nodeInfo.schedulable ? 'info' : 'warning'">{{ nodeInfo.schedulable ? '可调度' : '已暂停调度' }}</el-tag>
+          </div>
+          <p class="node-meta">{{ clusterName || `集群 ${clusterId}` }} <span>·</span> {{ nodeInfo.internalIP || 'IP 待获取' }} <span>·</span> {{ nodeInfo.version || '版本待获取' }}</p>
+          <p v-if="!nodeFresh && nodeInfo.uid" class="loading-status" role="status">{{ loading ? '正在更新节点状态…' : '显示上次信息，请刷新重试' }}</p>
         </div>
       </div>
+    </header>
 
-      <div class="stat-card">
-        <div class="stat-icon stat-icon-memory">
-          <el-icon><Coin /></el-icon>
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">内存使用率</div>
-          <div class="stat-value">{{ memoryUsage }}%</div>
-          <div class="stat-detail">{{ formatMemory(nodeInfo.memoryCapacity) }}</div>
-        </div>
-        <div class="stat-progress">
-          <div class="progress-bar" :style="{ width: memoryUsage + '%' }"></div>
-        </div>
-      </div>
+    <el-alert v-if="nodeError" :title="nodeError" type="error" show-icon :closable="false" />
+    <el-alert v-if="accessError" :title="accessError" type="warning" show-icon :closable="false" />
+    <el-alert v-if="nodeInfo.name && !nodeInfo.schedulable" title="节点已暂停调度" description="普通新 Pod 不会调度到此节点，已有 Pod 会继续运行。维护结束后可恢复调度。" type="warning" show-icon :closable="false" />
 
-      <div class="stat-card">
-        <div class="stat-icon stat-icon-pod">
-          <el-icon><Odometer /></el-icon>
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">运行 Pod</div>
-          <div class="stat-value">{{ nodeInfo.podCount || 0 }}</div>
-          <div class="stat-detail">/{{ nodeInfo.podCapacity || 110 }} Pods</div>
-        </div>
-      </div>
+    <section class="stats-grid" aria-label="节点运行概况">
+      <div class="stat-card panel"><div class="node-stat-label"><el-icon aria-hidden="true"><Cpu /></el-icon>CPU 使用率</div><el-skeleton-item v-if="metricsLoading && cpuUsage == null" variant="text" class="stat-skeleton" /><strong v-else>{{ usageText(cpuUsage) }}</strong><span>容量 {{ formatCPUCapacity(nodeInfo.cpuCapacity) }}</span><span v-if="metricsLoading || metricsError">{{ metricsLoading ? '正在更新指标…' : metricsError }}{{ metricsError && cpuUsage != null ? '（显示上次值）' : '' }}</span></div>
+      <div class="stat-card panel"><div class="node-stat-label"><el-icon aria-hidden="true"><Coin /></el-icon>内存使用率</div><el-skeleton-item v-if="metricsLoading && memoryUsage == null" variant="text" class="stat-skeleton" /><strong v-else>{{ usageText(memoryUsage) }}</strong><span>可分配 {{ formatBytes(nodeInfo.memoryAllocatableBytes) }}</span><span v-if="metricsLoading || metricsError">{{ metricsLoading ? '正在更新指标…' : metricsError }}{{ metricsError && memoryUsage != null ? '（显示上次值）' : '' }}</span></div>
+      <div class="stat-card panel"><div class="node-stat-label"><el-icon aria-hidden="true"><Box /></el-icon>容器组</div><strong>{{ podCount ?? '—' }} <small>/ {{ nodeInfo.podCapacity ?? '—' }}</small></strong><span>{{ podsLoading ? '正在更新容器组…' : podsError ? '容器组更新失败，请刷新' : '当前节点 Pod / 可分配数量' }}</span></div>
+      <div class="stat-card panel"><div class="node-stat-label"><el-icon aria-hidden="true"><Clock /></el-icon>节点创建时长</div><strong>{{ nodeInfo.age || '—' }}</strong><span>{{ nodeInfo.roles || '角色待获取' }}</span></div>
+    </section>
 
-      <div class="stat-card">
-        <div class="stat-icon stat-icon-uptime">
-          <el-icon><Clock /></el-icon>
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">运行时间</div>
-          <div class="stat-value">{{ nodeInfo.age || '-' }}</div>
-        </div>
-      </div>
-    </div>
+    <section class="detail-panel panel">
+      <el-tabs v-model="activeTab" class="detail-tabs">
+        <el-tab-pane label="基本信息" name="overview">
+          <div v-if="!nodeInfo.uid" class="overview-placeholder" :aria-busy="loading">
+            <p class="loading-status" role="status">{{ loading ? '正在读取节点信息…' : '节点信息暂不可用' }}</p>
+            <div class="info-grid"><el-skeleton :rows="7" /><el-skeleton :rows="6" /></div>
+          </div>
+          <template v-else>
+          <div class="info-grid">
+            <section class="info-section"><h2>节点信息</h2><dl>
+              <div><dt>节点名称</dt><dd>{{ nodeInfo.name || '—' }}</dd></div>
+              <div><dt>内部 IP</dt><dd>{{ nodeInfo.internalIP || '—' }}</dd></div>
+              <div><dt>IPTunnelAddr</dt><dd class="tunnel-addresses">
+                <div v-for="tunnel in tunnelAddresses" :key="tunnel.key" class="tunnel-address">
+                  <code>{{ tunnel.address }}</code><el-tag size="small" type="info">{{ tunnel.type }}</el-tag>
+                  <el-button text :icon="CopyDocument" :aria-label="`复制 ${tunnel.type} 隧道地址 ${tunnel.address}`" @click="copyText(tunnel.address, '隧道地址')" />
+                </div>
+                <span v-if="!tunnelAddresses.length" class="muted">{{ loading || nodeError ? '—' : '未上报' }}</span>
+              </dd></div>
+              <div><dt>外部 IP</dt><dd>{{ nodeInfo.externalIP || '—' }}</dd></div>
+              <div><dt>Pod CIDR</dt><dd>{{ nodeInfo.podCIDR || '—' }}</dd></div>
+              <div><dt>Provider ID</dt><dd>{{ nodeInfo.providerID || '—' }}</dd></div>
+            </dl></section>
+            <section class="info-section"><h2>系统与资源</h2><dl><div><dt>操作系统</dt><dd>{{ nodeInfo.osImage || '—' }}</dd></div><div><dt>内核版本</dt><dd>{{ nodeInfo.kernelVersion || '—' }}</dd></div><div><dt>容器运行时</dt><dd>{{ nodeInfo.containerRuntime || '—' }}</dd></div><div><dt>CPU 可分配</dt><dd>{{ formatCPU(nodeInfo.cpuAllocatableMilli) }}</dd></div><div><dt>内存可分配</dt><dd>{{ formatBytes(nodeInfo.memoryAllocatableBytes) }}</dd></div></dl></section>
+          </div>
+          <section class="info-section"><h2>标签</h2><div class="metadata-list"><span v-for="(value, key) in nodeInfo.labels" :key="key" class="metadata-item"><b>{{ key }}</b><span>{{ value || '—' }}</span></span><span v-if="!Object.keys(nodeInfo.labels || {}).length" class="muted">暂无标签</span></div></section>
+          <section class="info-section"><h2>污点</h2><div class="metadata-list"><span v-for="taint in nodeInfo.taints" :key="`${taint.key}/${taint.effect}`" class="metadata-item"><b>{{ taint.key }}{{ taint.value ? `=${taint.value}` : '' }}</b><el-tag type="warning" size="small">{{ taint.effect }}</el-tag></span><span v-if="!nodeInfo.taints?.length" class="muted">暂无污点</span></div></section>
+          <section class="info-section"><h2>注解</h2><div class="metadata-list"><span v-for="(value, key) in nodeInfo.annotations" :key="key" class="metadata-item"><b>{{ key }}</b><span>{{ value || '—' }}</span></span><span v-if="!Object.keys(nodeInfo.annotations || {}).length" class="muted">暂无注解</span></div></section>
+          <section class="info-section"><h2>节点状态</h2><el-table :data="nodeInfo.conditions || []" empty-text="暂无节点状态"><el-table-column prop="type" label="条件" min-width="165" /><el-table-column prop="status" label="状态" width="90" /><el-table-column prop="reason" label="原因" min-width="180" /><el-table-column prop="message" label="说明" min-width="270" /><el-table-column prop="lastHeartbeatTime" label="最近心跳" width="180" /><el-table-column prop="lastTransitionTime" label="最近状态变更" width="180" /></el-table></section>
+          </template>
+          <section class="info-section" :aria-busy="eventsLoading"><div class="section-heading"><h2>最近事件</h2><el-button v-if="eventsError" text :disabled="!nodeFresh" @click="loadEvents">重试事件</el-button></div><el-alert v-if="eventsError" :title="eventsError" type="error" :closable="false" /><p v-if="eventsLoading" class="loading-status" role="status">正在更新节点事件…</p><el-skeleton v-if="!eventsLoaded && eventsLoading" :rows="3" /><el-table v-if="eventsLoaded" :data="events.slice(0, 20)" empty-text="暂无节点事件"><el-table-column prop="type" label="类型" width="100" /><el-table-column prop="reason" label="原因" min-width="160" /><el-table-column prop="message" label="消息" min-width="300" /><el-table-column prop="source" label="来源" min-width="140" /><el-table-column prop="count" label="次数" width="80" /><el-table-column prop="lastTimestamp" label="最后发生时间" width="180" /></el-table></section>
+        </el-tab-pane>
 
-    <!-- 信息卡片 -->
-    <div class="info-grid">
-      <!-- 基本信息 -->
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><InfoFilled /></el-icon>
-            <h3>基本信息</h3>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="info-row">
-            <span class="info-label">节点名称</span>
-            <span class="info-value">{{ nodeInfo.name }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">内部IP</span>
-            <span class="info-value">{{ nodeInfo.internalIP }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">外部IP</span>
-            <span class="info-value">{{ nodeInfo.externalIP || '-' }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">角色</span>
-            <span class="info-value">{{ getRoleText(nodeInfo.roles) }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">调度状态</span>
-            <el-tag :type="nodeInfo.schedulable ? 'success' : 'warning'" size="small">
-              {{ nodeInfo.schedulable ? '可调度' : '不可调度' }}
-            </el-tag>
-          </div>
-        </div>
-      </div>
-
-      <!-- 系统信息 -->
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><Monitor /></el-icon>
-            <h3>系统信息</h3>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="info-row">
-            <span class="info-label">操作系统</span>
-            <span class="info-value">{{ nodeInfo.osImage }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">内核版本</span>
-            <span class="info-value">{{ nodeInfo.kernelVersion }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">容器运行时</span>
-            <span class="info-value">{{ nodeInfo.containerRuntime }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">Kubelet 版本</span>
-            <span class="info-value">{{ nodeInfo.version }}</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- 网络信息 -->
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><Connection /></el-icon>
-            <h3>网络信息</h3>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="info-row">
-            <span class="info-label">Pod CIDR</span>
-            <span class="info-value">{{ nodeInfo.podCIDR || '-' }}</span>
-          </div>
-          <div class="info-row">
-            <span class="info-label">Provider ID</span>
-            <span class="info-value">{{ formatProviderID(nodeInfo.providerID) }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 标签、注解和污点 -->
-    <div class="labels-annotations-grid">
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><PriceTag /></el-icon>
-            <h3>标签 ({{ Object.keys(nodeInfo.labels || {}).length }})</h3>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="tags-container">
-            <div
-              v-for="(value, key) in nodeInfo.labels"
-              :key="key"
-              class="tag-item"
-            >
-              <span class="tag-key">{{ key }}:</span>
-              <span class="tag-value">{{ value !== undefined && value !== null && value !== '' ? value : '(空)' }}</span>
-            </div>
-            <div v-if="!nodeInfo.labels || Object.keys(nodeInfo.labels).length === 0" class="empty-tip">
-              暂无标签
+        <el-tab-pane :label="podCount == null ? '容器组' : `容器组 (${podCount})`" name="pods">
+          <div class="section-heading"><div><h2>资源请求与限制</h2><p>配置值占节点可分配资源的比例；汇总不含已完成和失败的 Pod，与上方实际使用率分别展示。</p></div></div>
+          <div class="allocation-grid" aria-label="资源分配汇总">
+            <div v-for="item in allocationSummary" :key="item.key" class="allocation-card" :class="{ 'overcommitted': (percentage(item.value, item.resource) || 0) > 100 }">
+              <span>{{ item.label }}合计</span>
+              <div><strong>{{ !podsLoaded ? '—' : item.resource === 'cpu' ? formatCPU(item.value) : formatBytes(item.value) }}</strong><span v-if="podsLoaded && percentage(item.value, item.resource) != null">{{ percentage(item.value, item.resource) }}%</span></div>
+              <div class="allocation-track" aria-hidden="true"><div :style="{ width: `${!podsLoaded ? 0 : Math.min(percentage(item.value, item.resource) || 0, 100)}%` }" /></div>
+              <small>{{ item.unbounded ? '包含未设置限制的容器，仅合计已配置值' : `可分配 ${item.resource === 'cpu' ? formatCPU(nodeInfo.cpuAllocatableMilli) : formatBytes(nodeInfo.memoryAllocatableBytes)}` }}</small>
             </div>
           </div>
-        </div>
-      </div>
-
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><WarnTriangleFilled /></el-icon>
-            <h3>污点 ({{ nodeInfo.taintCount || 0 }})</h3>
+          <div class="table-toolbar">
+            <h2>容器组 <span v-if="podsLoaded" class="count">{{ filteredPods.length }}</span></h2>
+            <el-input v-model="podSearch" :prefix-icon="Search" clearable placeholder="搜索容器组或命名空间" aria-label="搜索容器组" class="search-input" />
           </div>
-        </div>
-        <div class="card-body">
-          <div class="tags-container">
-            <div
-              v-for="(taint, index) in nodeInfo.taints"
-              :key="index"
-              class="tag-item"
-            >
-              <span class="taint-key">{{ taint.key }}</span>
-              <span v-if="taint.value" class="taint-separator">=</span>
-              <span v-if="taint.value" class="taint-value">{{ taint.value }}</span>
-              <span class="taint-separator">:</span>
-              <span class="taint-effect" :class="getTaintEffectClass(taint.effect)">{{ taint.effect }}</span>
-            </div>
-            <div v-if="!nodeInfo.taints || nodeInfo.taints.length === 0" class="empty-tip">
-              暂无污点
-            </div>
-          </div>
-        </div>
-      </div>
+          <el-alert v-if="podsError" :title="podsError" type="error" show-icon :closable="false" />
+          <p v-if="podsLoading" class="loading-status" role="status">{{ podsLoaded ? '正在更新容器组，当前显示上次数据…' : '正在读取容器组…' }}</p>
+          <el-skeleton v-if="!podsLoaded && podsLoading" :rows="5" aria-label="正在读取容器组" />
+          <el-table v-if="podsLoaded" :data="paginatedPods" row-key="uid" class="pod-table" :empty-text="podSearch ? '没有匹配的容器组' : '该节点暂无容器组'">
+            <el-table-column prop="namespace" label="命名空间" min-width="150"><template #default="{ row }"><span class="namespace-name">{{ row.namespace }}</span></template></el-table-column>
+            <el-table-column prop="name" label="容器组名称（Pod）" min-width="250"><template #default="{ row }">
+              <RouterLink v-if="podLocation(row)" :to="podLocation(row)!" class="resource-link pod-name" :aria-label="`查看容器组 ${row.namespace}/${row.name}`">{{ row.name }}</RouterLink>
+              <span v-else class="pod-name">{{ row.name }}</span>
+            </template></el-table-column>
+            <el-table-column label="状态 / 就绪" width="140"><template #default="{ row }"><el-tag :type="podStatusType(row)" size="small">{{ row.terminating ? 'Terminating' : row.status }}</el-tag><div class="pod-secondary">就绪 {{ row.ready }} · 重启 {{ row.restarts }}</div></template></el-table-column>
+            <el-table-column prop="ip" label="Pod IP" width="145" />
+            <el-table-column v-for="column in allocationColumns" :key="column.key" :label="column.label" :prop="column.key" min-width="145">
+              <template #header><button type="button" class="sort-header" :aria-label="`按 ${column.label} 排序，当前${podSort.prop === column.key && podSort.order ? podSort.order === 'ascending' ? '升序' : '降序' : '未排序'}`" @click="sortPods({ prop: column.key, order: podSort.prop === column.key && podSort.order === 'ascending' ? 'descending' : 'ascending' })">{{ column.label }}<el-icon aria-hidden="true"><component :is="podSort.prop === column.key && podSort.order ? podSort.order === 'ascending' ? SortUp : SortDown : Sort" /></el-icon></button></template>
+              <template #default="{ row }"><span class="resource-value">{{ allocationText(row, column) }}</span><span v-if="row[column.key] > 0 && percentage(row[column.key], column.resource) != null" class="resource-percent"> ({{ percentage(row[column.key], column.resource) }}%)</span><div v-if="column.limit && row[column.key] > 0 && (column.resource === 'cpu' ? row.cpuUnbounded : row.memoryUnbounded)" class="pod-secondary">部分容器未限制</div></template>
+            </el-table-column>
+            <el-table-column prop="age" label="创建时长" width="110" />
+            <el-table-column label="操作" width="115" fixed="right"><template #default="{ row }"><el-tooltip :content="evictionUnavailable(row)" :disabled="!evictionUnavailable(row)"><span><el-button type="warning" plain size="small" :disabled="!!evictionUnavailable(row) || submitting" @click="openEviction(row)">驱逐</el-button></span></el-tooltip></template></el-table-column>
+          </el-table>
+          <div v-if="podsLoaded" class="pagination"><el-pagination v-model:current-page="podPage" :page-size="podPageSize" :total="filteredPods.length" layout="total, prev, pager, next" /><el-select v-model="podPageSize" aria-label="每页容器组数量" class="page-size"><el-option v-for="size in [10, 20, 50]" :key="size" :value="size" :label="`${size} 条 / 页`" /></el-select></div>
+        </el-tab-pane>
 
-      <div class="info-card">
-        <div class="card-header">
-          <div class="header-left">
-            <el-icon class="header-icon"><Document /></el-icon>
-            <h3>注解 ({{ Object.keys(nodeInfo.annotations || {}).length }})</h3>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="tags-container">
-            <div
-              v-for="(value, key) in nodeInfo.annotations"
-              :key="key"
-              class="tag-item"
-            >
-              <span class="tag-key">{{ key }}:</span>
-              <span class="tag-value">{{ value }}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
+        <el-tab-pane :label="imagesLoaded ? `镜像 (${images.length})` : '镜像'" name="images">
+          <div class="section-heading"><div><h2>节点镜像</h2><p>节点上报的本地镜像缓存，同一镜像的标签与摘要合并展示。列表可能受 kubelet 上报数量限制。</p></div><el-button :icon="Refresh" :loading="imagesLoading" @click="loadImages">刷新镜像</el-button></div>
+          <div class="table-toolbar"><span class="muted">已上报 {{ images.length }} 个镜像 · 大小合计 {{ formatBytes(images.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)) }}（不代表磁盘实际占用）</span><el-input v-model="imageSearch" :prefix-icon="Search" clearable placeholder="搜索镜像名称、标签或摘要" aria-label="搜索镜像" class="search-input" /></div>
+          <el-alert v-if="imagesError" :title="imagesError" type="error" show-icon :closable="false" />
+          <el-table v-else :data="paginatedImages" v-loading="imagesLoading" :empty-text="imageSearch ? '没有匹配的镜像' : '节点暂未上报镜像'" class="image-table">
+            <el-table-column label="镜像名称 / 标签 / 摘要" min-width="240"><template #default="{ row }"><div class="image-names"><code v-for="name in row.names" :key="name">{{ name }}</code><span v-if="!row.names?.length">未上报名称</span></div></template></el-table-column>
+            <el-table-column label="镜像大小" prop="sizeBytes" :width="compact ? 115 : 180"><template #header><button type="button" class="sort-header" :aria-label="`按镜像大小排序，当前${imageSort === 'ascending' ? '升序' : '降序'}`" @click="sortImages({ order: imageSort === 'ascending' ? 'descending' : 'ascending' })">镜像大小<el-icon aria-hidden="true"><component :is="imageSort === 'ascending' ? SortUp : SortDown" /></el-icon></button></template><template #default="{ row }"><strong>{{ formatBytes(row.sizeBytes ?? 0) }}</strong><div v-if="!compact" class="pod-secondary">{{ (row.sizeBytes || 0).toLocaleString() }} Bytes</div></template></el-table-column>
+            <el-table-column v-if="!compact" label="操作" width="90"><template #default="{ row }"><el-button link @click="copyImage(row)">复制名称</el-button></template></el-table-column>
+          </el-table>
+          <div class="pagination"><el-pagination v-model:current-page="imagePage" :page-size="imagePageSize" :total="filteredImages.length" layout="total, prev, pager, next" /><el-select v-model="imagePageSize" aria-label="每页镜像数量" class="page-size"><el-option v-for="size in [10, 20, 50]" :key="size" :value="size" :label="`${size} 条 / 页`" /></el-select></div>
+        </el-tab-pane>
+      </el-tabs>
+    </section>
 
-    <!-- Pod 列表 -->
-    <div class="section-card">
-      <div class="section-header">
-        <div class="section-title">
-          <el-icon class="title-icon"><Odometer /></el-icon>
-          <h3>运行的 Pod ({{ pods.length }})</h3>
-        </div>
-        <div class="search-wrapper">
-          <el-input
-            v-model="podSearchKeyword"
-            placeholder="搜索Pod名称或命名空间"
-            prefix-icon="Search"
-            clearable
-            style="width: 280px"
-            class="search-input"
-          />
-        </div>
-      </div>
-      <div class="table-wrapper">
-        <el-table :data="paginatedPods" class="modern-table" v-loading="podsLoading">
-          <el-table-column prop="name" label="Pod 名称" min-width="200">
-            <template #default="{ row }">
-              <div class="pod-name-cell">
-                <span class="pod-name">{{ row.name }}</span>
-              </div>
-            </template>
-          </el-table-column>
-          <el-table-column prop="namespace" label="命名空间" width="150" />
-          <el-table-column prop="ready" label="就绪" width="100" align="center" />
-          <el-table-column prop="status" label="状态" width="120" align="center">
-            <template #default="{ row }">
-              <el-tag :type="getStatusType(row.status)" size="small">
-                {{ row.status }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="ip" label="IP" width="140" />
-          <el-table-column prop="age" label="运行时间" width="120" />
-          <el-table-column prop="restarts" label="重启次数" width="100" align="center" />
-        </el-table>
-        <div class="pagination-wrapper">
-          <el-pagination
-            v-model:current-page="podCurrentPage"
-            v-model:page-size="podPageSize"
-            :page-sizes="[10, 20, 50, 100]"
-            :total="filteredPods.length"
-            layout="total, sizes, prev, pager, next, jumper"
-            @size-change="handlePodPageSizeChange"
-            @current-change="handlePodPageChange"
-          />
-        </div>
-      </div>
-    </div>
-
-    <!-- 节点状态信息 -->
-    <div class="section-card">
-      <div class="section-header">
-        <div class="section-title">
-          <el-icon class="title-icon"><InfoFilled /></el-icon>
-          <h3>节点状态</h3>
-        </div>
-      </div>
-      <div class="conditions-content">
-        <el-table :data="nodeInfo.conditions || []" class="conditions-table">
-          <el-table-column prop="type" label="Type" width="180" />
-          <el-table-column prop="status" label="Status" width="100" align="center">
-            <template #default="{ row }">
-              <el-tag :type="row.status === 'True' ? 'success' : 'info'" size="small">
-                {{ row.status }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="lastHeartbeatTime" label="LastHeartbeatTime" width="180" />
-          <el-table-column prop="lastTransitionTime" label="LastTransitionTime" width="180" />
-          <el-table-column prop="reason" label="Reason" width="180" />
-          <el-table-column prop="message" label="Message" min-width="300" />
-        </el-table>
-      </div>
-    </div>
-
-    <!-- 事件列表 -->
-    <div class="section-card">
-      <div class="section-header">
-        <div class="section-title">
-          <el-icon class="title-icon"><Bell /></el-icon>
-          <h3>事件 ({{ events.length }})</h3>
-        </div>
-      </div>
-      <div class="table-wrapper">
-        <el-table :data="recentEvents" class="modern-table" v-loading="eventsLoading">
-          <el-table-column prop="type" label="类型" width="100" align="center">
-            <template #default="{ row }">
-              <el-tag :type="row.type === 'Warning' ? 'warning' : 'success'" size="small">
-                {{ row.type }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="reason" label="原因" width="150" />
-          <el-table-column prop="message" label="消息" min-width="300" />
-          <el-table-column prop="source" label="来源" width="150" />
-          <el-table-column prop="count" label="次数" width="80" align="center" />
-          <el-table-column prop="lastTimestamp" label="最后时间" width="180" />
-        </el-table>
-      </div>
-    </div>
+    <el-dialog v-model="actionVisible" :title="actionTitle" width="min(560px, 94vw)" :close-on-click-modal="!submitting" :close-on-press-escape="!submitting" :show-close="!submitting" class="node-action-dialog">
+      <div class="action-target"><span>{{ action === 'evict' ? '目标容器组' : '目标节点' }}</span><strong>{{ action === 'evict' ? `${selectedPod?.namespace}/${selectedPod?.name}` : nodeName }}</strong></div>
+      <el-alert :title="actionDescription" type="warning" show-icon :closable="false" />
+      <template v-if="action === 'drain'"><p class="dialog-help">预检查通过后暂停调度，并按 Pod 中断预算（PDB）逐个驱逐。跳过 DaemonSet 和静态 Pod；本地卷、无控制器 Pod 会阻止排空。</p><p class="dialog-help">任务提交后可持续查看进度。排空后节点保持不可调度，替代副本是否就绪需到工作负载中确认。</p></template>
+      <template v-if="action === 'evict'">
+        <p class="dialog-help">驱逐遵守 PDB 与原有终止宽限期。控制器通常会创建替代 Pod；当前节点可调度时，替代 Pod 仍可能回到此节点。</p>
+        <p v-if="selectedPod?.ownerKind === 'DaemonSet'" class="dialog-help">该 Pod 由 DaemonSet 管理，驱逐后通常会在同一节点重建。</p>
+        <el-checkbox v-if="needsUnmanagedConfirmation" v-model="allowUnmanaged">我确认此 Pod 没有控制器，驱逐后不会自动重建</el-checkbox>
+        <el-checkbox v-if="selectedPod?.hasLocalData" v-model="deleteLocalData">我确认 emptyDir 数据会丢失，hostPath 数据可能无法随 Pod 迁移</el-checkbox>
+      </template>
+      <el-alert v-if="actionError" :title="actionError" type="error" show-icon :closable="false" class="action-error" />
+      <template #footer><el-button :disabled="submitting" @click="actionVisible = false">取消</el-button><el-button :type="action === 'schedule' ? 'primary' : 'danger'" :disabled="!actionConfirmed" :loading="submitting" @click="submitAction">{{ actionTitle }}</el-button></template>
+    </el-dialog>
+    <ResourceOperationsDrawer v-model="operationDrawerVisible" :operation-id="currentOperationId" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import {
-  ArrowLeft,
-  Monitor,
-  Refresh,
-  Cpu,
-  Coin,
-  Odometer,
-  Clock,
-  InfoFilled,
-  PriceTag,
-  Connection,
-  Document,
-  Bell,
-  Platform,
-  Delete,
-  WarnTriangleFilled
-} from '@element-plus/icons-vue'
-import { getNodes, type NodeInfo } from '@/api/kubernetes'
-import axios from 'axios'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { ArrowLeft, Box, Clock, Coin, CopyDocument, Cpu, Monitor, Refresh, Remove, Search, Sort, SortUp, SortDown, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import type { PodInfo } from '@/api/kubernetes'
+import { evictNodePod, getNodeImages, setNodeScheduling, type NodeImage } from '@/api/nodeDetail'
+import { newOperationKey, submitResourceAction } from '@/api/resourceOperations'
+import { useNodeDetailData } from './composables/useNodeDetailData'
+import { useKubernetesAccess } from './composables/useKubernetesAccess'
+import ResourceOperationsDrawer from './components/ResourceOperationsDrawer.vue'
+import { requestError } from './resourceExplorerModel'
+import { allocationColumns, allocationPercent, allocationText, formatBytes, formatCPU, formatCPUCapacity, nodePodLocation, nodeTunnelAddresses, summarizeAllocations } from './nodeDetailModel'
 
-const route = useRoute()
-const router = useRouter()
-
-const clusterId = Number(route.params.clusterId)
-const nodeName = route.params.nodeName as string
-const clusterName = ref(route.query.clusterName as string || '')
-
-const loading = ref(false)
-const podsLoading = ref(false)
-const eventsLoading = ref(false)
-
-const nodeInfo = ref<Partial<NodeInfo>>({})
-const networkInfo = ref<any>({})
-const clusterInfo = ref<any>({})
-const pods = ref<any[]>([])
-const events = ref<any[]>([])
-const cpuUsage = ref(0)
-const memoryUsage = ref(0)
-const podSearchKeyword = ref('')
-
-// Pod 分页
-const podCurrentPage = ref(1)
-const podPageSize = ref(10)
-const podPaginationStorageKey = ref(`node_detail_${nodeName}_pod_pagination`)
-
-// 过滤后的Pod列表
-const filteredPods = computed(() => {
-  if (!podSearchKeyword.value) {
-    return pods.value
-  }
-  const keyword = podSearchKeyword.value.toLowerCase()
-  return pods.value.filter(pod =>
-    pod.name.toLowerCase().includes(keyword) ||
-    pod.namespace.toLowerCase().includes(keyword)
-  )
+const route = useRoute(), router = useRouter()
+const clusterId = computed(() => Number(route.params.clusterId))
+const nodeName = computed(() => String(route.params.nodeName || ''))
+const clusterName = computed(() => String(route.query.clusterName || ''))
+const scope = computed(() => `${clusterId.value}/${nodeName.value}`)
+const { can, error: accessError } = useKubernetesAccess(clusterId)
+const activeTab = computed({
+  get: () => ['pods', 'images'].includes(String(route.query.tab)) ? String(route.query.tab) : 'overview',
+  set: tab => { void router.replace({ query: { ...route.query, tab } }) },
 })
+const compact = ref(window.innerWidth < 640)
+function onResize() { compact.value = window.innerWidth < 640 }
+window.addEventListener('resize', onResize)
+const { nodeInfo, pods, events, nodeLoading: loading, podsLoading, eventsLoading, metricsLoading, nodeFresh, podsFresh, podsLoaded, eventsLoaded, nodeError, podsError, eventsError, metricsError, cpuUsage, memoryUsage, podCount, refreshData: refreshNodeData, loadEvents } = useNodeDetailData(clusterId, nodeName)
+const imagesLoading = ref(false), images = ref<NodeImage[]>([])
+const imagesError = ref('')
+const tunnelAddresses = computed(() => nodeTunnelAddresses(nodeInfo.value.annotations))
+const podLocation = (pod: PodInfo) => nodePodLocation(clusterId.value, pod)
+const imagesLoaded = ref(false), podSearch = ref(''), imageSearch = ref('')
+const podPage = ref(1), podPageSize = ref(10), imagePage = ref(1), imagePageSize = ref(10)
+const filteredPods = computed(() => pods.value.filter(pod => `${pod.name} ${pod.namespace}`.toLowerCase().includes(podSearch.value.trim().toLowerCase())))
+const podSort = ref<{ prop: typeof allocationColumns[number]['key']; order: string | null }>({ prop: 'cpuRequestMilli', order: null })
+const sortedPods = computed(() => podSort.value.order ? [...filteredPods.value].sort((a, b) => ((a[podSort.value.prop] ?? -1) - (b[podSort.value.prop] ?? -1)) * (podSort.value.order === 'ascending' ? 1 : -1)) : filteredPods.value)
+function sortPods(sort: { prop: typeof allocationColumns[number]['key']; order: string | null }) { podSort.value = sort; podPage.value = 1 }
+const paginatedPods = computed(() => sortedPods.value.slice((podPage.value - 1) * podPageSize.value, podPage.value * podPageSize.value))
+const filteredImages = computed(() => images.value.filter(item => item.names?.some(name => name.toLowerCase().includes(imageSearch.value.trim().toLowerCase())) || !imageSearch.value.trim()))
+const imageSort = ref<string | null>('descending')
+const sortedImages = computed(() => imageSort.value ? [...filteredImages.value].sort((a, b) => ((a.sizeBytes || 0) - (b.sizeBytes || 0)) * (imageSort.value === 'ascending' ? 1 : -1)) : filteredImages.value)
+function sortImages(sort: { order: string | null }) { imageSort.value = sort.order; imagePage.value = 1 }
+const paginatedImages = computed(() => sortedImages.value.slice((imagePage.value - 1) * imagePageSize.value, imagePage.value * imagePageSize.value))
+const allocationSummary = computed(() => summarizeAllocations(pods.value))
+watch([podSearch, podPageSize], () => { podPage.value = 1 })
+watch([imageSearch, imagePageSize], () => { imagePage.value = 1 })
+watch(() => filteredPods.value.length, length => { podPage.value = Math.min(podPage.value, Math.max(1, Math.ceil(length / podPageSize.value))) })
+watch(() => filteredImages.value.length, length => { imagePage.value = Math.min(imagePage.value, Math.max(1, Math.ceil(length / imagePageSize.value))) })
+const percentage = (value: number | undefined, resource: string) => allocationPercent(value, resource === 'cpu' ? nodeInfo.value.cpuAllocatableMilli : nodeInfo.value.memoryAllocatableBytes)
+const usageText = (value?: number) => value == null ? '—' : `${value}%`
+const podStatusType = (pod: PodInfo) => pod.terminating ? 'warning' : pod.status === 'Running' ? 'success' : pod.status === 'Failed' ? 'danger' : 'info'
 
-// 分页后的 Pod 列表
-const paginatedPods = computed(() => {
-  const start = (podCurrentPage.value - 1) * podPageSize.value
-  const end = start + podPageSize.value
-  return filteredPods.value.slice(start, end)
-})
-
-// 限制显示最近20条事件
-const recentEvents = computed(() => {
-  return events.value.slice(0, 20)
-})
-
-// 获取节点详情
-const loadNodeDetail = async () => {
-  loading.value = true
+let imagesGeneration = 0
+function refreshData() {
+  if (activeTab.value === 'images' || imagesLoaded.value) void loadImages()
+  return refreshNodeData()
+}
+async function loadImages() {
+  const current = ++imagesGeneration, currentScope = scope.value
+  imagesLoading.value = true; imagesError.value = ''
   try {
-    const nodes = await getNodes(clusterId)
-    const node = nodes.find(n => n.name === nodeName)
-    if (node) {
-      nodeInfo.value = node
-      // 获取节点指标
-      await loadNodeMetrics()
+    const result = await getNodeImages(clusterId.value, nodeName.value)
+    if (current !== imagesGeneration || currentScope !== scope.value) return
+    images.value = result || []; imagesLoaded.value = true
+  } catch (error) {
+    if (current === imagesGeneration && currentScope === scope.value) { images.value = []; imagesLoaded.value = false; imagesError.value = requestError(error) }
+  } finally { if (current === imagesGeneration) imagesLoading.value = false }
+}
+watch(activeTab, tab => { if (tab === 'images' && !imagesLoaded.value && !imagesLoading.value) void loadImages() })
+async function copyImage(item: NodeImage) {
+  await copyText(item.names.join('\n'), '镜像名称')
+}
+async function copyText(value: string, label: string) {
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value)
+    else {
+      // The console can be served over HTTP, where Clipboard API is unavailable.
+      const input = document.createElement('textarea'), focused = document.activeElement
+      input.value = value; input.readOnly = true; input.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
+      document.body.appendChild(input)
+      try { input.select(); if (!document.execCommand('copy')) throw new Error('copy failed') }
+      finally { input.remove(); if (focused instanceof HTMLElement) focused.focus() }
     }
-  } catch (error) {
-    ElMessage.error('获取节点信息失败')
-  } finally {
-    loading.value = false
-  }
+    ElMessage.success(`已复制${label}`)
+  } catch { ElMessage.warning(`复制失败，请选择${label}手动复制`) }
 }
+function goBack() { void router.push({ name: 'K8sNodes', query: { clusterId: clusterId.value } }) }
 
-// 获取节点指标
-const loadNodeMetrics = async () => {
+const action = ref<'schedule' | 'drain' | 'evict'>('schedule')
+const actionVisible = ref(false), actionError = ref(''), submitting = ref(false)
+const selectedPod = ref<PodInfo>(), allowUnmanaged = ref(false), deleteLocalData = ref(false)
+const operationDrawerVisible = ref(false), currentOperationId = ref('')
+let actionScope = '', drainAttempt = { signature: '', key: '' }
+const actionTitle = computed(() => action.value === 'evict' ? '驱逐容器组' : action.value === 'drain' ? '排空节点' : nodeInfo.value.schedulable ? '暂停调度' : '恢复调度')
+const actionDescription = computed(() => action.value === 'drain' ? '排空会中断该节点上可驱逐的 Pod，请确认其他节点有足够资源承载工作负载。' : action.value === 'evict' ? '驱逐会终止当前 Pod，请确认业务可以承受此次中断。' : nodeInfo.value.schedulable ? '暂停后普通新 Pod 不会调度到该节点，已有 Pod 不受影响。' : '恢复后，该节点将重新接受普通新 Pod 的调度。')
+const needsUnmanagedConfirmation = computed(() => !!selectedPod.value && !selectedPod.value.ownerKind && !['Succeeded', 'Failed'].includes(selectedPod.value.phase || selectedPod.value.status))
+const actionConfirmed = computed(() => action.value !== 'evict' || ((!needsUnmanagedConfirmation.value || allowUnmanaged.value) && (!selectedPod.value?.hasLocalData || deleteLocalData.value)))
+function evictionUnavailable(pod: PodInfo) {
+  if (!can('pods.evict', pod.namespace)) return '当前账号没有驱逐此命名空间 Pod 的权限'
+  if (!nodeFresh.value || !podsFresh.value) return '正在确认节点和 Pod 状态，请稍候或刷新重试'
+  if (!pod.uid) return 'Pod 身份缺失，请刷新后重试'
+  return pod.evictionBlockedReason || (pod.terminating ? 'Pod 正在终止，请等待完成' : '')
+}
+function openAction(value: 'schedule' | 'drain') {
+  if (!nodeFresh.value || !nodeInfo.value.uid) return
+  action.value = value; selectedPod.value = undefined; actionError.value = ''; actionScope = scope.value; actionVisible.value = true
+}
+function openEviction(pod: PodInfo) {
+  if (evictionUnavailable(pod)) return
+  action.value = 'evict'; selectedPod.value = pod; allowUnmanaged.value = false; deleteLocalData.value = false; actionError.value = ''; actionScope = scope.value; actionVisible.value = true
+}
+async function submitAction() {
+  if (submitting.value || !actionConfirmed.value || actionScope !== scope.value) return
+  if (!nodeFresh.value || (action.value === 'evict' && !podsFresh.value)) { actionError.value = '请等待最新状态确认后重试'; return }
+  const kind = action.value, pod = selectedPod.value, id = clusterId.value, name = nodeName.value, currentScope = scope.value
+  if (!can(kind === 'schedule' ? 'nodes.update' : kind === 'drain' ? 'nodes.drain' : 'pods.evict', pod?.namespace)) { actionError.value = '当前权限不足，请刷新页面后重试'; return }
+  submitting.value = true; actionError.value = ''
   try {
-    // 调用后端 API 获取节点指标
-    const token = localStorage.getItem('token')
-    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/nodes/${nodeName}/metrics?clusterId=${clusterId}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-    const metrics = response.data.data
-    cpuUsage.value = metrics.cpuUsage ? Number((metrics.cpuUsage * 100).toFixed(1)) : 0
-    memoryUsage.value = metrics.memoryUsage ? Number((metrics.memoryUsage * 100).toFixed(1)) : 0
-  } catch (error) {
-  }
-}
-
-// 获取 Pod 列表
-const loadPods = async () => {
-  podsLoading.value = true
-  try {
-    const token = localStorage.getItem('token')
-    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/pods?clusterId=${clusterId}&nodeName=${nodeName}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-    pods.value = response.data.data || []
-  } catch (error) {
-    ElMessage.error('获取 Pod 列表失败')
-  } finally {
-    podsLoading.value = false
-  }
-}
-
-// 获取事件列表
-const loadEvents = async () => {
-  eventsLoading.value = true
-  try {
-    const token = localStorage.getItem('token')
-    // 先尝试获取所有事件，然后在前端过滤节点相关的事件
-    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/events?clusterId=${clusterId}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-    // 过滤出与该节点相关的事件
-    const allEvents = response.data.data || []
-    events.value = allEvents.filter((event: any) =>
-      event.involvedObject &&
-      event.involvedObject.name === nodeName &&
-      event.involvedObject.kind === 'Node'
-    )
-  } catch (error) {
-    ElMessage.error('获取事件列表失败')
-  } finally {
-    eventsLoading.value = false
-  }
-}
-
-// Pod 分页处理
-const handlePodPageChange = (page: number) => {
-  podCurrentPage.value = page
-  savePodPaginationState()
-}
-
-const handlePodPageSizeChange = (size: number) => {
-  podPageSize.value = size
-  podCurrentPage.value = 1
-  savePodPaginationState()
-}
-
-// 保存 Pod 分页状态到 localStorage
-const savePodPaginationState = () => {
-  try {
-    localStorage.setItem(podPaginationStorageKey.value, JSON.stringify({
-      currentPage: podCurrentPage.value,
-      pageSize: podPageSize.value
-    }))
-  } catch (error) {
-  }
-}
-
-// 从 localStorage 恢复 Pod 分页状态
-const loadPodPaginationState = () => {
-  try {
-    const saved = localStorage.getItem(podPaginationStorageKey.value)
-    if (saved) {
-      const state = JSON.parse(saved)
-      podCurrentPage.value = state.currentPage || 1
-      podPageSize.value = state.pageSize || 10
+    if (kind === 'schedule') {
+      await setNodeScheduling(id, name, !nodeInfo.value.schedulable)
+    } else if (kind === 'drain') {
+      const node = nodeInfo.value
+      if (!node.uid || !node.resourceVersion) throw new Error('节点身份缺失，请刷新后重试')
+      const target = { clusterId: id, apiGroup: '', version: 'v1', resource: 'nodes', kind: 'Node', namespace: '', name, uid: node.uid, resourceVersion: node.resourceVersion }
+      const signature = JSON.stringify(target)
+      if (drainAttempt.signature !== signature) drainAttempt = { signature, key: newOperationKey() }
+      const operation = await submitResourceAction(id, { action: 'node-drain', target, parameters: {}, idempotencyKey: drainAttempt.key })
+      drainAttempt = { signature: '', key: '' }
+      if (currentScope === scope.value) { currentOperationId.value = operation.id; operationDrawerVisible.value = true }
+    } else {
+      if (!pod?.uid) throw new Error('Pod 身份缺失，请刷新后重试')
+      await evictNodePod(id, name, pod.namespace, pod.name, { uid: pod.uid, allowUnmanaged: allowUnmanaged.value, deleteLocalData: deleteLocalData.value })
     }
-  } catch (error) {
-  }
+    if (currentScope !== scope.value) return
+    actionVisible.value = false
+    ElMessage.success(kind === 'drain' ? '排空任务已提交，可在操作记录中查看进度' : kind === 'evict' ? '驱逐请求已接受，请刷新检查 Pod 和替代副本状态' : '调度状态已更新')
+    await refreshData()
+  } catch (error) { if (currentScope === scope.value) actionError.value = requestError(error) }
+  finally { submitting.value = false }
 }
-
-// 刷新数据
-const refreshData = () => {
-  loadNodeDetail()
-  loadPods()
-  loadEvents()
-}
-
-// 返回
-const goBack = () => {
-  router.back()
-}
-
-// 格式化资源
-const formatResource = (cpu: string) => {
-  if (!cpu) return '-'
-  if (cpu.endsWith('m')) {
-    const millicores = parseInt(cpu)
-    return (millicores / 1000).toFixed(2) + ' 核'
-  }
-  return cpu + ' 核'
-}
-
-// 格式化内存
-const formatMemory = (memory: string) => {
-  if (!memory) return '-'
-  const match = memory.match(/^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti)?$/i)
-  if (!match) return memory
-
-  const value = parseFloat(match[1])
-  const unit = match[2]?.toUpperCase()
-
-  let bytes = 0
-  switch (unit) {
-    case 'KI':
-      bytes = value * 1024
-      break
-    case 'MI':
-      bytes = value * 1024 * 1024
-      break
-    case 'GI':
-      bytes = value * 1024 * 1024 * 1024
-      break
-    case 'TI':
-      bytes = value * 1024 * 1024 * 1024 * 1024
-      break
-    default:
-      bytes = value
-  }
-
-  const gb = bytes / (1024 * 1024 * 1024)
-  if (gb >= 1) return Math.ceil(gb) + ' GB'
-  const mb = bytes / (1024 * 1024)
-  if (mb >= 1) return Math.ceil(mb) + ' MB'
-  return memory
-}
-
-// 格式化 Provider ID
-const formatProviderID = (providerID: string | undefined) => {
-  if (!providerID) return '-'
-  // Provider ID 通常格式为: provider://zone/instance
-  // 简化显示，只取最后部分
-  const parts = providerID.split('/')
-  if (parts.length > 0) {
-    return parts[parts.length - 1]
-  }
-  return providerID
-}
-
-// 获取角色文本
-const getRoleText = (role: string) => {
-  if (!role) return 'Worker'
-  if (role === 'master') return 'Master'
-  if (role === 'control-plane') return 'Control Plane'
-  if (role === 'worker') return 'Worker'
-  return role
-}
-
-// 获取状态类型
-const getStatusType = (status: string) => {
-  const statusMap: Record<string, string> = {
-    'Running': 'success',
-    'Pending': 'warning',
-    'Failed': 'danger',
-    'Succeeded': 'info',
-    'Unknown': 'info'
-  }
-  return statusMap[status] || 'info'
-}
-
-// 获取污点 effect 的样式类
-const getTaintEffectClass = (effect: string) => {
-  const effectClassMap: Record<string, string> = {
-    'NoSchedule': 'effect-no-schedule',
-    'PreferNoSchedule': 'effect-prefer-no-schedule',
-    'NoExecute': 'effect-no-execute'
-  }
-  return effectClassMap[effect] || ''
-}
-
-onMounted(() => {
-  loadPodPaginationState()
-  loadNodeDetail()
-  loadPods()
-  loadEvents()
-})
+watch(operationDrawerVisible, (visible, old) => { if (old && !visible) void refreshData() })
+watch(scope, () => {
+  images.value = []; imagesLoaded.value = false
+  imagesGeneration++; imagesLoading.value = false; imagesError.value = ''; actionVisible.value = false; operationDrawerVisible.value = false
+  currentOperationId.value = ''; podSearch.value = ''; imageSearch.value = ''; podPage.value = 1; imagePage.value = 1
+  if (activeTab.value === 'images') void loadImages()
+}, { immediate: true })
+onBeforeUnmount(() => { imagesGeneration++; window.removeEventListener('resize', onResize) })
 </script>
 
 <style scoped>
-.node-detail-container {
-  padding: 0;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  margin-bottom: 24px;
-
-  .header-content {
-    background: #fff;
-    border-radius: 12px;
-    padding: 24px;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-    margin-bottom: 20px;
-  }
-
-  .header-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 20px;
-
-    .back-btn {
-      background: linear-gradient(135deg, #2c3e50 0%, #000000 100%);
-      color: #D4AF37;
-      border: 1px solid rgba(212, 175, 55, 0.3);
-      font-weight: 500;
-      padding: 12px 24px;
-      transition: all 0.3s ease;
-    }
-
-    .back-btn:hover {
-      background: linear-gradient(135deg, #000000 0%, #2c3e50 100%);
-      border-color: #D4AF37;
-      transform: translateY(-2px);
-      box-shadow: 0 4px 12px rgba(212, 175, 55, 0.3);
-    }
-  }
-
-  .node-name-section {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    margin-bottom: 16px;
-
-    .node-title {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin: 0;
-      font-size: 28px;
-      font-weight: 600;
-      color: #303133;
-
-      .title-icon {
-        color: #D4AF37;
-      }
-    }
-
-    .status-tag {
-      font-weight: 500;
-    }
-  }
-
-  .node-meta {
-    display: flex;
-    align-items: center;
-    gap: 24px;
-    flex-wrap: wrap;
-
-    .meta-item {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 14px;
-      color: #606266;
-
-      .el-icon {
-        color: #909399;
-      }
-    }
-  }
-}
-
-.header-right {
-  display: flex;
-  gap: 12px;
-}
-
-.black-button {
-  background-color: #000000 !important;
-  color: #d4af37 !important;
-  border-color: #d4af37 !important;
-  border-radius: 6px;
-  padding: 8px 16px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.black-button:hover {
-  background-color: #333333 !important;
-  border-color: #bfa13f !important;
-}
-
-/* 统计卡片 */
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 20px;
-  margin-bottom: 20px;
-}
-
-.stat-card {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  border: 1px solid #e0e0e0;
-  overflow: hidden;
-  transition: all 0.3s ease;
-}
-
-.stat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 4px 20px rgba(212, 175, 55, 0.2);
-  border-color: #d4af37;
-}
-
-.stat-icon {
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 24px;
-  flex-shrink: 0;
-}
-
-.stat-icon-cpu {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-icon-memory {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-icon-pod {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-icon-uptime {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-content {
-  flex: 1;
-}
-
-.stat-label {
-  font-size: 13px;
-  color: #909399;
-  margin-bottom: 6px;
-}
-
-.stat-value {
-  font-size: 26px;
-  font-weight: 700;
-  color: #d4af37;
-  line-height: 1.2;
-}
-
-.stat-detail {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 4px;
-}
-
-.stat-progress {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: #f0f0f0;
-}
-
-.progress-bar {
-  height: 100%;
-  background: linear-gradient(90deg, #d4af37 0%, #bfa13f 100%);
-  transition: width 0.5s ease;
-}
-
-/* 信息卡片网格 */
-.info-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 20px;
-  margin-bottom: 20px;
-}
-
-.info-card {
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  border: 1px solid #e0e0e0;
-  overflow: hidden;
-}
-
-.card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 16px 20px;
-  background: #fff;
-  border-bottom: 1px solid #e0e0e0;
-}
-
-.card-header .header-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.card-header .header-icon {
-  font-size: 20px;
-  color: #606266;
-}
-
-.card-header h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  color: #303133;
-}
-
-.card-body {
-  padding: 16px 20px;
-}
-
-.info-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 0;
-  border-bottom: 1px solid #f0f0f0;
-}
-
-.info-row:last-child {
-  border-bottom: none;
-}
-
-.info-label {
-  font-size: 14px;
-  color: #606266;
-  font-weight: 500;
-}
-
-.info-value {
-  font-size: 14px;
-  color: #303133;
-  font-weight: 500;
-  font-family: 'Monaco', 'Menlo', monospace;
-}
-
-/* 标签、污点和注解 */
-.labels-annotations-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 20px;
-  margin-bottom: 20px;
-}
-
-.tags-container {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 300px;
-  overflow-y: auto;
-}
-
-.tag-item {
-  padding: 8px 12px;
-  background: #fafafa;
-  border-radius: 4px;
-  font-size: 13px;
-  font-family: 'Monaco', 'Menlo', monospace;
-  line-height: 1.6;
-  word-break: break-all;
-}
-
-.tag-key {
-  color: #d4af37;
-  font-weight: 600;
-  margin-right: 6px;
-}
-
-.tag-value {
-  color: #606266;
-}
-
-.empty-tip {
-  padding: 20px;
-  text-align: center;
-  color: #909399;
-  font-size: 14px;
-}
-
-/* 污点样式 */
-.taint-key {
-  color: #d4af37;
-  font-weight: 600;
-  margin-right: 6px;
-}
-
-.taint-separator {
-  color: #909399;
-  margin: 0 6px;
-}
-
-.taint-value {
-  color: #606266;
-}
-
-.taint-effect {
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.taint-effect.effect-no-schedule {
-  background: #fef0f0;
-  color: #f56c6c;
-}
-
-.taint-effect.effect-prefer-no-schedule {
-  background: #fdf6ec;
-  color: #e6a23c;
-}
-
-.taint-effect.effect-no-execute {
-  background: #f0f9ff;
-  color: #409eff;
-}
-
-/* 污点编辑弹窗 */
-.taint-edit-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border-radius: 8px 8px 0 0;
-  padding: 20px 24px;
-}
-
-.taint-edit-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.taint-edit-content {
-  padding: 8px 0;
-}
-
-.taint-list {
-  max-height: 400px;
-  overflow-y: auto;
-  margin-bottom: 16px;
-}
-
-.taint-edit-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 8px;
-  background: #f8fafc;
-  border-radius: 6px;
-  transition: all 0.3s;
-}
-
-.taint-edit-row:hover {
-  background: #f1f5f9;
-}
-
-.taint-key-input,
-.taint-value-input {
-  flex: 1;
-  min-width: 120px;
-}
-
-.taint-effect-select {
-  width: 140px;
-  flex-shrink: 0;
-}
-
-.taint-separator {
-  color: #909399;
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.empty-taints {
-  padding: 40px;
-  text-align: center;
-  color: #909399;
-  font-size: 14px;
-}
-
-.add-taint-btn {
-  width: 100%;
-}
-
-/* 区块卡片 */
-.section-card {
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  border: 1px solid #e0e0e0;
-  margin-bottom: 20px;
-  overflow: hidden;
-}
-
-.section-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 16px 20px;
-  background: #fff;
-  border-bottom: 1px solid #e0e0e0;
-}
-
-.section-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.section-title .title-icon {
-  font-size: 20px;
-  color: #606266;
-}
-
-.section-title h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  color: #303133;
-}
-
-.search-wrapper {
-  display: flex;
-  align-items: center;
-}
-
-.search-input :deep(.el-input__wrapper) {
-  background-color: #f5f7fa;
-  border-color: #dcdfe6;
-  border-radius: 6px;
-}
-
-.search-input :deep(.el-input__wrapper:hover) {
-  border-color: #c0c4cc;
-}
-
-.search-input :deep(.el-input__wrapper.is-focus) {
-  border-color: #409eff;
-  box-shadow: 0 0 0 2px rgba(64, 158, 255, 0.1);
-}
-
-.search-input :deep(.el-input__inner) {
-  color: #303133;
-}
-
-.search-input :deep(.el-input__inner::placeholder) {
-  color: #a8abb2;
-}
-
-.search-input :deep(.el-input__prefix) {
-  color: #909399;
-}
-
-/* 节点状态信息 */
-.conditions-content {
-  padding: 0;
-}
-
-.conditions-table {
-  width: 100%;
-  font-family: 'Monaco', 'Menlo', monospace;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.conditions-table :deep(.el-table__header) {
-  background: #fafbfc;
-}
-
-.conditions-table :deep(.el-table__header th) {
-  background: #f5f7fa;
-  color: #606266;
-  font-weight: 600;
-  border-bottom: 1px solid #e0e0e0;
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.conditions-table :deep(.el-table__body) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.conditions-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.conditions-table :deep(.el-table__row:hover) {
-  background-color: #f5f7fa;
-}
-
-.conditions-table :deep(.el-table__row td) {
-  border-bottom: 1px solid #f0f0f0;
-  padding: 12px 0;
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.conditions-table :deep(.el-table__cell) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.table-wrapper {
-  padding: 0;
-}
-
-.modern-table {
-  width: 100%;
-  font-family: 'Monaco', 'Menlo', monospace;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.modern-table :deep(.el-table__header) {
-  background: #fafbfc;
-}
-
-.modern-table :deep(.el-table__header th) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.modern-table :deep(.el-table__body) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.modern-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.modern-table :deep(.el-table__row:hover) {
-  background-color: #f8fafc !important;
-}
-
-.modern-table :deep(.el-table__row td) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.modern-table :deep(.el-table__cell) {
-  font-family: 'Monaco', 'Menlo', monospace !important;
-  font-size: 13px !important;
-}
-
-.pod-name-cell {
-  display: flex;
-  align-items: center;
-}
-
-.pod-name {
-  font-weight: 500;
-  color: #303133;
-}
-
-/* 分页 */
-.pagination-wrapper {
-  display: flex;
-  justify-content: flex-end;
-  padding: 16px 20px;
-  background: #fff;
-  border-top: 1px solid #f0f0f0;
-}
-
-.pagination-wrapper :deep(.el-pagination) {
-  display: flex;
-  gap: 8px;
-}
-
-.pagination-wrapper :deep(.el-pagination__total) {
-  color: #606266;
-}
-
-.pagination-wrapper :deep(.el-pagination__sizes) {
-  color: #606266;
-}
-
-.pagination-wrapper :deep(.el-pager li) {
-  background: #fff;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-}
-
-.pagination-wrapper :deep(.el-pager li.is-active) {
-  background: #409eff;
-  border-color: #409eff;
-}
-
-.pagination-wrapper :deep(.el-pager li.is-active .number) {
-  color: #fff;
-}
-
-.pagination-wrapper :deep(.btn-prev),
-.pagination-wrapper :deep(.btn-next) {
-  background: #fff;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-}
-
-.pagination-wrapper :deep(.btn-prev:hover),
-.pagination-wrapper :deep(.btn-next:hover) {
-  border-color: #409eff;
-  color: #409eff;
-}
-
-/* 响应式 */
-@media (max-width: 1400px) {
-  .stats-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .info-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .labels-annotations-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-@media (max-width: 768px) {
-  .stats-grid {
-    grid-template-columns: 1fr;
-  }
-  .info-grid {
-    grid-template-columns: 1fr;
-  }
-  .labels-annotations-grid {
-    grid-template-columns: 1fr;
-  }
+.node-detail-container { display: flex; flex-direction: column; gap: 20px; min-width: 0; color: var(--el-text-color-primary); }
+.loading-status { color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; margin: 8px 0; }
+.stat-skeleton { height: 39px; width: 90px; }
+.overview-placeholder { min-height: 310px; margin-bottom: 24px; }
+.panel { background: var(--el-bg-color); border: 1px solid var(--el-border-color-light); border-radius: 12px; }
+.node-header { padding: 24px; }
+.header-toolbar, .header-actions, .node-identity, .node-title-row { display: flex; align-items: center; gap: 12px; }
+.header-toolbar { justify-content: space-between; flex-wrap: wrap; margin-bottom: 24px; }
+.header-actions { flex-wrap: wrap; gap: 8px; }
+.header-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.node-emblem { display: grid; place-items: center; flex-shrink: 0; width: 52px; height: 52px; border-radius: 12px; background: var(--el-fill-color-light); color: var(--el-color-primary); font-size: 26px; }
+.node-heading { min-width: 0; }
+.node-title-row { flex-wrap: wrap; }
+h1 { font-size: 24px; line-height: 1.4; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 16px; line-height: 1.5; margin: 0; font-weight: 600; }
+.node-meta { margin: 8px 0 0; font-size: 13px; color: var(--el-text-color-regular); overflow-wrap: anywhere; }
+.node-meta span { margin: 0 8px; }
+.stats-grid, .allocation-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.stat-card { min-height: 156px; box-sizing: border-box; padding: 20px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.node-stat-label { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--el-text-color-regular); }
+.stat-card > strong { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stat-card small { font-size: 16px; color: var(--el-text-color-regular); font-weight: 400; }
+.stat-card > span { font-size: 12px; color: var(--el-text-color-regular); }
+.detail-panel { padding: 0 24px 24px; min-width: 0; }
+.detail-tabs :deep(.el-tabs__header) { margin-bottom: 24px; }
+.detail-tabs :deep(.el-tabs__item) { height: 54px; font-size: 15px; }
+.detail-tabs :deep(.el-tabs__content) { overflow: hidden; }
+.info-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; }
+.info-section { padding: 0 0 24px; margin-bottom: 24px; border-bottom: 1px solid var(--el-border-color-lighter); min-width: 0; }
+.info-section h2 { margin-bottom: 16px; }
+dl { margin: 0; }
+dl > div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 16px; padding: 8px 0; font-size: 14px; }
+dt { color: var(--el-text-color-regular); } dd { margin: 0; overflow-wrap: anywhere; }
+.tunnel-addresses { display: flex; flex-direction: column; gap: 8px; }
+.tunnel-address { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.tunnel-address code { font-size: 13px; overflow-wrap: anywhere; }
+.tunnel-address :deep(.el-button) { min-width: 36px; min-height: 36px; padding: 6px; }
+.metadata-list { display: flex; flex-wrap: wrap; gap: 10px; }
+.metadata-item { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; background: var(--el-fill-color-light); border: 1px solid var(--el-border-color-lighter); border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; max-width: 100%; }
+.metadata-item b { font-weight: 500; }
+.section-heading, .table-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+.section-heading p { margin: 6px 0 0; line-height: 1.6; font-size: 13px; color: var(--el-text-color-regular); }
+.allocation-grid { margin-bottom: 28px; }
+.allocation-card { padding: 16px; border-radius: 8px; border: 1px solid var(--el-border-color-light); background: var(--el-fill-color-blank); }
+.allocation-card > span { font-size: 13px; color: var(--el-text-color-regular); }
+.allocation-card > div:not(.allocation-track) { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 12px 0; font-variant-numeric: tabular-nums; }
+.allocation-card strong { font-size: 21px; font-weight: 600; }
+.allocation-card small { display: block; font-size: 12px; line-height: 1.5; color: var(--el-text-color-regular); margin-top: 10px; }
+.allocation-track { height: 5px; background: var(--el-fill-color); border-radius: 3px; overflow: hidden; }
+.allocation-track div { height: 100%; background: var(--el-color-primary); }
+.overcommitted .allocation-track div { background: var(--el-color-warning); }
+.search-input { width: min(320px, 100%); }
+.muted { color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }
+.count { font-size: 13px; font-weight: 400; margin-left: 6px; color: var(--el-text-color-regular); }
+.pod-name { font-weight: 500; overflow-wrap: anywhere; line-height: 1.6; }
+.namespace-name { overflow-wrap: anywhere; }
+.resource-link { display: inline-block; max-width: 100%; color: var(--el-text-color-primary); text-decoration: underline; text-decoration-color: var(--el-color-primary); text-underline-offset: 4px; overflow-wrap: anywhere; line-height: 1.6; padding: 4px 0; }
+.resource-link:hover { background: var(--el-fill-color-light); text-decoration-thickness: 2px; }
+.resource-link:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; border-radius: 3px; }
+.pod-secondary { color: var(--el-text-color-regular); font-size: 12px; line-height: 1.6; margin-top: 4px; }
+.resource-value, .sort-header { display: flex; align-items: center; gap: 6px; min-height: 32px; border: 0; padding: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.sort-header:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; border-radius: 3px; }
+.resource-percent { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.resource-percent { font-size: 12px; color: var(--el-text-color-regular); }
+:deep(.el-table th.el-table__cell) { background: var(--el-fill-color-light); color: var(--el-text-color-regular); font-weight: 500; }
+:deep(.el-table td.el-table__cell) { padding: 12px 0; }
+.pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: flex-end; margin-top: 20px; }
+.page-size { width: 120px; }
+.image-names { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+.image-names code { font-family: var(--el-font-family); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; white-space: normal; }
+.action-target { display: flex; flex-direction: column; gap: 8px; padding: 16px; background: var(--el-fill-color-light); border-radius: 8px; margin-bottom: 20px; }
+.action-target span { font-size: 12px; color: var(--el-text-color-regular); }
+.action-target strong { overflow-wrap: anywhere; }
+.dialog-help { color: var(--el-text-color-regular); line-height: 1.7; }
+.action-error { margin-top: 16px; }
+:deep(.el-tag) { --el-tag-text-color: var(--el-text-color-regular); }
+:deep(.el-button--danger.is-plain), :deep(.el-button--warning.is-plain) { --el-button-text-color: var(--el-text-color-primary); --el-button-hover-text-color: var(--el-text-color-primary); --el-button-hover-bg-color: var(--el-fill-color-light); }
+:deep(.el-alert__title), :deep(.el-alert__description) { color: var(--el-text-color-primary); }
+:deep(.el-dialog__footer .el-button--danger) { --el-button-bg-color: var(--el-text-color-primary); --el-button-border-color: var(--el-text-color-primary); --el-button-text-color: var(--el-bg-color); --el-button-hover-bg-color: var(--el-text-color-regular); --el-button-hover-border-color: var(--el-text-color-regular); --el-button-hover-text-color: var(--el-bg-color); }
+:deep(.el-checkbox) { height: auto; min-height: 36px; margin-top: 12px; align-items: flex-start; }
+:deep(.el-checkbox__label) { white-space: normal; line-height: 1.6; }
+@media (max-width: 1100px) { .stats-grid, .allocation-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) {
+  .node-detail-container { gap: 12px; }
+  .node-header { padding: 16px; }
+  .header-toolbar { gap: 16px; }
+  .header-actions { width: 100%; }
+  .header-actions :deep(.el-button) { min-height: 36px; }
+  .node-emblem { display: none; }
+  h1 { font-size: 20px; }
+  .stat-card { padding: 14px; }
+  .stat-card > strong { font-size: 24px; }
+  .stats-grid, .allocation-grid { gap: 10px; }
+  .detail-panel { padding: 0 12px 16px; }
+  .info-grid { grid-template-columns: 1fr; gap: 0; }
+  .allocation-card { padding: 12px; }
+  .allocation-card strong { font-size: 18px; }
+  .table-toolbar { align-items: stretch; }
+  .search-input { width: 100%; }
+  .resource-link { min-height: 44px; display: inline-flex; align-items: center; box-sizing: border-box; }
+  .tunnel-address :deep(.el-button) { min-width: 44px; min-height: 44px; }
+  .pagination { justify-content: center; }
+  .pagination :deep(.el-pagination) { flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .pagination .page-size { display: none; }
+  .detail-tabs :deep(.el-table__fixed-right) { box-shadow: none; }
 }
 </style>

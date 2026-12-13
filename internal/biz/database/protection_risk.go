@@ -18,6 +18,7 @@ const (
 	DatabaseProtectionIssueRestoreDrillFailed      = "restore_drill_failed"
 	DatabaseProtectionIssueReplicaDelayUnavailable = "replica_delay_unavailable"
 	DatabaseProtectionIssueArchiveLagHigh          = "archive_lag_high"
+	DatabaseProtectionIssueRuntimeMismatch         = "runtime_mismatch"
 )
 
 type DatabaseProtectionRiskListRequest struct {
@@ -140,12 +141,21 @@ func expandProtectionRisks(profile *DatabaseProtectionProfileVO, issueFilter str
 	}
 	risks := make([]*DatabaseProtectionRiskVO, 0, len(profile.RiskMessages))
 	for index, message := range profile.RiskMessages {
+		issueType := protectionIssueTypeForRisk(message, DatabaseProtectionActionVO{})
+		// Replica delay availability is topology information, not evidence that a
+		// backup or PITR chain is less recoverable. Keep recognizing the legacy
+		// issue enum below for old readers, but do not emit new risk rows for it.
+		if issueType == DatabaseProtectionIssueReplicaDelayUnavailable {
+			continue
+		}
 		action := protectionActionForMessage(message, actions)
-		issueType := protectionIssueTypeForRisk(message, action)
 		if issueFilter != "" && issueType != issueFilter {
 			continue
 		}
-		level := firstNonEmpty(action.Level, profile.RiskLevel)
+		if strings.TrimSpace(action.Action) == "" {
+			action = DatabaseProtectionActionVO{Level: protectionDefaultRiskLevelForIssue(issueType), Action: "inspect_profile", Text: "查看保护概览", Blocking: false}
+		}
+		level := firstNonEmpty(action.Level, protectionDefaultRiskLevelForIssue(issueType), profile.RiskLevel)
 		item := &DatabaseProtectionRiskVO{
 			ID:                      fmt.Sprintf("%s:%s:%d", profile.ProfileID, issueType, index),
 			ProfileID:               profile.ProfileID,
@@ -197,15 +207,28 @@ func protectionActionForMessage(message string, actions []DatabaseProtectionActi
 			return action
 		}
 	}
-	for _, action := range actions {
-		if action.Blocking {
-			return action
-		}
-	}
-	if len(actions) > 0 {
-		return actions[0]
-	}
 	return DatabaseProtectionActionVO{}
+}
+
+func protectionDefaultRiskLevelForIssue(issueType string) string {
+	switch issueType {
+	case DatabaseProtectionIssueMissingFullBackup:
+		return DatabaseQueryRiskCritical
+	case DatabaseProtectionIssueIncrementalChainBroken,
+		DatabaseProtectionIssueLogChainGap,
+		DatabaseProtectionIssueRunnerOffline,
+		DatabaseProtectionIssueRunnerToolMissing,
+		DatabaseProtectionIssueStoragePostureFailed:
+		return DatabaseQueryRiskHigh
+	case DatabaseProtectionIssueRestoreDrillMissing,
+		DatabaseProtectionIssueRestoreDrillFailed,
+		DatabaseProtectionIssueReplicaDelayUnavailable,
+		DatabaseProtectionIssueArchiveLagHigh,
+		DatabaseProtectionIssueRuntimeMismatch:
+		return DatabaseQueryRiskMedium
+	default:
+		return DatabaseQueryRiskMedium
+	}
 }
 
 func protectionIssueTypeForRisk(message string, action DatabaseProtectionActionVO) string {
@@ -228,6 +251,8 @@ func protectionIssueTypeForRisk(message string, action DatabaseProtectionActionV
 		return DatabaseProtectionIssueRestoreDrillMissing
 	case "inspect_archive_lag":
 		return DatabaseProtectionIssueArchiveLagHigh
+	case "configure_runtime_profile", "probe_runtime_manifest", "preview_runtime_match":
+		return DatabaseProtectionIssueRuntimeMismatch
 	case "check_barman_server", "sync_barman_catalog":
 		return DatabaseProtectionIssueRunnerToolMissing
 	}
@@ -249,6 +274,8 @@ func protectionIssueTypeForRisk(message string, action DatabaseProtectionActionV
 		return DatabaseProtectionIssueRunnerOffline
 	case strings.Contains(message, "存储"):
 		return DatabaseProtectionIssueStoragePostureFailed
+	case strings.Contains(message, "运行时") || strings.Contains(message, "Runtime") || strings.Contains(message, "extension") || strings.Contains(message, "shared_preload_libraries") || strings.Contains(message, "恢复镜像"):
+		return DatabaseProtectionIssueRuntimeMismatch
 	case strings.Contains(message, "恢复演练") || strings.Contains(message, "proof"):
 		if strings.Contains(message, "失败") {
 			return DatabaseProtectionIssueRestoreDrillFailed
@@ -283,6 +310,8 @@ func ProtectionIssueTypeText(value string) string {
 		return "延迟副本不可用"
 	case DatabaseProtectionIssueArchiveLagHigh:
 		return "归档延迟过高"
+	case DatabaseProtectionIssueRuntimeMismatch:
+		return "恢复运行时不匹配"
 	default:
 		return "保护风险"
 	}

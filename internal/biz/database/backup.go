@@ -308,14 +308,7 @@ func (uc *UseCase) VerifyBackupRecord(ctx context.Context, id uint, operator Que
 		uc.recordBackupVerifyAudit(ctx, instance, record, operator, DatabaseQueryStatusFailed, err.Error())
 		return nil, err
 	}
-	filePath, err := uc.secureBackupFilePath(ctx, record.FilePath)
-	if err != nil {
-		err = fmt.Errorf("备份文件路径无效: %w", err)
-		uc.markBackupRecordVerifyResult(ctx, record, DatabaseBackupVerifyStatusFailed, err.Error())
-		uc.recordBackupVerifyAudit(ctx, instance, record, operator, DatabaseQueryStatusFailed, err.Error())
-		return nil, err
-	}
-	info, err := uc.verifyBackupRecordFile(ctx, record, filePath)
+	info, err := uc.verifyBackupRecordFile(ctx, record, "")
 	if err != nil {
 		uc.markBackupRecordVerifyResult(ctx, record, DatabaseBackupVerifyStatusFailed, err.Error())
 		uc.recordBackupVerifyAudit(ctx, instance, record, operator, DatabaseQueryStatusFailed, err.Error())
@@ -422,7 +415,7 @@ func (uc *UseCase) validateBackupTaskRequest(ctx context.Context, req *DatabaseB
 				}
 				server, err := uc.barmanServerRepo.GetByID(ctx, serverID)
 				if err != nil || server == nil || server.SourceInstanceID != req.InstanceID {
-					return fmt.Errorf("Barman Server 不存在或不属于当前 PostgreSQL 实例")
+					return fmt.Errorf("Barman Server #%d 不存在或不属于当前 PostgreSQL 实例", serverID)
 				}
 			case BackupEnginePgBaseBackup:
 				if normalizeBackupLevel(req.BackupLevel) != DatabaseBackupLevelFull {

@@ -1,28 +1,16 @@
 <template>
   <div class="alert-logs-container">
-    <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Document /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">告警日志</h2>
-          <p class="page-subtitle">查看域名、主机和数据库备份恢复告警的发送历史与状态</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button @click="loadData">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-      </div>
-    </div>
+    <AssetPageHeader title="告警日志" description="查看域名、主机、数据库备份恢复和 Kubernetes 告警的发送历史与状态">
+      <template #icon><el-icon><Document /></el-icon></template>
+      <template #actions>
+        <el-button :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
+      </template>
+    </AssetPageHeader>
 
     <!-- 统计卡片 -->
-    <div class="stats-cards">
+    <div class="monitor-summary">
       <div class="stat-card">
-        <div class="stat-icon stat-icon-primary">
+        <div class="stat-icon stat-icon-primary" aria-hidden="true">
           <el-icon><List /></el-icon>
         </div>
         <div class="stat-content">
@@ -31,7 +19,7 @@
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-icon stat-icon-success">
+        <div class="stat-icon stat-icon-success" aria-hidden="true">
           <el-icon><CircleCheck /></el-icon>
         </div>
         <div class="stat-content">
@@ -40,7 +28,7 @@
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-icon stat-icon-danger">
+        <div class="stat-icon stat-icon-danger" aria-hidden="true">
           <el-icon><CircleClose /></el-icon>
         </div>
         <div class="stat-content">
@@ -49,7 +37,7 @@
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-icon stat-icon-warning">
+        <div class="stat-icon stat-icon-warning" aria-hidden="true">
           <el-icon><Warning /></el-icon>
         </div>
         <div class="stat-content">
@@ -60,13 +48,13 @@
     </div>
 
     <!-- 搜索栏 -->
-    <div class="search-bar">
-      <div class="search-inputs">
+    <div class="asset-filter-bar">
+      <div class="asset-filter-fields">
         <el-input
           v-model="searchForm.keyword"
           placeholder="搜索资源名称/IP/消息..."
           clearable
-          class="search-input"
+          class="asset-filter-search"
           @change="handleSearch"
         >
           <template #prefix>
@@ -78,22 +66,49 @@
           v-model="searchForm.resourceType"
           placeholder="资源类型"
           clearable
-          class="search-input"
+          class="asset-filter-select"
           @change="handleSearch"
         >
           <el-option label="域名监控" value="domain" />
+          <el-option label="可用性监控" value="availability" />
+          <el-option label="网络设备" value="network_device" />
           <el-option label="主机监控" value="host" />
+          <el-option label="应用日志监控" value="application_logs" />
           <el-option label="数据库备份" value="database_backup" />
+          <el-option label="Kubernetes 集群" value="kubernetes_cluster" />
+          <el-option label="Kubernetes 节点" value="kubernetes_node" />
+          <el-option label="Kubernetes 命名空间" value="kubernetes_namespace" />
+          <el-option label="Kubernetes 工作负载" value="kubernetes_workload" />
+          <el-option label="Kubernetes Pod" value="kubernetes_pod" />
         </el-select>
 
         <el-select
           v-model="searchForm.alertType"
           placeholder="告警类型"
           clearable
-          class="search-input"
+          class="asset-filter-select"
           @change="handleSearch"
         >
           <el-option label="域名无法访问" value="domain_down" />
+          <el-option label="服务不可用" value="availability_down" />
+          <el-option label="服务持续不可用" value="availability_repeat" />
+          <el-option label="服务已恢复" value="availability_recovered" />
+          <el-option label="关键接口掉线" value="network_link_down" />
+          <el-option label="关键接口恢复" value="network_link_recovered" />
+          <el-option label="网络设备 CPU 过高" value="network_device_cpu_high" />
+          <el-option label="网络设备内存过高" value="network_device_memory_high" />
+          <el-option label="网络设备温度过高" value="network_device_temp_high" />
+          <el-option label="网络设备重启" value="network_device_reboot" />
+          <el-option label="网络设备硬件异常" value="network_device_hardware_abnormal" />
+          <el-option label="关键接口利用率过高" value="network_port_utilization_high" />
+          <el-option label="关键接口错包丢包" value="network_port_errors_high" />
+          <el-option label="VPN 地址池占用过高" value="network_vpn_pool_high" />
+          <el-option label="网络设备证书临期" value="network_cert_expiring" />
+          <el-option label="防火墙配置未保存" value="network_config_unsaved" />
+          <el-option label="PPPoE 拨号中断" value="network_pppoe_down" />
+          <el-option label="外网 IP 变更" value="network_public_ip_changed" />
+          <el-option label="IPsec 隧道中断" value="network_ipsec_down" />
+          <el-option label="服务证书即将到期" value="availability_certificate" />
           <el-option label="响应时间过高" value="high_response_time" />
           <el-option label="SSL证书即将过期" value="ssl_expiring" />
           <el-option label="SSL证书已过期" value="ssl_expired" />
@@ -108,13 +123,19 @@
           <el-option label="备份链异常" value="database_backup_chain_broken" />
           <el-option label="恢复演练过期" value="database_restore_drill_stale" />
           <el-option label="Runner 不可用" value="database_backup_runner_unavailable" />
+          <el-option label="节点 NotReady" value="kubernetes_node_not_ready" />
+          <el-option label="节点 CPU 过高" value="kubernetes_node_cpu_high" />
+          <el-option label="节点内存过高" value="kubernetes_node_memory_high" />
+          <el-option label="Pod 重启增长" value="kubernetes_pod_restarts_high" />
+          <el-option label="工作负载不可用副本" value="kubernetes_workload_unavailable_replicas" />
+          <el-option label="Prometheus Target Down" value="kubernetes_target_down" />
         </el-select>
 
         <el-select
           v-model="searchForm.status"
           placeholder="发送状态"
           clearable
-          class="search-input"
+          class="asset-filter-select"
           @change="handleSearch"
         >
           <el-option label="成功" value="success" />
@@ -122,29 +143,89 @@
         </el-select>
       </div>
 
-      <div class="search-actions">
-        <el-button class="reset-btn" @click="handleReset">
-          <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
-          重置
+      <div class="asset-filter-actions">
+        <el-button
+          :icon="Filter"
+          :aria-expanded="advancedFiltersOpen"
+          aria-controls="alert-log-advanced-filters"
+          @click="advancedFiltersOpen = !advancedFiltersOpen"
+        >
+          高级筛选<span v-if="advancedFilterCount">（{{ advancedFilterCount }}）</span>
         </el-button>
+        <el-button :icon="RefreshLeft" @click="handleReset">重置</el-button>
+      </div>
+      <div
+        v-show="advancedFiltersOpen"
+        id="alert-log-advanced-filters"
+        class="asset-filter-fields alert-log-advanced-filters"
+        role="group"
+        aria-label="Kubernetes 告警筛选"
+      >
+        <el-select
+          v-model="searchForm.clusterId"
+          placeholder="K8s 集群"
+          aria-label="K8s 集群"
+          clearable
+          class="asset-filter-select"
+          @change="handleSearch"
+        >
+          <el-option
+            v-for="cluster in clusters"
+            :key="cluster.id"
+            :label="cluster.alias || cluster.name || `#${cluster.id}`"
+            :value="String(cluster.id)"
+          />
+        </el-select>
+
+        <el-input
+          v-model="searchForm.namespace"
+          placeholder="命名空间"
+          aria-label="命名空间"
+          clearable
+          class="asset-filter-select"
+          @change="handleSearch"
+        />
+
+        <el-select
+          v-model="searchForm.kind"
+          placeholder="工作负载类型"
+          aria-label="工作负载类型"
+          clearable
+          class="asset-filter-select"
+          @change="handleSearch"
+        >
+          <el-option label="Deployment" value="Deployment" />
+          <el-option label="StatefulSet" value="StatefulSet" />
+          <el-option label="DaemonSet" value="DaemonSet" />
+        </el-select>
+
+        <el-input
+          v-model="searchForm.kubernetesResourceName"
+          placeholder="K8s 资源名"
+          aria-label="K8s 资源名"
+          clearable
+          class="asset-filter-select"
+          @change="handleSearch"
+        />
       </div>
     </div>
 
     <!-- 表格容器 -->
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         :data="tableData"
         v-loading="loading"
-        class="modern-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table"
       >
+
         <el-table-column label="资源" min-width="220">
           <template #default="{ row }">
             <div class="resource-cell">
               <div class="resource-name">{{ getResourceName(row) }}</div>
               <div class="resource-meta">
                 <span>{{ getResourceTypeName(row.resourceType) }}</span>
-                <span v-if="getResourceTarget(row)">· {{ getResourceTarget(row) }}</span>
+                <span v-if="getKubernetesTargetSummary(row)">· {{ getKubernetesTargetSummary(row) }}</span>
+                <span v-else-if="getResourceTarget(row)">· {{ getResourceTarget(row) }}</span>
               </div>
             </div>
           </template>
@@ -189,9 +270,9 @@
 
         <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
-            <div class="action-buttons">
+            <div class="asset-row-actions">
               <el-tooltip content="查看详情" placement="top">
-                <el-button link class="action-btn action-view" @click="handleView(row)">
+                <el-button link class="monitor-icon-action" aria-label="查看详情" @click="handleView(row)">
                   <el-icon><View /></el-icon>
                 </el-button>
               </el-tooltip>
@@ -201,7 +282,7 @@
       </el-table>
 
       <!-- 分页 -->
-      <div class="pagination-container">
+      <div class="asset-table-footer">
         <el-pagination
           v-model:current-page="pagination.page"
           v-model:page-size="pagination.pageSize"
@@ -218,10 +299,14 @@
     <el-dialog
       v-model="detailDialogVisible"
       title="告警日志详情"
-      width="700px"
+      width="900px"
       class="detail-dialog"
     >
       <div v-if="currentLog" class="detail-content">
+        <div class="detail-toolbar">
+
+        </div>
+
         <div class="detail-info">
           <div class="info-item">
             <span class="info-label">{{ getResourceTypeName(currentLog.resourceType) }}:</span>
@@ -229,7 +314,11 @@
           </div>
           <div class="info-item">
             <span class="info-label">目标:</span>
-            <span class="info-value">{{ getResourceTarget(currentLog) }}</span>
+            <span class="info-value">{{ getResourceTarget(currentLog) || '-' }}</span>
+          </div>
+          <div v-if="isKubernetesResource(currentLog.resourceType)" class="info-item">
+            <span class="info-label">K8s定位:</span>
+            <span class="info-value">{{ getKubernetesTargetSummary(currentLog) || getResourceTarget(currentLog) || '-' }}</span>
           </div>
           <div class="info-item">
             <span class="info-label">告警类型:</span>
@@ -270,6 +359,8 @@
           <h4 class="section-title">错误信息</h4>
           <div class="error-content">{{ currentLog.errorMsg }}</div>
         </div>
+        <router-link v-if="currentLog.resourceType === 'network_device' && currentLog.detailPath?.startsWith('/monitor/network-devices?')"
+          :to="currentLog.detailPath">查看接口趋势</router-link>
 
         <div class="detail-info">
           <div class="info-item">
@@ -281,17 +372,21 @@
             <span class="info-value">{{ formatDateTime(currentLog.createdAt) }}</span>
           </div>
         </div>
+
       </div>
     </el-dialog>
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import AssetPageHeader from '@/views/asset/components/AssetPageHeader.vue'
+import { computed, ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   Refresh,
   Search,
+  Filter,
   RefreshLeft,
   View,
   Document,
@@ -305,17 +400,28 @@ import {
   getAlertStats,
   type AlertLog
 } from '@/api/alert-config'
+import { getClusterList, type Cluster } from '@/api/kubernetes'
 
 const loading = ref(false)
 const detailDialogVisible = ref(false)
+const clusters = ref<Cluster[]>([])
 
 // 搜索表单
 const searchForm = reactive({
   keyword: '',
   resourceType: '',
   alertType: '',
-  status: ''
+  status: '',
+  clusterId: '',
+  namespace: '',
+  kind: '',
+  kubernetesResourceName: ''
 })
+
+const advancedFiltersOpen = ref(false)
+const advancedFilterCount = computed(() => [
+  searchForm.clusterId, searchForm.namespace, searchForm.kind, searchForm.kubernetesResourceName
+].filter(Boolean).length)
 
 // 统计数据
 const stats = ref({
@@ -363,7 +469,28 @@ const getAlertTypeColor = (type: string) => {
     database_backup_runner_unavailable: 'danger',
     database_backup_runner_tool_failed: 'warning',
     database_backup_storage_failed: 'warning',
-    database_backup_alert_test: 'success'
+    database_backup_alert_test: 'success',
+    network_link_down: 'danger',
+    network_link_recovered: 'success',
+    network_device_cpu_high: 'warning',
+    network_device_memory_high: 'warning',
+    network_device_temp_high: 'warning',
+    network_device_reboot: 'danger',
+    network_device_hardware_abnormal: 'danger',
+    network_port_utilization_high: 'warning',
+    network_port_errors_high: 'warning',
+    network_vpn_pool_high: 'warning',
+    network_cert_expiring: 'warning',
+    network_config_unsaved: 'warning',
+    network_pppoe_down: 'danger',
+    network_public_ip_changed: 'info',
+    network_ipsec_down: 'danger',
+    kubernetes_node_not_ready: 'danger',
+    kubernetes_node_cpu_high: 'warning',
+    kubernetes_node_memory_high: 'warning',
+    kubernetes_pod_restarts_high: 'warning',
+    kubernetes_workload_unavailable_replicas: 'danger',
+    kubernetes_target_down: 'danger'
   }
   return colorMap[type] || ''
 }
@@ -372,6 +499,28 @@ const getAlertTypeColor = (type: string) => {
 const getAlertTypeName = (type: string) => {
   const nameMap: Record<string, string> = {
     domain_down: '域名无法访问',
+    application_log_firing: '日志规则告警',
+    application_log_repeat: '日志规则持续告警',
+    application_log_recovered: '日志规则已恢复',
+    availability_down: '服务不可用',
+    availability_repeat: '服务持续不可用',
+    availability_recovered: '服务已恢复',
+    network_link_down: '关键接口掉线',
+    network_link_recovered: '关键接口恢复',
+    network_device_cpu_high: '网络设备 CPU 过高',
+    network_device_memory_high: '网络设备内存过高',
+    network_device_temp_high: '网络设备温度过高',
+    network_device_reboot: '网络设备重启',
+    network_device_hardware_abnormal: '网络设备硬件异常',
+    network_port_utilization_high: '关键接口利用率过高',
+    network_port_errors_high: '关键接口错包丢包',
+    network_vpn_pool_high: 'VPN 地址池占用过高',
+    network_cert_expiring: '网络设备证书临期',
+    network_config_unsaved: '防火墙配置未保存',
+    network_pppoe_down: 'PPPoE 拨号中断',
+    network_public_ip_changed: '外网 IP 变更',
+    network_ipsec_down: 'IPsec 隧道中断',
+    availability_certificate: '服务证书即将到期',
     high_response_time: '响应时间过高',
     ssl_expiring: 'SSL即将过期',
     ssl_expired: 'SSL已过期',
@@ -393,7 +542,13 @@ const getAlertTypeName = (type: string) => {
     database_backup_runner_unavailable: 'Runner 不可用',
     database_backup_runner_tool_failed: 'Runner 工具异常',
     database_backup_storage_failed: '存储姿态异常',
-    database_backup_alert_test: '告警通道测试'
+    database_backup_alert_test: '告警通道测试',
+    kubernetes_node_not_ready: '节点 NotReady',
+    kubernetes_node_cpu_high: '节点 CPU 过高',
+    kubernetes_node_memory_high: '节点内存过高',
+    kubernetes_pod_restarts_high: 'Pod 重启增长',
+    kubernetes_workload_unavailable_replicas: '工作负载不可用副本',
+    kubernetes_target_down: 'Prometheus Target Down'
   }
   return nameMap[type] || type
 }
@@ -401,6 +556,9 @@ const getAlertTypeName = (type: string) => {
 const getMetricName = (metric?: string) => {
   const nameMap: Record<string, string> = {
     availability: '可用性',
+    interface_link: '接口链路',
+    network_device_health: '网络设备健康与容量',
+    application_logs: '应用日志',
     response_time: '响应时间',
     ssl: 'SSL',
     cpu_usage: 'CPU使用率',
@@ -416,7 +574,11 @@ const getMetricName = (metric?: string) => {
     storage_posture: '存储姿态',
     log_archive_status: '日志归档状态',
     backup_alert_test: '告警通道测试',
-    backup_risk: '备份链路风险'
+    backup_risk: '备份链路风险',
+    node_ready: '节点 Ready',
+    restart_count: '重启次数',
+    unavailable_replicas: '不可用副本',
+    target_up: 'Target Down 数量'
   }
   if (!metric) return '-'
   return nameMap[metric] || metric
@@ -437,10 +599,22 @@ const getChannelTypeName = (type: string) => {
 const getResourceTypeName = (type?: string) => {
   const nameMap: Record<string, string> = {
     domain: '域名',
+    availability: '可用性监控',
+    network_device: '网络设备',
+    application_logs: '应用日志监控',
     host: '主机',
-    database_backup: '数据库备份'
+    database_backup: '数据库备份',
+    kubernetes_cluster: 'Kubernetes 集群',
+    kubernetes_node: 'Kubernetes 节点',
+    kubernetes_namespace: 'Kubernetes 命名空间',
+    kubernetes_workload: 'Kubernetes 工作负载',
+    kubernetes_pod: 'Kubernetes Pod'
   }
   return nameMap[type || ''] || type || '-'
+}
+
+const isKubernetesResource = (type?: string) => {
+  return Boolean(type && type.startsWith('kubernetes_'))
 }
 
 // 格式化时间
@@ -454,7 +628,41 @@ const getResourceName = (row: AlertLog) => {
 }
 
 const getResourceTarget = (row: AlertLog) => {
-  return row.resourceTarget || row.domain || '-'
+  return row.resourceTarget || row.domain || ''
+}
+
+const getClusterName = (clusterId: string) => {
+  const id = Number(clusterId)
+  const cluster = clusters.value.find(item => item.id === id)
+  return cluster?.alias || cluster?.name || `#${clusterId}`
+}
+
+const getKubernetesTargetSummary = (row: AlertLog) => {
+  if (!isKubernetesResource(row.resourceType)) return ''
+  const target = row.resourceTarget || row.domain || ''
+  const parts = target.split('/').filter(Boolean)
+  if (parts[0] !== 'cluster' || !parts[1]) return target
+  const clusterLabel = `集群 ${getClusterName(parts[1])}`
+
+  if (parts[2] === 'namespace') {
+    const namespace = parts[3]
+    const resourceKind = parts[4]
+    if (resourceKind === 'workload') {
+      return `${clusterLabel} / ${namespace} / ${parts[5] || 'Workload'} ${parts[6] || row.resourceName || ''}`.trim()
+    }
+    if (resourceKind === 'pod') {
+      return `${clusterLabel} / ${namespace} / Pod ${parts[5] || row.resourceName || ''}`.trim()
+    }
+    return `${clusterLabel} / ${namespace} / ${row.resourceName || '-'}`
+  }
+
+  if (parts[2] === 'node') {
+    return `${clusterLabel} / Node ${parts[3] || row.resourceName || ''}`.trim()
+  }
+  if (parts[2] === 'prometheus') {
+    return `${clusterLabel} / Prometheus Targets`
+  }
+  return target
 }
 
 const formatMetricValue = (metric: string | undefined, value: number | undefined) => {
@@ -462,7 +670,27 @@ const formatMetricValue = (metric: string | undefined, value: number | undefined
   if (metric === 'agent_offline') {
     return `${Number(value).toFixed(0)} 秒`
   }
+  if (metric === 'node_ready') {
+    return Number(value) >= 1 ? 'Ready' : 'NotReady'
+  }
+  if (metric === 'target_up') {
+    return `${Number(value).toFixed(0)} 个 Down`
+  }
+  if (metric === 'restart_count') {
+    return `${Number(value).toFixed(0)} 次`
+  }
+  if (metric === 'unavailable_replicas') {
+    return `${Number(value).toFixed(0)} 个`
+  }
   return `${Number(value).toFixed(2)}%`
+}
+
+const loadClusters = async () => {
+  try {
+    clusters.value = await getClusterList()
+  } catch (error: any) {
+    clusters.value = []
+  }
 }
 
 // 加载数据
@@ -475,8 +703,15 @@ const loadData = async () => {
     }
     if (searchForm.keyword) params.keyword = searchForm.keyword
     if (searchForm.resourceType) params.resourceType = searchForm.resourceType
+    if (!searchForm.resourceType && (searchForm.clusterId || searchForm.namespace || searchForm.kind || searchForm.kubernetesResourceName)) {
+      params.resourceCategory = 'kubernetes'
+    }
     if (searchForm.alertType) params.alertType = searchForm.alertType
     if (searchForm.status) params.status = searchForm.status
+    if (searchForm.clusterId) params.clusterId = searchForm.clusterId
+    if (searchForm.namespace) params.namespace = searchForm.namespace
+    if (searchForm.kind) params.kind = searchForm.kind
+    if (searchForm.kubernetesResourceName) params.kubernetesResourceName = searchForm.kubernetesResourceName
 
     const result = await getAlertLogs(params)
     tableData.value = result?.list || []
@@ -510,6 +745,10 @@ const handleReset = () => {
   searchForm.resourceType = ''
   searchForm.alertType = ''
   searchForm.status = ''
+  searchForm.clusterId = ''
+  searchForm.namespace = ''
+  searchForm.kind = ''
+  searchForm.kubernetesResourceName = ''
   pagination.page = 1
   loadData()
 }
@@ -534,223 +773,17 @@ const handleView = (row: AlertLog) => {
 }
 
 onMounted(() => {
+  loadClusters()
   loadData()
   loadStats()
 })
 </script>
 
 <style scoped>
-.alert-logs-container {
-  padding: 0;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 统计卡片 */
-.stats-cards {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.stat-card {
-  background: #fff;
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.stat-icon {
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 24px;
-  flex-shrink: 0;
-}
-
-.stat-icon-primary {
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
-}
-
-.stat-icon-success {
-  background: linear-gradient(135deg, #4caf50 0%, #45a049 100%);
-  color: #fff;
-}
-
-.stat-icon-danger {
-  background: linear-gradient(135deg, #f56c6c 0%, #f4534a 100%);
-  color: #fff;
-}
-
-.stat-icon-warning {
-  background: linear-gradient(135deg, #e6a23c 0%, #d9972c 100%);
-  color: #fff;
-}
-
-.stat-content {
-  flex: 1;
-}
-
-.stat-label {
-  font-size: 14px;
-  color: #909399;
-  margin-bottom: 4px;
-}
-
-.stat-value {
-  font-size: 28px;
-  font-weight: 600;
-  color: #303133;
-}
-
-/* 搜索栏 */
-.search-bar {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 12px;
-  flex: 1;
-}
-
-.search-input {
-  width: 280px;
-}
-
-.search-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.reset-btn {
-  background: #f5f7fa;
-  border-color: #dcdfe6;
-  color: #606266;
-}
-
-.reset-btn:hover {
-  background: #e6e8eb;
-  border-color: #c0c4cc;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.pagination-container {
-  padding: 16px;
-  display: flex;
-  justify-content: flex-end;
-  border-top: 1px solid #f0f0f0;
-}
-
-/* 操作按钮 */
-.action-buttons {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
-}
-
-.action-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.2s ease;
-}
-
-.action-btn :deep(.el-icon) {
-  font-size: 16px;
-}
-
-.action-btn:hover {
-  transform: scale(1.1);
-}
-
-.action-view:hover {
-  background-color: #e8f4ff;
-  color: #409eff;
+.alert-log-advanced-filters {
+  flex-basis: 100%;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 
 .resource-cell {
@@ -789,6 +822,13 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+.detail-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
 }
 
 .detail-info {

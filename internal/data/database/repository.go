@@ -24,6 +24,10 @@ func (r *instanceRepo) Update(ctx context.Context, item *dbbiz.DatabaseInstance)
 	return r.db.WithContext(ctx).Save(item).Error
 }
 
+func (r *instanceRepo) UpdateSyncSummary(ctx context.Context, item *dbbiz.DatabaseInstance) error {
+	return r.db.WithContext(ctx).Model(&dbbiz.DatabaseInstance{}).Where("id = ?", item.ID).Updates(map[string]any{"version": item.Version, "version_detail": item.VersionDetail, "last_sync_at": item.LastSyncAt}).Error
+}
+
 func (r *instanceRepo) Delete(ctx context.Context, id uint) error {
 	return r.db.WithContext(ctx).Delete(&dbbiz.DatabaseInstance{}, id).Error
 }
@@ -104,7 +108,7 @@ func NewSchemaRepo(db *gorm.DB) dbbiz.SchemaRepo {
 
 func (r *schemaRepo) ListByInstanceID(ctx context.Context, instanceID uint) ([]*dbbiz.DatabaseSchema, error) {
 	var items []*dbbiz.DatabaseSchema
-	if err := r.db.WithContext(ctx).Where("instance_id = ?", instanceID).Order("schema_name ASC").Find(&items).Error; err != nil {
+	if err := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Order("schema_name ASC").Find(&items).Error; err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -120,7 +124,7 @@ func NewTableRepo(db *gorm.DB) dbbiz.TableRepo {
 
 func (r *tableRepo) List(ctx context.Context, instanceID uint, schemaName string) ([]*dbbiz.DatabaseTable, error) {
 	var items []*dbbiz.DatabaseTable
-	query := r.db.WithContext(ctx).Where("instance_id = ?", instanceID)
+	query := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID)
 	if strings.TrimSpace(schemaName) != "" {
 		query = query.Where("schema_name = ?", strings.TrimSpace(schemaName))
 	}
@@ -132,7 +136,7 @@ func (r *tableRepo) List(ctx context.Context, instanceID uint, schemaName string
 
 func (r *tableRepo) Get(ctx context.Context, instanceID uint, schemaName, tableName string) (*dbbiz.DatabaseTable, error) {
 	var item dbbiz.DatabaseTable
-	query := r.db.WithContext(ctx).Where("instance_id = ? AND table_name = ?", instanceID, strings.TrimSpace(tableName))
+	query := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ? AND table_name = ?", instanceID, strings.TrimSpace(tableName))
 	if strings.TrimSpace(schemaName) != "" {
 		query = query.Where("schema_name = ?", strings.TrimSpace(schemaName))
 	}
@@ -152,7 +156,7 @@ func NewColumnRepo(db *gorm.DB) dbbiz.ColumnRepo {
 
 func (r *columnRepo) List(ctx context.Context, instanceID uint, schemaName, tableName string) ([]*dbbiz.DatabaseColumn, error) {
 	var items []*dbbiz.DatabaseColumn
-	query := r.db.WithContext(ctx).Where("instance_id = ?", instanceID)
+	query := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID)
 	if strings.TrimSpace(schemaName) != "" {
 		query = query.Where("schema_name = ?", strings.TrimSpace(schemaName))
 	}
@@ -175,7 +179,7 @@ func NewIndexRepo(db *gorm.DB) dbbiz.IndexRepo {
 
 func (r *indexRepo) List(ctx context.Context, instanceID uint, schemaName, tableName string) ([]*dbbiz.DatabaseIndex, error) {
 	var items []*dbbiz.DatabaseIndex
-	query := r.db.WithContext(ctx).Where("instance_id = ?", instanceID)
+	query := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID)
 	if strings.TrimSpace(schemaName) != "" {
 		query = query.Where("schema_name = ?", strings.TrimSpace(schemaName))
 	}
@@ -207,7 +211,7 @@ func (r *tableRelationRepo) List(ctx context.Context, req *dbbiz.DatabaseTableRe
 	direction := strings.TrimSpace(req.Direction)
 	source := strings.TrimSpace(req.Source)
 
-	query := r.db.WithContext(ctx).Where("instance_id = ?", req.InstanceID)
+	query := r.db.WithContext(ctx).Scopes(databaseMetadataScope(ctx, req.InstanceID)).Where("instance_id = ?", req.InstanceID)
 	if tableName != "" {
 		switch direction {
 		case "outgoing":
@@ -257,19 +261,22 @@ func NewMetadataRepo(db *gorm.DB) dbbiz.MetadataRepo {
 
 func (r *metadataRepo) ReplaceAll(ctx context.Context, instanceID uint, schemas []*dbbiz.DatabaseSchema, tables []*dbbiz.DatabaseTable, columns []*dbbiz.DatabaseColumn, indexes []*dbbiz.DatabaseIndex, relations []*dbbiz.DatabaseTableRelation) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseTableRelation{}).Error; err != nil {
+		if err := checkMetadataLease(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseIndex{}).Error; err != nil {
+		if err := tx.Unscoped().Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseTableRelation{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseColumn{}).Error; err != nil {
+		if err := tx.Unscoped().Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseIndex{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseTable{}).Error; err != nil {
+		if err := tx.Unscoped().Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseColumn{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseSchema{}).Error; err != nil {
+		if err := tx.Unscoped().Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseTable{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Scopes(databaseMetadataScope(ctx, instanceID)).Where("instance_id = ?", instanceID).Delete(&dbbiz.DatabaseSchema{}).Error; err != nil {
 			return err
 		}
 
@@ -298,6 +305,15 @@ func (r *metadataRepo) ReplaceAll(ctx context.Context, instanceID uint, schemas 
 				return err
 			}
 		}
+		target := dbbiz.DatabaseTargetFromContext(ctx)
+		if target.DatabaseName != "" && target.DatabaseName == target.InitialDatabase {
+			for _, model := range databaseMetadataModels() {
+				if err := tx.Unscoped().Where("instance_id = ? AND database_name = ''", instanceID).Delete(model).Error; err != nil {
+					return err
+				}
+			}
+		}
+
 		return nil
 	})
 }
@@ -401,9 +417,12 @@ func (r *queryAuditRepo) List(ctx context.Context, req *dbbiz.DatabaseQueryAudit
 		items []*dbbiz.DatabaseQueryAudit
 		total int64
 	)
-	query := r.db.WithContext(ctx).Model(&dbbiz.DatabaseQueryAudit{})
+	query := r.db.WithContext(ctx).Model(&dbbiz.DatabaseQueryAudit{}).Scopes(AuditDatabaseScope(ctx))
 	if req != nil {
 		query = applyAllowedInstanceFilter(query, "instance_id", req.RestrictToAllowed, req.AllowedInstanceIDs)
+		if req.DatabaseName != "" {
+			query = query.Where("database_name = ?", req.DatabaseName)
+		}
 		if req.InstanceID > 0 {
 			query = query.Where("instance_id = ?", req.InstanceID)
 		}
@@ -434,7 +453,7 @@ func (r *queryAuditRepo) List(ctx context.Context, req *dbbiz.DatabaseQueryAudit
 		}
 		if kw := strings.TrimSpace(req.Keyword); kw != "" {
 			like := "%" + kw + "%"
-			query = query.Where("operator_name LIKE ? OR sql_text LIKE ? OR schema_name LIKE ? OR client_ip LIKE ?", like, like, like, like)
+			query = query.Where("operator_name LIKE ? OR sql_fingerprint LIKE ? OR schema_name LIKE ? OR client_ip LIKE ?", like, like, like, like)
 		}
 	}
 	if err := query.Count(&total).Error; err != nil {
@@ -462,11 +481,14 @@ func (r *queryAuditRepo) ListHistory(ctx context.Context, operatorID uint, req *
 	var items []*dbbiz.DatabaseQueryAudit
 
 	query := r.db.WithContext(ctx).
-		Model(&dbbiz.DatabaseQueryAudit{}).
+		Model(&dbbiz.DatabaseQueryAudit{}).Scopes(AuditDatabaseScope(ctx)).
 		Where("operator_id = ?", operatorID).
 		Where("(audit_action IN ? OR audit_action = '' OR audit_action IS NULL)", []string{dbbiz.DatabaseAuditActionQuery, dbbiz.DatabaseAuditActionExplain})
 	if req != nil {
 		query = applyAllowedInstanceFilter(query, "instance_id", req.RestrictToAllowed, req.AllowedInstanceIDs)
+		if req.DatabaseName != "" {
+			query = query.Where("database_name = ?", req.DatabaseName)
+		}
 		if req.InstanceID > 0 {
 			query = query.Where("instance_id = ?", req.InstanceID)
 		}

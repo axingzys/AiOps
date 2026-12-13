@@ -1,0 +1,15 @@
+services:
+  backend:
+    image: ${OPSHUB_DEV_BACKEND_IMAGE:?Run scripts/deploy-dev.sh}
+    environment:
+      OPSHUB_DESKTOP_SITE_RELAY_HOST: backend
+    labels:
+      org.opshub.deployment.branch: dev
+      org.opshub.deployment.revision: ${OPSHUB_DEV_REVISION:?Run scripts/deploy-dev.sh}
+  frontend:
+    image: ${OPSHUB_DEV_FRONTEND_IMAGE:?Run scripts/deploy-dev.sh}
+    labels:
+      org.opshub.deployment.branch: dev
+      org.opshub.deployment.revision: ${OPSHUB_DEV_REVISION:?Run scripts/deploy-dev.sh}
+    volumes:
+      - ${OPSHUB_DEV_SOURCE_DIR:?Run scripts/deploy-dev.sh}/nginx.conf:/etc/nginx/conf.d/default.conf:ro

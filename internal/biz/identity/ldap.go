@@ -308,13 +308,13 @@ func (uc *LDAPUseCase) runSync(ctx context.Context, job *LDAPSyncJob, source *Id
 		existingUser, _ := uc.userRepo.GetByUsername(ctx, ldapUser.Username)
 		if existingUser != nil {
 			// 更新用户信息
-			existingUser.Email = ldapUser.Email
-			existingUser.RealName = ldapUser.RealName
-			existingUser.Phone = ldapUser.Phone
+			changes := rbac.UserUpdate{UserProfileUpdate: rbac.UserProfileUpdate{
+				Email: &ldapUser.Email, RealName: &ldapUser.RealName, Phone: &ldapUser.Phone,
+			}}
 			if ldapUser.Avatar != "" {
-				existingUser.Avatar = ldapUser.Avatar
+				changes.Avatar = &ldapUser.Avatar
 			}
-			if err := uc.userRepo.Update(ctx, existingUser); err != nil {
+			if err := uc.userRepo.Update(ctx, existingUser.ID, changes); err != nil {
 				job.FailedUsers++
 				continue
 			}

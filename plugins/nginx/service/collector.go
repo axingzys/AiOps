@@ -23,12 +23,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/ydcloud-dy/opshub/pkg/logpolicy"
 	"github.com/ydcloud-dy/opshub/plugins/nginx/model"
 	"github.com/ydcloud-dy/opshub/plugins/nginx/repository"
 )
@@ -193,14 +195,17 @@ func (s *CollectorService) processAndStoreLogs(source *model.NginxSource, entrie
 		return 0, nil
 	}
 
-	// 同时存储到旧表和新表
+	// Build request context in memory; only facts are persisted.
 	var accessLogs []model.NginxAccessLog
 	var factLogs []model.NginxFactAccessLog
 
 	uaParser := s.parser.GetUAParser()
 
 	for _, entry := range entries {
-		// 存储到旧表 (兼容)
+		if logpolicy.RoutineTransport(entry.Method, entry.URI, entry.Status) || (source.ExcludeAgentLogSuccess && logpolicy.RoutineRead(entry.Method, entry.URI, entry.Status)) {
+			continue
+		}
+		// Request context feeds aggregation, not a second storage write.
 		accessLog := model.NginxAccessLog{
 			SourceID:      source.ID,
 			Timestamp:     entry.Timestamp,
@@ -254,9 +259,11 @@ func (s *CollectorService) processAndStoreLogs(source *model.NginxSource, entrie
 		}
 
 		// UserAgent 维度
+		entryIsBot := false
 		if entry.HTTPUserAgent != "" {
 			uaHash := HashString(entry.HTTPUserAgent)
 			uaInfo := uaParser.Parse(entry.HTTPUserAgent)
+			entryIsBot = uaInfo.IsBot
 			uaID, _ = s.repo.GetOrCreateDimUserAgent(
 				uaHash,
 				entry.HTTPUserAgent,
@@ -270,37 +277,49 @@ func (s *CollectorService) processAndStoreLogs(source *model.NginxSource, entrie
 		}
 
 		// 存储到新表
+		isPV := IsPVRequest(entry.URI, entry.Status)
+		requestType := "page"
+		uriLower := strings.ToLower(strings.TrimSpace(entry.URI))
+		switch {
+		case strings.TrimSpace(entry.URI) == "" && entry.Status >= 400:
+			requestType = "bad_request"
+		case strings.HasPrefix(uriLower, "/api") || strings.Contains(uriLower, "/api/"):
+			requestType = "api"
+		case !isPV:
+			requestType = "other"
+		}
 		factLog := model.NginxFactAccessLog{
-			SourceID:      source.ID,
-			Timestamp:     entry.Timestamp,
-			IPID:          ipID,
-			URLID:         urlID,
-			RefererID:     refererID,
-			UAID:          uaID,
-			Method:        entry.Method,
-			Protocol:      entry.Protocol,
-			Status:        entry.Status,
-			BodyBytesSent: entry.BodyBytesSent,
-			RequestTime:   entry.RequestTime,
-			UpstreamTime:  entry.UpstreamTime,
-			IngressName:   entry.IngressName,
-			ServiceName:   entry.ServiceName,
-			PodName:       entry.PodName,
-			IsPV:          IsPVRequest(entry.URI, entry.Status),
-			CreatedAt:     time.Now(),
+			SourceID:   source.ID,
+			RemoteUser: entry.RemoteUser, Request: accessLog.Request,
+			Timestamp:              entry.Timestamp,
+			IPID:                   ipID,
+			URLID:                  urlID,
+			RefererID:              refererID,
+			UAID:                   uaID,
+			Method:                 entry.Method,
+			Protocol:               entry.Protocol,
+			Status:                 entry.Status,
+			BodyBytesSent:          entry.BodyBytesSent,
+			RequestTime:            entry.RequestTime,
+			UpstreamTime:           entry.UpstreamTime,
+			IngressName:            entry.IngressName,
+			ServiceName:            entry.ServiceName,
+			PodName:                entry.PodName,
+			IsPV:                   isPV,
+			RequestType:            requestType,
+			IsBot:                  entryIsBot,
+			IncludeInPV:            isPV && !entryIsBot,
+			IncludeInSession:       isPV && !entryIsBot,
+			IncludeInSecurityStats: requestType == "bad_request" || entry.Status >= 400,
+			IncludeInErrorStats:    entry.Status >= 400,
+			CreatedAt:              time.Now(),
 		}
 		factLogs = append(factLogs, factLog)
 	}
 
-	// 批量插入旧表
-	if err := s.repo.BatchCreateAccessLogs(accessLogs); err != nil {
-		return 0, fmt.Errorf("保存访问日志失败: %w", err)
-	}
-
-	// 批量插入新表
+	// Facts are the only new write target. Do not report success if they fail.
 	if err := s.repo.BatchCreateFactAccessLogs(factLogs); err != nil {
-		// 新表插入失败不阻断流程
-		fmt.Printf("保存事实表日志失败: %v\n", err)
+		return 0, fmt.Errorf("保存事实日志失败: %w", err)
 	}
 
 	// 更新聚合统计

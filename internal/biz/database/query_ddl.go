@@ -13,8 +13,9 @@ func (uc *UseCase) ValidateDDLQuery(ctx context.Context, instanceID uint, req *D
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 
-	item, err := uc.instanceRepo.GetByID(ctx, instanceID)
+	item, err := uc.getQueryTargetInstance(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
@@ -22,7 +23,7 @@ func (uc *UseCase) ValidateDDLQuery(ctx context.Context, instanceID uint, req *D
 		return nil, fmt.Errorf("数据库实例已禁用")
 	}
 
-	policy, err := uc.resolveWritePolicy(ctx)
+	policy, err := uc.GetWritePolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -31,6 +32,7 @@ func (uc *UseCase) ValidateDDLQuery(ctx context.Context, instanceID uint, req *D
 	result := AnalyzeDDLSQLByDB(item.DBType, req.SQLText, policy)
 	return &DatabaseDDLValidateVO{
 		InstanceID:      item.ID,
+		DatabaseName:    item.ConnectionDatabase,
 		InstanceName:    item.Name,
 		DBType:          item.DBType,
 		DBTypeText:      DBTypeText(item.DBType),
@@ -50,13 +52,14 @@ func (uc *UseCase) ExecuteDDLQuery(ctx context.Context, instanceID uint, req *Da
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	policy, err := uc.resolveWritePolicy(ctx)
+	policy, err := uc.GetWritePolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +96,7 @@ func (uc *UseCase) ExecuteDDLQuery(ctx context.Context, instanceID uint, req *Da
 
 	audit := &DatabaseQueryAudit{
 		InstanceID:      item.ID,
+		DatabaseName:    item.ConnectionDatabase,
 		SchemaName:      schemaName,
 		OperatorID:      operator.ID,
 		OperatorName:    trimText(operator.Username, 100),
@@ -133,6 +137,7 @@ func (uc *UseCase) ExecuteDDLQuery(ctx context.Context, instanceID uint, req *Da
 		AuditID:           audit.ID,
 		AuditAction:       DatabaseAuditActionDDLExecute,
 		InstanceID:        item.ID,
+		DatabaseName:      item.ConnectionDatabase,
 		InstanceName:      item.Name,
 		DBType:            item.DBType,
 		DBTypeText:        DBTypeText(item.DBType),
@@ -167,6 +172,7 @@ func (uc *UseCase) recordDeniedDDLQuery(ctx context.Context, item *DatabaseInsta
 	}
 	_ = uc.auditRepo.Create(ctx, &DatabaseQueryAudit{
 		InstanceID:      item.ID,
+		DatabaseName:    item.ConnectionDatabase,
 		SchemaName:      schemaName,
 		OperatorID:      operator.ID,
 		OperatorName:    trimText(operator.Username, 100),
@@ -219,11 +225,11 @@ func executeMySQLDDL(ctx context.Context, item *DatabaseInstance, credential *Co
 }
 
 func executePostgreSQLDDL(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, schemaName, sqlText string, timeoutSeconds int) (int64, error) {
-	db, err := openPostgreSQLDB(item, credential)
+	db, release, err := acquirePostgreSQLDB(ctx, item, credential)
 	if err != nil {
 		return 0, err
 	}
-	defer db.Close()
+	defer release()
 
 	queryCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()

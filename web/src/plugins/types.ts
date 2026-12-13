@@ -1,3 +1,5 @@
+import type { RouteRecordRedirectOption } from 'vue-router'
+
 export interface PluginMenuConfig {
   name: string
   path: string
@@ -13,7 +15,7 @@ export interface PluginRouteConfig {
   name?: string
   component?: any
   components?: any
-  redirect?: string
+  redirect?: RouteRecordRedirectOption
   meta?: Record<string, any>
   children?: PluginRouteConfig[]
 }

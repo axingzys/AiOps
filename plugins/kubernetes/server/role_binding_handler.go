@@ -63,7 +63,7 @@ type BindUserToRoleRequest struct {
 // @Router /plugins/kubernetes/role-bindings/bind [post]
 func (h *RoleBindingHandler) BindUserToRole(c *gin.Context) {
 	// 检查是否为管理员
-	if !RequireAdmin(c, h.db) {
+	if !requireMemberAccessAdmin(c, h.db) {
 		return
 	}
 
@@ -139,7 +139,7 @@ type UnbindUserFromRoleRequest struct {
 // @Router /plugins/kubernetes/role-bindings/unbind [delete]
 func (h *RoleBindingHandler) UnbindUserFromRole(c *gin.Context) {
 	// 检查是否为管理员
-	if !RequireAdmin(c, h.db) {
+	if !requireMemberAccessAdmin(c, h.db) {
 		return
 	}
 
@@ -187,6 +187,9 @@ func (h *RoleBindingHandler) UnbindUserFromRole(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/role-bindings/users [get]
 func (h *RoleBindingHandler) GetRoleBoundUsers(c *gin.Context) {
+	if !requireMemberAccessAdmin(c, h.db) {
+		return
+	}
 	clusterIdStr := c.Query("clusterId")
 	roleName := c.Query("roleName")
 	roleNamespace := c.Query("roleNamespace")
@@ -249,6 +252,9 @@ type GetAvailableUsersRequest struct {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/role-bindings/available-users [get]
 func (h *RoleBindingHandler) GetAvailableUsers(c *gin.Context) {
+	if !requireMemberAccessAdmin(c, h.db) {
+		return
+	}
 	var req GetAvailableUsersRequest
 	if err := c.ShouldBindQuery(&req); err != nil {
 		req.Page = 1
@@ -274,9 +280,9 @@ func (h *RoleBindingHandler) GetAvailableUsers(c *gin.Context) {
 		"code":    0,
 		"message": "success",
 		"data": gin.H{
-			"list":  users,
-			"total": total,
-			"page":  req.Page,
+			"list":     users,
+			"total":    total,
+			"page":     req.Page,
 			"pageSize": req.PageSize,
 		},
 	})
@@ -293,6 +299,9 @@ func (h *RoleBindingHandler) GetAvailableUsers(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/role-bindings/user-roles [get]
 func (h *RoleBindingHandler) GetUserClusterRoles(c *gin.Context) {
+	if !requireMemberAccessAdmin(c, h.db) {
+		return
+	}
 	clusterIdStr := c.Query("clusterId")
 	userIdStr := c.Query("userId")
 
@@ -353,6 +362,9 @@ func (h *RoleBindingHandler) GetUserClusterRoles(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/role-bindings/credential-users [get]
 func (h *RoleBindingHandler) GetClusterCredentialUsers(c *gin.Context) {
+	if !requireMemberAccessAdmin(c, h.db) {
+		return
+	}
 	clusterIdStr := c.Query("clusterId")
 
 	if clusterIdStr == "" {
@@ -423,6 +435,9 @@ func (h *RoleBindingHandler) GetClusterCredentialUsers(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/role-bindings/user-bindings [get]
 func (h *RoleBindingHandler) GetUserRoleBindings(c *gin.Context) {
+	if !requireMemberAccessAdmin(c, h.db) {
+		return
+	}
 	clusterIdStr := c.Query("clusterId")
 	userIdStr := c.Query("userId")
 

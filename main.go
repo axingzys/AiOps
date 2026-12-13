@@ -23,8 +23,9 @@ import (
 	"fmt"
 	"os"
 
+	_ "github.com/ydcloud-dy/opshub/cmd/capabilityreadonly" // 注册部署检查命令
+	_ "github.com/ydcloud-dy/opshub/cmd/config"             // 注册配置命令
 	"github.com/ydcloud-dy/opshub/cmd/root"
-	_ "github.com/ydcloud-dy/opshub/cmd/config"  // 注册配置命令
 	_ "github.com/ydcloud-dy/opshub/cmd/server"  // 注册服务命令
 	_ "github.com/ydcloud-dy/opshub/cmd/version" // 注册版本命令
 	_ "github.com/ydcloud-dy/opshub/docs"        // 导入 Swagger 生成的文档

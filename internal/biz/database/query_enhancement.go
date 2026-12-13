@@ -18,6 +18,7 @@ type DatabaseQueryFormatVO struct {
 }
 
 type DatabaseQueryHistoryRequest struct {
+	DatabaseName       string `form:"databaseName" json:"databaseName"`
 	InstanceID         uint   `form:"instanceId"`
 	SchemaName         string `form:"schemaName"`
 	Keyword            string `form:"keyword"`
@@ -52,6 +53,7 @@ func (uc *UseCase) ExplainQuery(ctx context.Context, instanceID uint, req *Datab
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -72,11 +74,12 @@ func (uc *UseCase) ExplainWriteQuery(ctx context.Context, instanceID uint, req *
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	policy, err := uc.resolveWritePolicy(ctx)
+	policy, err := uc.GetWritePolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +103,7 @@ func (uc *UseCase) ExportQuery(ctx context.Context, instanceID uint, req *Databa
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -159,7 +163,7 @@ func (uc *UseCase) ListQueryHistory(ctx context.Context, req *DatabaseQueryHisto
 }
 
 func (uc *UseCase) getEnabledQueryInstance(ctx context.Context, instanceID uint) (*DatabaseInstance, error) {
-	item, err := uc.instanceRepo.GetByID(ctx, instanceID)
+	item, err := uc.getQueryTargetInstance(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
@@ -200,6 +204,7 @@ func (uc *UseCase) recordDeniedQuery(ctx context.Context, item *DatabaseInstance
 	}
 	_ = uc.auditRepo.Create(ctx, &DatabaseQueryAudit{
 		InstanceID:     item.ID,
+		DatabaseName:   item.ConnectionDatabase,
 		SchemaName:     schemaName,
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
@@ -231,6 +236,7 @@ func (uc *UseCase) runAuditedQuery(
 	}
 	audit := &DatabaseQueryAudit{
 		InstanceID:     item.ID,
+		DatabaseName:   item.ConnectionDatabase,
 		SchemaName:     schemaName,
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
@@ -280,6 +286,7 @@ func (uc *UseCase) runAuditedQuery(
 	result.AuditID = audit.ID
 	result.InstanceID = item.ID
 	result.SchemaName = schemaName
+	result.DatabaseName = item.ConnectionDatabase
 	result.DurationMs = duration
 	result.ExecutedAt = time.Now().Format("2006-01-02 15:04:05")
 	return result, nil

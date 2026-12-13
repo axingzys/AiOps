@@ -23,7 +23,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +37,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/internal/biz/audit"
 	"github.com/ydcloud-dy/opshub/internal/service/rbac"
+	"github.com/ydcloud-dy/opshub/pkg/agentlogs"
 	appLogger "github.com/ydcloud-dy/opshub/pkg/logger"
+	"github.com/ydcloud-dy/opshub/pkg/logpolicy"
+	"github.com/ydcloud-dy/opshub/pkg/redact"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -63,10 +71,12 @@ var defaultAuditLogExcludedPathPrefixes = []string{
 }
 
 type auditLogRuntimeConfig struct {
-	Enabled              bool
-	RetentionDays        int
-	AutoCleanupEnabled   bool
-	ExcludedPathPrefixes []string
+	Enabled                bool
+	RetentionDays          int
+	CriticalRetentionDays  int
+	TransportRetentionDays int
+	AutoCleanupEnabled     bool
+	ExcludedPathPrefixes   []string
 }
 
 type auditLogConfigCache struct {
@@ -85,9 +95,19 @@ type sysConfigRecord struct {
 // AuditLogOperation 操作审计日志中间件
 func AuditLogOperation(db *gorm.DB) gin.HandlerFunc {
 	configCache := newAuditLogConfigCache(db)
+	machineLimiter := newMachineAuditLimiter()
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if shouldSkipLog(path, configCache.Get()) {
+		// This exact infrastructure endpoint is not a user operation. A missing
+		// scrape target belongs in Prometheus target health, not critical audit.
+		if (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) && path == "/metrics" {
+			c.Next()
+			return
+		}
+		cfg := configCache.Get()
+		hardCfg := cfg
+		hardCfg.ExcludedPathPrefixes = nil
+		if shouldSkipLog(path, hardCfg) {
 			c.Next()
 			return
 		}
@@ -95,23 +115,48 @@ func AuditLogOperation(db *gorm.DB) gin.HandlerFunc {
 		// 开始时间
 		start := time.Now()
 
-		// 读取请求体（因为可能需要记录参数）
+		// 只缓存适合记录的结构化请求体。文件流不能被审计中间件整包读入
+		// 内存，也不能进入审计日志；处理器解析 multipart 后仅记录安全元数据。
+		routineStatus := agentlogs.RoutineResponseStatus(c.Request.Method, path)
 		var bodyBytes []byte
-		if c.Request.Body != nil && c.Request.Method != "GET" {
-			bodyBytes, _ = io.ReadAll(c.Request.Body)
-			// 重新设置请求体，以便后续处理器可以读取
-			c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		databaseOperation := strings.HasPrefix(path, "/api/v1/databases/")
+		if routineStatus == 0 && !logpolicy.RoutineTransport(c.Request.Method, path, 200) && alertChannelTestAuditID(c.Request.Method, path) == 0 {
+			bodyBytes = readAuditRequestBody(c.Request)
 		}
 
 		// 使用响应写入器包装器来捕获响应状态码
 		writer := &responseWriter{
 			ResponseWriter: c.Writer,
 			status:         200,
+			captureResult:  true,
 		}
 		c.Writer = writer
 
 		// 处理请求
 		c.Next()
+		businessCode, businessFailure := writer.businessFailure()
+		machineSummary := ""
+		machineRecovered := false
+		machineEvent := false
+		if routineMachineAuditProtocol(c.Request.Method, path) {
+			expectedStatus := http.StatusNoContent
+			if path == "/api/v1/public/agents/report" || path == "/api/v1/public/agents/heartbeat" || databaseMonitorAuditProtocol(c.Request.Method, path) {
+				expectedStatus = http.StatusOK
+			}
+			failed := writer.Status() != expectedStatus || businessFailure || len(c.Errors) > 0
+			emit, suppressed, recovered := machineLimiter.observe(machineAuditIdentity(c), machineAuditSignature(writer.Status(), businessCode, c.Errors.String()+"\x00"+machineBusinessErrorKey(writer.responsePrefix)), failed, time.Now())
+			if !emit {
+				return
+			}
+			machineRecovered = recovered
+			machineEvent = true
+			if suppressed > 0 {
+				machineSummary = fmt.Sprintf("；此前同一机器身份的重复错误已合并 %d 次", suppressed)
+			}
+		}
+		if !machineEvent && len(c.Errors) == 0 && !businessFailure && (logpolicy.RoutineSuccess(c.Request.Method, path, writer.Status()) || (writer.Status() < 400 && shouldSkipLog(path, cfg))) {
+			return
+		}
 
 		// 计算耗时
 		costTime := time.Since(start).Milliseconds()
@@ -123,28 +168,55 @@ func AuditLogOperation(db *gorm.DB) gin.HandlerFunc {
 		module, action, description := getOperationInfo(path, c.Request.Method)
 
 		// 获取请求参数
-		params := getRequestParams(c, bodyBytes)
+		params := ""
+		if databaseOperation {
+			params = databaseAuditParams(c.Request, bodyBytes)
+		} else if routineStatus == 0 && !logpolicy.SiteGatewayTransport(c.Request.Method, path) {
+			params = getRequestParams(c, bodyBytes)
+		}
 
 		// 构建操作日志
 		log := &audit.SysOperationLog{
-			UserID:      userID,
-			Username:    username,
-			RealName:    realName,
-			Module:      module,
-			Action:      action,
-			Description: description,
-			Method:      c.Request.Method,
-			Path:        path,
-			Params:      params,
-			Status:      writer.status,
-			CostTime:    costTime,
-			IP:          c.ClientIP(),
-			UserAgent:   c.Request.UserAgent(),
+			UserID:         userID,
+			Username:       username,
+			RealName:       realName,
+			Module:         module,
+			Action:         action,
+			Description:    description,
+			Method:         c.Request.Method,
+			Path:           path,
+			Params:         logpolicy.BoundParams(params),
+			RetentionClass: logpolicy.AuditClass(c.Request.Method, path, writer.Status()),
+			Status:         writer.Status(),
+			CostTime:       costTime,
+			IP:             c.ClientIP(),
+			UserAgent:      c.Request.UserAgent(),
 		}
 
 		// 如果有错误，记录错误信息
-		if len(c.Errors) > 0 {
+		if routineStatus != 0 {
+			log.Status = writer.Status()
+			log.ErrorMsg = "应用日志上报接口异常"
+		} else if len(c.Errors) > 0 {
 			log.ErrorMsg = c.Errors.String()
+			if isKubernetesWriteAudit(c.Request) {
+				log.ErrorMsg = "Kubernetes 操作失败，错误正文已隐藏"
+			}
+			if databaseOperation {
+				log.ErrorMsg = "数据库操作失败，错误正文已隐藏"
+			}
+		}
+
+		if businessFailure {
+			log.RetentionClass = "critical"
+			log.ErrorMsg = "接口返回业务错误，业务码 " + strconv.Itoa(businessCode) + "（HTTP " + strconv.Itoa(writer.Status()) + "）"
+		}
+		log.Description += machineSummary
+		if machineRecovered {
+			log.Action = "report_recovered"
+			log.Description = "机器上报已恢复" + machineSummary
+			log.ErrorMsg = ""
+			log.RetentionClass = "standard"
 		}
 
 		// 异步保存日志
@@ -158,6 +230,84 @@ func AuditLogOperation(db *gorm.DB) gin.HandlerFunc {
 			}
 		}()
 	}
+}
+
+func databaseAuditParams(req *http.Request, body []byte) string {
+	var payload map[string]json.RawMessage
+	_ = json.Unmarshal(body, &payload)
+	metadata := make(map[string]any)
+	for _, key := range []string{"instanceId", "roleId", "databaseName", "schemaName", "databaseScope", "permissions", "enabled", "intervalSeconds", "collector", "agentCapacityEnabled"} {
+		if value := req.URL.Query().Get(key); value != "" {
+			metadata[key] = value
+			continue
+		}
+		var scalar any
+		if value, ok := payload[key]; ok && json.Unmarshal(value, &scalar) == nil {
+			switch scalar.(type) {
+			case bool, float64, string:
+				metadata[key] = scalar
+			}
+		}
+	}
+	if len(metadata) == 0 {
+		return ""
+	}
+	encoded, _ := json.Marshal(metadata)
+	return string(encoded)
+}
+
+// readAuditRequestBody reads and restores ordinary structured request bodies.
+// Multipart and binary transfer requests remain streaming all the way to the
+// handler so a large upload cannot be duplicated in memory by audit logging.
+func readAuditRequestBody(req *http.Request) []byte {
+	// HTTP monitor bodies/headers and imported configurations can contain
+	// arbitrary secret names. Preserve the audit event without buffering them.
+	if req != nil && req.URL != nil && strings.Contains(req.URL.Path, "/availability") {
+		return nil
+	}
+	if req == nil || req.Body == nil || req.Method == http.MethodGet || req.Method == http.MethodHead {
+		return nil
+	}
+	if isAuditFileTransferRequest(req) {
+		return nil
+	}
+	bodyBytes, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	return bodyBytes
+}
+
+func isAuditFileTransferRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.URL != nil && req.Method != http.MethodGet && req.Method != http.MethodHead && isAuditUploadPath(req.URL.Path) {
+		return true
+	}
+	rawContentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
+	if strings.HasPrefix(rawContentType, "multipart/") || strings.HasPrefix(rawContentType, "application/octet-stream") {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(rawContentType)
+	if err == nil {
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if strings.HasPrefix(mediaType, "multipart/") || mediaType == "application/octet-stream" {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(req.Header.Get("Content-Disposition")), "filename=")
+}
+
+func isAuditUploadPath(requestPath string) bool {
+	trimmed := strings.TrimRight(requestPath, "/")
+	if strings.HasSuffix(trimmed, "/recording/chunks") || strings.HasSuffix(trimmed, "/chunks") {
+		return true
+	}
+	for _, segment := range strings.Split(strings.ToLower(strings.Trim(requestPath, "/")), "/") {
+		if segment == "upload" || segment == "uploads" {
+			return true
+		}
+	}
+	return false
 }
 
 // shouldSkipLog 判断是否跳过记录日志
@@ -211,8 +361,9 @@ func (c *auditLogConfigCache) Get() auditLogRuntimeConfig {
 
 func defaultAuditLogRuntimeConfig() auditLogRuntimeConfig {
 	return auditLogRuntimeConfig{
-		Enabled:              true,
-		RetentionDays:        30,
+		Enabled:               true,
+		RetentionDays:         30,
+		CriticalRetentionDays: 90, TransportRetentionDays: 7,
 		AutoCleanupEnabled:   true,
 		ExcludedPathPrefixes: append([]string(nil), defaultAuditLogExcludedPathPrefixes...),
 	}
@@ -224,6 +375,7 @@ func loadAuditLogRuntimeConfig(db *gorm.DB) auditLogRuntimeConfig {
 		return cfg
 	}
 	keys := []string{
+		"audit_log_critical_retention_days", "audit_log_transport_retention_days",
 		auditLogConfigKeyEnabled,
 		auditLogConfigKeyRetentionDays,
 		auditLogConfigKeyAutoCleanupEnabled,
@@ -255,6 +407,9 @@ func loadAuditLogRuntimeConfig(db *gorm.DB) auditLogRuntimeConfig {
 	if value, ok := values[auditLogConfigKeyExcludedPathPrefixes]; ok {
 		cfg.ExcludedPathPrefixes = parseAuditLogPathPrefixes(value, defaultAuditLogExcludedPathPrefixes)
 	}
+	cfg.CriticalRetentionDays = normalizeAuditLogRetentionDays(parseAuditLogInt(values["audit_log_critical_retention_days"], 90))
+	cfg.TransportRetentionDays = normalizeAuditLogRetentionDays(parseAuditLogInt(values["audit_log_transport_retention_days"], 7))
+
 	return cfg
 }
 
@@ -341,46 +496,53 @@ func StartAuditLogCleanup(ctx context.Context, db *gorm.DB) {
 
 func runAuditLogCleanup(ctx context.Context, db *gorm.DB) {
 	cfg := loadAuditLogRuntimeConfig(db)
-	if !cfg.AutoCleanupEnabled || cfg.RetentionDays < 1 {
+	if !cfg.AutoCleanupEnabled || cfg.RetentionDays < 1 || !logpolicy.DeletionEnabled(db) {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -cfg.RetentionDays)
-	total := int64(0)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		var ids []uint
-		if err := db.WithContext(ctx).
-			Table("sys_operation_log").
-			Select("id").
-			Where("created_at < ?", cutoff).
-			Order("id ASC").
-			Limit(auditLogCleanupBatch).
-			Pluck("id", &ids).Error; err != nil {
-			appLogger.Warn("查询待清理操作日志失败", zap.Error(err))
-			return
-		}
-		if len(ids) == 0 {
-			if total > 0 {
-				appLogger.Info("操作日志清理完成", zap.Int64("deleted", total), zap.Time("cutoff", cutoff))
+	buckets := logpolicy.AuditBuckets(logpolicy.AuditRetention{StandardDays: cfg.RetentionDays, CriticalDays: cfg.CriticalRetentionDays, TransportDays: cfg.TransportRetentionDays}, time.Now())
+	for _, bucket := range buckets {
+		cutoff := bucket.Cutoff
+		deadline := time.Now().Add(20 * time.Second)
+		total := int64(0)
+		for batch := 0; batch < 10; batch++ {
+			if !logpolicy.DeletionEnabled(db) || time.Now().After(deadline) {
+				return
 			}
-			return
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			var ids []uint
+			if err := db.WithContext(ctx).
+				Table("sys_operation_log").
+				Select("id").
+				Where("created_at < ? AND "+logpolicy.AuditClassSQL+" = ?", cutoff, bucket.Class).
+				Order("created_at ASC, id ASC").
+				Limit(auditLogCleanupBatch).
+				Pluck("id", &ids).Error; err != nil {
+				appLogger.Warn("查询待清理操作日志失败", zap.Error(err))
+				return
+			}
+			if len(ids) == 0 {
+				if total > 0 {
+					appLogger.Info("操作日志清理完成", zap.Int64("deleted", total), zap.Time("cutoff", cutoff))
+				}
+				break
+			}
+			res := db.WithContext(ctx).Exec("DELETE FROM sys_operation_log WHERE id IN ?", ids)
+			if res.Error != nil {
+				appLogger.Warn("清理操作日志失败", zap.Error(res.Error))
+				return
+			}
+			total += res.RowsAffected
+			if len(ids) < auditLogCleanupBatch {
+				appLogger.Info("操作日志清理完成", zap.Int64("deleted", total), zap.Time("cutoff", cutoff))
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		res := db.WithContext(ctx).Exec("DELETE FROM sys_operation_log WHERE id IN ?", ids)
-		if res.Error != nil {
-			appLogger.Warn("清理操作日志失败", zap.Error(res.Error))
-			return
-		}
-		total += res.RowsAffected
-		if len(ids) < auditLogCleanupBatch {
-			appLogger.Info("操作日志清理完成", zap.Int64("deleted", total), zap.Time("cutoff", cutoff))
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -408,10 +570,31 @@ func getUserInfo(c *gin.Context) (uint, string, string) {
 	return 0, "", ""
 }
 
+func alertChannelTestAuditID(method, path string) uint64 {
+	if method != http.MethodPost {
+		return 0
+	}
+	remainder, ok := strings.CutPrefix(path, "/api/v1/plugins/monitor/alerts/channels/")
+	if !ok {
+		return 0
+	}
+	id, ok := strings.CutSuffix(remainder, "/test")
+	if !ok {
+		return 0
+	}
+	channelID, err := strconv.ParseUint(id, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return channelID
+}
+
 // getOperationInfo 根据路径和请求方法获取操作信息
 func getOperationInfo(path string, method string) (module, action, description string) {
 	// 根据路径前缀确定模块（按照菜单结构）
 	switch {
+	case alertChannelTestAuditID(method, path) > 0:
+		return "监控中心", "测试", "发送告警通道测试通知"
 	// 系统管理 - 用户管理
 	case strings.HasPrefix(path, "/api/v1/users"):
 		module = "系统管理"
@@ -543,8 +726,20 @@ func getOperationInfo(path string, method string) (module, action, description s
 		module = "监控中心"
 		action = getActionFromMethod(method)
 		description = getMonitorOperationDescription(path, method)
+	case path == "/api/v1/network-device-monitoring" || strings.HasPrefix(path, "/api/v1/network-device-monitoring/"):
+		module = "网络设备监控"
+		action = getActionFromMethod(method)
+		description = method + " " + path
 	// 资产管理
-	case strings.HasPrefix(path, "/api/v1/hosts") || strings.HasPrefix(path, "/api/v1/asset") || strings.HasPrefix(path, "/api/v1/terminal") || strings.HasPrefix(path, "/api/v1/cloud-accounts") || strings.HasPrefix(path, "/api/v1/credentials"):
+	case strings.HasPrefix(path, "/api/v1/cloud-billing"):
+		module = "费用管理"
+		action = getActionFromMethod(method)
+		description = getCloudBillingOperationDescription(path, method)
+	case strings.HasPrefix(path, "/api/v1/databases/"):
+		module = "数据库管理"
+		action = getActionFromMethod(method)
+		description = method + " " + path
+	case strings.HasPrefix(path, "/api/v1/hosts") || strings.HasPrefix(path, "/api/v1/asset") || strings.HasPrefix(path, "/api/v1/public/asset/terminal") || strings.HasPrefix(path, "/api/v1/terminal") || strings.HasPrefix(path, "/api/v1/cloud-accounts") || strings.HasPrefix(path, "/api/v1/credentials"):
 		module = "资产管理"
 		action = getActionFromMethod(method)
 		description = getAssetOperationDescription(path, method)
@@ -655,11 +850,63 @@ func getAssetOperationDescription(path string, method string) string {
 	return "资产管理操作"
 }
 
+func getCloudBillingOperationDescription(path string, method string) string {
+	switch {
+	case strings.Contains(path, "/amap-sources/") && strings.HasSuffix(path, "/probe"):
+		return "高德账单字段探测"
+	case strings.HasSuffix(path, "/amap-sources/sync"):
+		return "高德费用账单同步"
+	case strings.Contains(path, "/amap-sources"):
+		return "高德费用数据源配置"
+	case strings.Contains(path, "/aliyun-oss-sources"):
+		return "阿里云 OSS 账单来源配置"
+	case strings.Contains(path, "/aliyun-oss-imports"):
+		return "阿里云 OSS 账单详单导入"
+	case strings.Contains(path, "/aliyun-details"):
+		return "阿里云账单详单校验"
+	case strings.Contains(path, "/aliyun-bill-dates"):
+		return "阿里云账单日补全"
+	case strings.HasSuffix(path, "/sync"):
+		return "费用账单同步"
+	case strings.Contains(path, "/sync-jobs"):
+		return "费用同步记录查询"
+	default:
+		return "费用账单查询"
+	}
+}
+
 // getRequestParams 获取请求参数
 func getRequestParams(c *gin.Context, bodyBytes []byte) string {
+	if id := alertChannelTestAuditID(c.Request.Method, c.Request.URL.Path); id > 0 {
+		return fmt.Sprintf(`{"channelId":%d}`, id)
+	}
+	if metadata, ok := c.Get(fileTransferAuditKey); ok {
+		if encoded, ok := metadata.(string); ok {
+			return encoded
+		}
+	}
 	// 对于GET请求，记录查询参数
 	if c.Request.Method == "GET" {
-		return c.Request.URL.RawQuery
+		return sanitizeAuditQuery(c.Request.URL.Query()).Encode()
+	}
+	if isAuditFileTransferRequest(c.Request) {
+		return getFileTransferAuditParams(c.Request)
+	}
+
+	if isKubernetesWriteAudit(c.Request) {
+		return `{"bodyRedacted":true,"reason":"kubernetes-sensitive-payload"}`
+	}
+	if strings.Contains(c.Request.URL.Path, "/availability") {
+		return `{"bodyRedacted":true,"reason":"monitor-request-configuration"}`
+	}
+	path := c.Request.URL.Path
+	if strings.HasPrefix(path, "/api/v1/mfa/") || strings.HasPrefix(path, "/api/v1/public/auth/mfa/") {
+		return `{"bodyRedacted":true,"reason":"mfa-authentication"}`
+	}
+	if path == "/api/v1/plugins/monitor/alerts/channels" ||
+		strings.HasPrefix(path, "/api/v1/plugins/monitor/alerts/channels/") ||
+		strings.HasPrefix(path, "/api/v1/plugins/monitor/alerts/receiver-channels/") {
+		return `{"bodyRedacted":true,"reason":"monitor-alert-channel-configuration"}`
 	}
 
 	// 对于POST/PUT/DELETE请求，记录请求体（但过滤敏感信息）
@@ -672,35 +919,177 @@ func getRequestParams(c *gin.Context, bodyBytes []byte) string {
 				return string(filtered)
 			}
 		}
-		return string(bodyBytes)
+		return redact.MaskSensitive(string(bodyBytes))
 	}
 
 	return ""
 }
 
+type auditFileMetadata struct {
+	Field       string `json:"field"`
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	ContentType string `json:"contentType,omitempty"`
+}
+
+type auditFileTransferMetadata struct {
+	ContentType   string                 `json:"contentType,omitempty"`
+	ContentLength int64                  `json:"contentLength,omitempty"`
+	Fields        map[string]interface{} `json:"fields,omitempty"`
+	Files         []auditFileMetadata    `json:"files,omitempty"`
+}
+
+// getFileTransferAuditParams deliberately reads only metadata already parsed
+// by the downstream handler. It must never open a multipart.FileHeader or read
+// request body bytes.
+func getFileTransferAuditParams(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	metadata := auditFileTransferMetadata{
+		ContentType:   sanitizeAuditMetadataText(req.Header.Get("Content-Type"), 256),
+		ContentLength: req.ContentLength,
+	}
+
+	if form := req.MultipartForm; form != nil {
+		if len(form.Value) > 0 {
+			fields := make(map[string]interface{}, len(form.Value))
+			for key, values := range form.Value {
+				copied := make([]interface{}, 0, len(values))
+				for _, value := range values {
+					copied = append(copied, sanitizeAuditMetadataText(value, 1024))
+				}
+				fields[key] = copied
+			}
+			filterSensitiveFields(fields)
+			metadata.Fields = fields
+		}
+
+		fileFields := make([]string, 0, len(form.File))
+		for field := range form.File {
+			fileFields = append(fileFields, field)
+		}
+		sort.Strings(fileFields)
+		for _, field := range fileFields {
+			for _, header := range form.File[field] {
+				if header == nil {
+					continue
+				}
+				metadata.Files = append(metadata.Files, auditFileMetadata{
+					Field:       sanitizeAuditMetadataText(field, 128),
+					Name:        sanitizeAuditMetadataText(header.Filename, 255),
+					Size:        header.Size,
+					ContentType: sanitizeAuditMetadataText(header.Header.Get("Content-Type"), 128),
+				})
+			}
+		}
+	}
+
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func sanitizeAuditMetadataText(value string, maxLength int) string {
+	value = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\x00", "").Replace(value))
+	if maxLength > 0 && len(value) > maxLength {
+		value = value[:maxLength]
+	}
+	return redact.MaskSensitive(value)
+}
+
+func sanitizeAuditQuery(values url.Values) url.Values {
+	sanitized := make(url.Values, len(values))
+	for key, items := range values {
+		copied := make([]string, len(items))
+		for i, item := range items {
+			if isSensitiveAuditField(key) {
+				copied[i] = "******"
+			} else {
+				copied[i] = redact.MaskSensitive(item)
+			}
+		}
+		sanitized[key] = copied
+	}
+	return sanitized
+}
+
 // filterSensitiveFields 过滤敏感字段
 func filterSensitiveFields(params map[string]interface{}) {
-	sensitiveFields := []string{"password", "pwd", "secret", "token", "key"}
+	if params["kind"] == "Secret" {
+		for key := range params {
+			if key != "kind" && key != "apiVersion" {
+				params[key] = "******"
+			}
+		}
+		return
+	}
+	for key, value := range params {
+		if isSensitiveAuditField(key) {
+			params[key] = "******"
+			continue
+		}
+		params[key] = filterSensitiveAuditValue(value)
+	}
+}
 
-	for _, field := range sensitiveFields {
-		if _, exists := params[field]; exists {
-			params[field] = "******"
+func filterSensitiveAuditValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case string:
+		return redact.MaskSensitive(v)
+	case map[string]interface{}:
+		filterSensitiveFields(v)
+		return v
+	case []interface{}:
+		for i := range v {
+			v[i] = filterSensitiveAuditValue(v[i])
+		}
+		return v
+	default:
+		return value
+	}
+}
+
+func isSensitiveAuditField(field string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(field), "_", ""), "-", ""))
+	if normalized == "" {
+		return false
+	}
+	sensitiveParts := []string{
+		"password",
+		"passwd",
+		"pwd",
+		"token",
+		"secret",
+		"apikey",
+		"accesskey",
+		"secretkey",
+		"authorization",
+		"cookie",
+		"privatekey",
+		"passphrase",
+		"ticket",
+	}
+	for _, part := range sensitiveParts {
+		if strings.Contains(normalized, part) {
+			return true
 		}
 	}
-
-	// 递归处理嵌套对象
-	for _, v := range params {
-		if nested, ok := v.(map[string]interface{}); ok {
-			filterSensitiveFields(nested)
-		}
-	}
+	return false
 }
 
 // responseWriter 响应写入器包装器，用于捕获状态码
 type responseWriter struct {
 	gin.ResponseWriter
-	status int
+	status         int
+	captureResult  bool
+	responsePrefix []byte
 }
+
+// Unwrap lets net/http enforce write deadlines on long-lived event streams.
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *responseWriter) WriteHeader(code int) {
 	w.status = code
@@ -709,10 +1098,51 @@ func (w *responseWriter) WriteHeader(code int) {
 
 // Write implements the io.Writer interface
 func (w *responseWriter) Write(data []byte) (int, error) {
+	w.capturePrefix(data)
 	return w.ResponseWriter.Write(data)
 }
 
 // WriteString implements the gin.ResponseWriter interface
 func (w *responseWriter) WriteString(str string) (int, error) {
+	if w.captureResult && len(w.responsePrefix) < 512 {
+		w.capturePrefix([]byte(str[:min(len(str), 512-len(w.responsePrefix))]))
+	}
 	return w.ResponseWriter.WriteString(str)
+}
+
+// ErrorCode responses in this project can carry an error code in HTTP 200.
+// Inspect only bounded envelope metadata, never retain the response payload.
+func (w *responseWriter) capturePrefix(data []byte) {
+	if w.captureResult && len(w.responsePrefix) < 512 {
+		n := min(len(data), 512-len(w.responsePrefix))
+		w.responsePrefix = append(w.responsePrefix, data[:n]...)
+	}
+}
+func (w *responseWriter) businessFailure() (int, bool) {
+	if !w.captureResult {
+		return 0, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(w.responsePrefix))
+	first, err := decoder.Token()
+	if err != nil || first != json.Delim('{') {
+		return 0, false
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return 0, false
+		}
+		if key == "code" {
+			var code int
+			if err := decoder.Decode(&code); err != nil {
+				return 0, false
+			}
+			return code, code != 0 && (code < 200 || code >= 300)
+		}
+		var ignored json.RawMessage
+		if err := decoder.Decode(&ignored); err != nil {
+			return 0, false
+		}
+	}
+	return 0, false
 }

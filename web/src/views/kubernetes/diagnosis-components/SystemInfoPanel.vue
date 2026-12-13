@@ -207,7 +207,7 @@ watch(() => props.attached, (newVal) => {
     sysEnvData.value = []
     sysPropData.value = []
   }
-})
+}, { immediate: true })
 </script>
 
 <style scoped>

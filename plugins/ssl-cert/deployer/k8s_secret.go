@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/model"
 )
@@ -74,11 +75,18 @@ func (d *K8sSecretDeployer) Deploy(ctx context.Context, cert *model.CertBundle, 
 
 	// 触发滚动更新
 	if k8sConfig.TriggerRollout && len(k8sConfig.Deployments) > 0 {
+		rolloutFailures := make([]string, 0)
 		for _, deployment := range k8sConfig.Deployments {
-			if err := client.RolloutDeployment(ctx, k8sConfig.Namespace, deployment); err != nil {
-				// 滚动更新失败只记录警告，不影响部署结果
-				// TODO: 添加日志
+			target := strings.TrimSpace(deployment)
+			if target == "" {
+				continue
 			}
+			if err := client.RolloutDeployment(ctx, k8sConfig.Namespace, target); err != nil {
+				rolloutFailures = append(rolloutFailures, fmt.Sprintf("%s (%v)", target, err))
+			}
+		}
+		if len(rolloutFailures) > 0 {
+			return fmt.Errorf("Secret %s/%s 已更新，但触发 Deployment 滚动更新失败: %s", k8sConfig.Namespace, k8sConfig.SecretName, strings.Join(rolloutFailures, "; "))
 		}
 	}
 

@@ -1,0 +1,39 @@
+opshub:
+  profile: kind
+  clusterName: opshub-kind
+  retentionPeriod: 168h
+  objectStorage:
+    provider: filesystem
+    existingSecretName: ""
+loki:
+  deploymentMode: Monolithic
+  minio:
+    enabled: false
+  loki:
+    limits_config:
+      retention_period: 168h
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: loki_index_
+            period: 24h
+    storage:
+      type: filesystem
+  singleBinary:
+    replicas: 1
+    extraArgs: []
+    extraEnvFrom: []
+    persistence:
+      enabled: true
+      accessModes: [ReadWriteOnce]
+      size: 2Gi
+      enableStatefulSetAutoDeletePVC: false
+      whenDeleted: Retain
+      whenScaled: Retain
+alloy:
+  controller:
+    type: daemonset

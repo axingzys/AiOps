@@ -27,9 +27,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"gorm.io/gorm"
 
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/service"
 )
@@ -184,8 +184,8 @@ func (h *RoleHandler) ListNamespaces(c *gin.Context) {
 		}
 
 		nsList = append(nsList, map[string]interface{}{
-			"name":      ns.Name,
-			"podCount":  podCount,
+			"name":     ns.Name,
+			"podCount": podCount,
 		})
 	}
 
@@ -449,7 +449,7 @@ func (h *RoleHandler) CreateDefaultClusterRoles(c *gin.Context) {
 	}
 
 	_ = createStartTime // 忽略未使用的变量
-	_ = startTime // 忽略未使用的变量
+	_ = startTime       // 忽略未使用的变量
 
 	if createErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -476,7 +476,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "cluster-owner",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -497,7 +497,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "cluster-viewer",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -514,7 +514,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-appmarket",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -531,7 +531,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-cluster-rbac",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -548,7 +548,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-cluster-storage",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -570,7 +570,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-crd",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -587,7 +587,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-namespaces",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -604,7 +604,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-nodes",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -621,7 +621,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-cluster-rbac",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -638,7 +638,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-cluster-storage",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -660,7 +660,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-crd",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -677,7 +677,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-events",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -694,7 +694,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-namespaces",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -711,7 +711,7 @@ func getDefaultClusterRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-nodes",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by": "opshub",
+					"opshub.ydcloud-dy.com/managed-by":   "opshub",
 					"opshub.ydcloud-dy.com/default-role": "true",
 				},
 			},
@@ -844,7 +844,7 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "namespace-owner",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":      "opshub",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
 					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
@@ -862,7 +862,7 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "namespace-viewer",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":      "opshub",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
 					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
@@ -880,7 +880,7 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-workload",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":      "opshub",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
 					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
@@ -908,8 +908,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-config",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -926,8 +926,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-rbac",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -944,8 +944,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-service-discovery",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -967,8 +967,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "manage-storage",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -985,8 +985,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-workload",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -1013,8 +1013,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-config",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -1031,8 +1031,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-rbac",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -1049,8 +1049,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-service-discovery",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -1072,8 +1072,8 @@ func getDefaultNamespaceRoles() []rbacv1.ClusterRole {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "view-storage",
 				Labels: map[string]string{
-					"opshub.ydcloud-dy.com/managed-by":    "opshub",
-					"opshub.ydcloud-dy.com/default-role": "true",
+					"opshub.ydcloud-dy.com/managed-by":     "opshub",
+					"opshub.ydcloud-dy.com/default-role":   "true",
 					"opshub.ydcloud-dy.com/namespace-role": "true",
 				},
 			},
@@ -1141,9 +1141,10 @@ func (h *RoleHandler) DeleteRole(c *gin.Context) {
 	// 空字符串或 "cluster" 表示集群角色
 	if namespace == "" || namespace == "cluster" {
 		// 集群角色 - 先获取角色信息检查是否可删除
-		role, err := clientset.RbacV1().ClusterRoles().Get(c.Request.Context(), name, metav1.GetOptions{})
-		if err == nil {
-			// 检查是否为代码中定义的默认角色
+		role, getErr := clientset.RbacV1().ClusterRoles().Get(c.Request.Context(), name, metav1.GetOptions{})
+		if getErr != nil {
+			err = getErr
+		} else {
 			if role.Labels["opshub.ydcloud-dy.com/default-role"] == "true" {
 				c.JSON(http.StatusForbidden, gin.H{
 					"code":    403,
@@ -1151,14 +1152,14 @@ func (h *RoleHandler) DeleteRole(c *gin.Context) {
 				})
 				return
 			}
+			err = clientset.RbacV1().ClusterRoles().Delete(c.Request.Context(), name, metav1.DeleteOptions{})
 		}
-		// 删除集群角色
-		err = clientset.RbacV1().ClusterRoles().Delete(c.Request.Context(), name, metav1.DeleteOptions{})
 	} else {
 		// 命名空间角色 - 先获取角色信息检查是否可删除
-		role, err := clientset.RbacV1().Roles(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
-		if err == nil {
-			// 检查是否为代码中定义的默认角色
+		role, getErr := clientset.RbacV1().Roles(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+		if getErr != nil {
+			err = getErr
+		} else {
 			if role.Labels["opshub.ydcloud-dy.com/default-role"] == "true" {
 				c.JSON(http.StatusForbidden, gin.H{
 					"code":    403,
@@ -1166,9 +1167,8 @@ func (h *RoleHandler) DeleteRole(c *gin.Context) {
 				})
 				return
 			}
+			err = clientset.RbacV1().Roles(namespace).Delete(c.Request.Context(), name, metav1.DeleteOptions{})
 		}
-		// 删除命名空间角色
-		err = clientset.RbacV1().Roles(namespace).Delete(c.Request.Context(), name, metav1.DeleteOptions{})
 	}
 
 	if err != nil {
@@ -1245,9 +1245,9 @@ func convertClusterRoleDetail(role rbacv1.ClusterRole) map[string]interface{} {
 	rules := make([]map[string]interface{}, 0)
 	for _, rule := range role.Rules {
 		ruleDetail := map[string]interface{}{
-			"apiGroups":        rule.APIGroups,
-			"resources":        rule.Resources,
-			"verbs":            rule.Verbs,
+			"apiGroups": rule.APIGroups,
+			"resources": rule.Resources,
+			"verbs":     rule.Verbs,
 		}
 
 		if len(rule.ResourceNames) > 0 {
@@ -1274,9 +1274,9 @@ func convertNamespaceRoleDetail(role rbacv1.Role, namespace string) map[string]i
 	rules := make([]map[string]interface{}, 0)
 	for _, rule := range role.Rules {
 		ruleDetail := map[string]interface{}{
-			"apiGroups":        rule.APIGroups,
-			"resources":        rule.Resources,
-			"verbs":            rule.Verbs,
+			"apiGroups": rule.APIGroups,
+			"resources": rule.Resources,
+			"verbs":     rule.Verbs,
 		}
 
 		if len(rule.ResourceNames) > 0 {
@@ -1297,17 +1297,17 @@ func convertNamespaceRoleDetail(role rbacv1.Role, namespace string) map[string]i
 
 // CreateRoleRequest 创建角色请求
 type CreateRoleRequest struct {
-	Namespace string                `json:"namespace"`
-	Name      string                `json:"name"`
-	Rules     []CreateRoleRule      `json:"rules"`
+	Namespace string           `json:"namespace"`
+	Name      string           `json:"name"`
+	Rules     []CreateRoleRule `json:"rules"`
 }
 
 // CreateRoleRule 角色规则
 type CreateRoleRule struct {
-	APIGroups    []string `json:"apiGroups"`
-	Resources    []string `json:"resources"`
+	APIGroups     []string `json:"apiGroups"`
+	Resources     []string `json:"resources"`
 	ResourceNames []string `json:"resourceNames"`
-	Verbs        []string `json:"verbs"`
+	Verbs         []string `json:"verbs"`
 }
 
 // CreateRole 创建角色
@@ -1386,10 +1386,10 @@ func (h *RoleHandler) CreateRole(c *gin.Context) {
 	rules := make([]rbacv1.PolicyRule, len(req.Rules))
 	for i, rule := range req.Rules {
 		rules[i] = rbacv1.PolicyRule{
-			APIGroups:    rule.APIGroups,
-			Resources:    rule.Resources,
+			APIGroups:     rule.APIGroups,
+			Resources:     rule.Resources,
 			ResourceNames: rule.ResourceNames,
-			Verbs:        rule.Verbs,
+			Verbs:         rule.Verbs,
 		}
 	}
 

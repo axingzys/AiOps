@@ -16,7 +16,6 @@ FRONTEND_PORT_OVERRIDE=""
 BACKEND_PORT_OVERRIDE=""
 MYSQL_PORT_OVERRIDE=""
 REDIS_PORT_OVERRIDE=""
-GUACAMOLE_PORT_OVERRIDE=""
 PROMETHEUS_PORT_OVERRIDE=""
 MYSQL_ROOT_PASSWORD_OVERRIDE=""
 REDIS_PASSWORD_OVERRIDE=""
@@ -48,11 +47,11 @@ Options:
   --backend-port PORT      Override BACKEND_PORT in deploy/compose/.env
   --mysql-port PORT        Override MYSQL_PORT in deploy/compose/.env
   --redis-port PORT        Override REDIS_PORT in deploy/compose/.env
-  --guacamole-port PORT    Override GUACAMOLE_PORT in deploy/compose/.env
   --prometheus-port PORT   Override PROMETHEUS_PORT in deploy/compose/.env
   --mysql-root-password P  Override MYSQL_ROOT_PASSWORD in deploy/compose/.env
   --redis-password P       Override REDIS_PASSWORD in deploy/compose/.env
   --strict-offline         Require dependency images to exist locally
+  --with-logging           Require and verify the dedicated Loki read-only configuration
   -h, --help               Show this help message
 
 Examples:
@@ -110,11 +109,6 @@ while [[ $# -gt 0 ]]; do
     --redis-port)
       [[ $# -ge 2 ]] || die "--redis-port requires a value"
       REDIS_PORT_OVERRIDE="$2"
-      shift 2
-      ;;
-    --guacamole-port)
-      [[ $# -ge 2 ]] || die "--guacamole-port requires a value"
-      GUACAMOLE_PORT_OVERRIDE="$2"
       shift 2
       ;;
     --prometheus-port)
@@ -292,9 +286,6 @@ fi
 if [[ -n "${REDIS_PORT_OVERRIDE}" ]]; then
   upsert_env "REDIS_PORT" "${REDIS_PORT_OVERRIDE}"
 fi
-if [[ -n "${GUACAMOLE_PORT_OVERRIDE}" ]]; then
-  upsert_env "GUACAMOLE_PORT" "${GUACAMOLE_PORT_OVERRIDE}"
-fi
 if [[ -n "${PROMETHEUS_PORT_OVERRIDE}" ]]; then
   upsert_env "PROMETHEUS_PORT" "${PROMETHEUS_PORT_OVERRIDE}"
 fi
@@ -354,8 +345,7 @@ runtime_images=(
 
 if [[ "${WITH_DESKTOP}" -eq 1 ]]; then
   runtime_images+=(
-    "${GUACD_IMAGE:-guacamole/guacd:1.6.0}"
-    "${GUACAMOLE_IMAGE:-guacamole/guacamole:1.6.0}"
+    "${DESKTOP_GATEWAY_IMAGE:-devolutions/devolutions-gateway:2026.3.2}"
   )
 fi
 

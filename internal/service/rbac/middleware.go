@@ -59,8 +59,13 @@ func GetUsername(c *gin.Context) string {
 // AuthMiddleware JWT认证中间件
 type AuthMiddleware struct {
 	authService         *AuthService
+	activeUserCheck     func(context.Context, uint) (bool, error)
 	assetPermissionRepo rbac.AssetPermissionRepo
 	menuUseCase         *rbac.MenuUseCase
+}
+
+func (m *AuthMiddleware) SetActiveUserCheck(check func(context.Context, uint) (bool, error)) {
+	m.activeUserCheck = check
 }
 
 func NewAuthMiddleware(authService *AuthService) *AuthMiddleware {
@@ -79,95 +84,103 @@ func (m *AuthMiddleware) SetMenuUseCase(menuUseCase *rbac.MenuUseCase) {
 	m.menuUseCase = menuUseCase
 }
 
-// AuthRequired JWT认证
+const sessionClaimsKey = "rbac_session_claims"
+
+func GetSessionClaims(c *gin.Context) *JwtClaims {
+	value, _ := c.Get(sessionClaimsKey)
+	claims, _ := value.(*JwtClaims)
+	return claims
+}
+
+func (m *AuthMiddleware) ValidateSession(ctx context.Context, claims *JwtClaims) error {
+	if m.authService.sessionUser == nil && m.activeUserCheck == nil {
+		return errors.New("账号状态检查未初始化")
+	}
+	if err := m.authService.ValidateSession(ctx, claims); err != nil {
+		return err
+	}
+	if m.authService.sessionUser == nil {
+		active, err := m.activeUserCheck(ctx, claims.UserID)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrInvalidSession
+		}
+	}
+	return nil
+}
+
+func assignSession(c *gin.Context, claims *JwtClaims) {
+	c.Set(sessionClaimsKey, claims)
+	c.Set(UserIdKey, claims.UserID)
+	c.Set(UsernameKey, claims.Username)
+	c.Set("userID", claims.UserID)
+}
+
+func bearerToken(c *gin.Context) string {
+	scheme, value, _ := strings.Cut(c.GetHeader("Authorization"), " ")
+	if strings.EqualFold(scheme, "Bearer") {
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
+
+// AuthRequired authenticates a current platform login session.
 func (m *AuthMiddleware) AuthRequired() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var token string
-
-		// 优先从 Authorization header 获取 token
-		authHeader := c.GetHeader("Authorization")
-		if authHeader != "" {
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) == 2 && parts[0] == "Bearer" {
-				token = parts[1]
-			}
+		token := bearerToken(c)
+		if token == "" {
+			token = kubernetesTerminalProtocolToken(c.Request)
 		}
-
-		// 如果 header 中没有，尝试从 query 参数获取（用于 WebSocket 连接）
 		if token == "" {
 			token = c.Query("token")
 		}
-
-		// 从 session cookie 获取（用于 OAuth2 SSO 流程）
-		if token == "" {
-			if cookieToken, err := c.Cookie("opshub_session"); err == nil && cookieToken != "" {
-				token = cookieToken
-			}
-		}
-
-		// 如果都没有，返回未授权
-		if token == "" {
-			response.ErrorCode(c, http.StatusUnauthorized, "未登录")
-			c.Abort()
-			return
+		if token == "" && desktopPlaybackCookiePath(c) {
+			token, _ = c.Cookie(sessionCookieName)
 		}
 
 		claims, err := m.authService.ParseToken(token)
+		if err == nil {
+			err = m.ValidateSession(c.Request.Context(), claims)
+		}
 		if err != nil {
-			response.ErrorCode(c, http.StatusUnauthorized, "token无效或已过期")
+			if errors.Is(err, ErrInvalidSession) {
+				response.ErrorCode(c, http.StatusUnauthorized, "未登录或会话已过期，请重新登录")
+			} else {
+				response.ErrorCode(c, http.StatusInternalServerError, "登录会话检查失败")
+			}
 			c.Abort()
 			return
 		}
-
-		c.Set(UserIdKey, claims.UserID)
-		c.Set(UsernameKey, claims.Username)
-		c.Set("userID", claims.UserID) // 兼容 OAuth2 使用的 key
+		assignSession(c, claims)
 		c.Next()
 	}
 }
 
-// OptionalAuth 可选认证中间件（不强制要求登录，用于OAuth2授权端点）
+// OptionalAuth authenticates a browser redirect when a current login is available.
 func (m *AuthMiddleware) OptionalAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var token string
-
-		// 从 Authorization header 获取 token
-		authHeader := c.GetHeader("Authorization")
-		if authHeader != "" {
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) == 2 && parts[0] == "Bearer" {
-				token = parts[1]
-			}
-		}
-
-		// 从 query 参数获取
+		token := bearerToken(c)
 		if token == "" {
 			token = c.Query("token")
 		}
-
-		// 从 session cookie 获取（用于 OAuth2 SSO 流程，浏览器重定向时会自动携带）
-		if token == "" {
-			if cookieToken, err := c.Cookie("opshub_session"); err == nil && cookieToken != "" {
-				token = cookieToken
-			}
+		if token == "" && c.Request.URL.Path == oauthSessionCookiePath {
+			token, _ = c.Cookie(sessionCookieName)
 		}
-
-		// 如果有 token，尝试解析
-		if token != "" {
-			claims, err := m.authService.ParseToken(token)
-			if err == nil {
-				c.Set(UserIdKey, claims.UserID)
-				c.Set(UsernameKey, claims.Username)
-				c.Set("userID", claims.UserID)
-			}
+		if claims, err := m.authService.ParseToken(token); err == nil && m.ValidateSession(c.Request.Context(), claims) == nil {
+			assignSession(c, claims)
 		}
-
 		c.Next()
 	}
 }
 
 // RequireAdmin 检查是否为管理员
 func (m *AuthMiddleware) RequireAdmin() gin.HandlerFunc {
+	return m.RequirePlatformAction(rbac.ActionPlatformAdminister)
+}
+
+func (m *AuthMiddleware) RequirePlatformAction(action string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := GetUserID(c)
 		if userID == 0 {
@@ -185,15 +198,7 @@ func (m *AuthMiddleware) RequireAdmin() gin.HandlerFunc {
 		}
 
 		// 检查是否有admin角色
-		hasAdminRole := false
-		for _, role := range roles {
-			if role.Code == "admin" {
-				hasAdminRole = true
-				break
-			}
-		}
-
-		if !hasAdminRole {
+		if !rbac.HasPlatformAction(roles, action) {
 			response.ErrorCode(c, http.StatusForbidden, "权限不足：此操作仅限管理员执行")
 			c.Abort()
 			return
@@ -205,6 +210,12 @@ func (m *AuthMiddleware) RequireAdmin() gin.HandlerFunc {
 
 // RequireMenuPermission 检查菜单或按钮权限编码，admin 角色自动放行
 func (m *AuthMiddleware) RequireMenuPermission(code string) gin.HandlerFunc {
+	return m.RequireAnyMenuPermission(code)
+}
+
+// RequireAnyMenuPermission also supports shared read-only selectors which
+// serve more than one authorized management page.
+func (m *AuthMiddleware) RequireAnyMenuPermission(codes ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := GetUserID(c)
 		if userID == 0 {
@@ -212,25 +223,23 @@ func (m *AuthMiddleware) RequireMenuPermission(code string) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if strings.TrimSpace(code) == "" {
-			response.ErrorCode(c, http.StatusInternalServerError, "权限编码未配置")
-			c.Abort()
-			return
+		for _, code := range codes {
+			if strings.TrimSpace(code) == "" {
+				continue
+			}
+			ok, err := m.HasMenuPermission(c.Request.Context(), userID, code)
+			if err != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "权限检查失败")
+				c.Abort()
+				return
+			}
+			if ok {
+				c.Next()
+				return
+			}
 		}
-
-		ok, err := m.HasMenuPermission(c.Request.Context(), userID, code)
-		if err != nil {
-			response.ErrorCode(c, http.StatusInternalServerError, "权限检查失败")
-			c.Abort()
-			return
-		}
-		if !ok {
-			response.ErrorCode(c, http.StatusForbidden, "权限不足")
-			c.Abort()
-			return
-		}
-
-		c.Next()
+		response.ErrorCode(c, http.StatusForbidden, "权限不足")
+		c.Abort()
 	}
 }
 
@@ -243,14 +252,26 @@ func (m *AuthMiddleware) HasMenuPermission(ctx context.Context, userID uint, cod
 	if userID == 0 || code == "" {
 		return false, nil
 	}
+	if m.activeUserCheck != nil {
+		active, err := m.activeUserCheck(ctx, userID)
+		if err != nil || !active {
+			return false, err
+		}
+	} else if m.authService.sessionUser != nil {
+		active, _, err := m.authService.sessionUser(ctx, userID)
+		if err != nil || !active {
+			return false, err
+		}
+	}
 	roles, err := m.authService.roleUseCase.GetByUserID(ctx, userID)
 	if err != nil {
 		return false, err
 	}
-	for _, role := range roles {
-		if role.Code == "admin" {
-			return true, nil
-		}
+	if rbac.HasPlatformAction(roles, rbac.ActionPlatformAdminister) {
+		return true, nil
+	}
+	if rbac.IsPlatformAction(code) {
+		return false, nil
 	}
 	if m.menuUseCase == nil {
 		return false, errors.New("权限检查未初始化")
@@ -278,8 +299,8 @@ func (m *AuthMiddleware) RequireHostPermission(operation uint) gin.HandlerFunc {
 		// 获取主机ID
 		hostIDStr := c.Param("id")
 		if hostIDStr == "" {
-			// 对于创建操作，暂不检查具体权限（创建权限通过分组权限检查）
-			c.Next()
+			response.ErrorCode(c, http.StatusBadRequest, "缺少主机ID")
+			c.Abort()
 			return
 		}
 

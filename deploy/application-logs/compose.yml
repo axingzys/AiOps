@@ -1,0 +1,26 @@
+services:
+  application-logs-loki:
+    image: ${OPSHUB_APPLICATION_LOGS_LOKI_IMAGE:-grafana/loki:3.7.7}
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - -config.file=/etc/loki/application-logs.yaml
+      - -ingester.wal-disk-full-threshold=${OPSHUB_APPLICATION_LOGS_WAL_DISK_THRESHOLD:-0.9}
+    volumes:
+      - ${OPSHUB_APPLICATION_LOGS_CONFIG:?Set the absolute Loki config path}:/etc/loki/application-logs.yaml:ro
+      - application-logs-data:/loki
+    networks:
+      - opshub-network
+    mem_limit: 768m
+    cpus: 1
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  application-logs-data:
+networks:
+  opshub-network:
+    external: true
+    name: ${OPSHUB_APPLICATION_LOGS_NETWORK:?Set the existing OpsCenter network}

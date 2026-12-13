@@ -2,16 +2,20 @@ import axios from 'axios'
 import type { AxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
 
+type OpsHubRequestConfig<D = any> = AxiosRequestConfig<D> & {
+  skipErrorMessage?: boolean
+}
+
 type ApiRequestInstance = {
-  <T = any>(config: AxiosRequestConfig): Promise<T>
-  request<T = any>(config: AxiosRequestConfig): Promise<T>
-  get<T = any, R = T>(url: string, config?: AxiosRequestConfig): Promise<R>
-  delete<T = any, R = T>(url: string, config?: AxiosRequestConfig): Promise<R>
-  head<T = any, R = T>(url: string, config?: AxiosRequestConfig): Promise<R>
-  options<T = any, R = T>(url: string, config?: AxiosRequestConfig): Promise<R>
-  post<T = any, R = T, D = any>(url: string, data?: D, config?: AxiosRequestConfig<D>): Promise<R>
-  put<T = any, R = T, D = any>(url: string, data?: D, config?: AxiosRequestConfig<D>): Promise<R>
-  patch<T = any, R = T, D = any>(url: string, data?: D, config?: AxiosRequestConfig<D>): Promise<R>
+  <T = any>(config: OpsHubRequestConfig): Promise<T>
+  request<T = any>(config: OpsHubRequestConfig): Promise<T>
+  get<T = any, R = T>(url: string, config?: OpsHubRequestConfig): Promise<R>
+  delete<T = any, R = T>(url: string, config?: OpsHubRequestConfig): Promise<R>
+  head<T = any, R = T>(url: string, config?: OpsHubRequestConfig): Promise<R>
+  options<T = any, R = T>(url: string, config?: OpsHubRequestConfig): Promise<R>
+  post<T = any, R = T, D = any>(url: string, data?: D, config?: OpsHubRequestConfig<D>): Promise<R>
+  put<T = any, R = T, D = any>(url: string, data?: D, config?: OpsHubRequestConfig<D>): Promise<R>
+  patch<T = any, R = T, D = any>(url: string, data?: D, config?: OpsHubRequestConfig<D>): Promise<R>
 }
 
 const service = axios.create({
@@ -19,6 +23,36 @@ const service = axios.create({
   timeout: 60000, // 60秒超时
   withCredentials: true // 携带cookie（用于MFA信任设备等）
 })
+
+// Both the shared client and older resource pages using axios directly must
+// refresh their UI permissions after the server rejects an operation.
+function notifyKubernetesDenied(config?: AxiosRequestConfig) {
+  const url = config?.url || ''
+  if (!url.includes('/plugins/kubernetes/') || /\/clusters\/\d+\/access(?:\?|$)/.test(url)) return
+  let clusterId = Number(url.match(/\/clusters\/(\d+)/)?.[1] || config?.params?.clusterId)
+  if (!clusterId && config?.data) {
+    try {
+      const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+      clusterId = Number(data?.clusterId)
+    } catch { /* A non-JSON request has no scope metadata. */ }
+  }
+  window.dispatchEvent(new CustomEvent('kubernetes-access-denied', { detail: { clusterId: clusterId || undefined } }))
+}
+
+for (const client of [service, axios]) {
+  client.interceptors.response.use(response => {
+    if (response.status === 403 || response.data?.code === 403) notifyAccessDenied(response.config)
+    return response
+  }, error => {
+    if (error.response?.status === 403 || error.response?.data?.code === 403) notifyAccessDenied(error.config)
+    return Promise.reject(error)
+  })
+}
+
+function notifyAccessDenied(config?: AxiosRequestConfig) {
+  notifyKubernetesDenied(config)
+  if (!config?.url?.includes('/permissions/current')) window.dispatchEvent(new Event('permissions-denied'))
+}
 
 // Token过期跳转标志，防止重复跳转
 let isRedirecting = false
@@ -42,6 +76,9 @@ service.interceptors.response.use(
   (response) => {
     // blob类型响应直接返回
     if (response.config.responseType === 'blob') {
+      if ((response.config as any).rawResponse) {
+        return response
+      }
       return response.data
     }
 
@@ -54,6 +91,7 @@ service.interceptors.response.use(
     // 检查业务状态码
     if (res.code !== 0 && res.code !== 200) {
       const url = response.config.url || ''
+      const skipErrorMessage = (response.config as OpsHubRequestConfig).skipErrorMessage
 
       // 检查是否是Token过期错误（排除MFA相关接口，MFA token错误不应触发登出）
       if (res.message && !url.includes('/auth/mfa') && (
@@ -70,6 +108,7 @@ service.interceptors.response.use(
           ElMessage.error('登录已过期，请重新登录')
           localStorage.removeItem('token')
           localStorage.removeItem('mfa_setup_required')
+          window.dispatchEvent(new Event('session-expired'))
           // 延迟跳转，让用户看到提示
           setTimeout(() => {
             window.location.href = '/login'
@@ -84,7 +123,7 @@ service.interceptors.response.use(
 
       // 只在非登录接口的情况下自动显示错误消息
       // 登录接口和验证码接口的错误由调用方处理,避免重复提示
-      if (!url.includes('/login') && !url.includes('/captcha') && !url.includes('/auth/mfa')) {
+      if (!skipErrorMessage && !url.includes('/login') && !url.includes('/captcha') && !url.includes('/auth/mfa')) {
         ElMessage.error(res.message || '请求失败')
       }
       // 返回完整的响应对象，让调用方可以访问code和message
@@ -100,6 +139,7 @@ service.interceptors.response.use(
   (error) => {
     const status = error.response?.status
     const url = error.config?.url || ''
+    const skipErrorMessage = (error.config as OpsHubRequestConfig | undefined)?.skipErrorMessage
 
     // 401 - 未登录，跳转到登录页（排除登录和MFA相关接口）
     if (status === 401) {
@@ -108,6 +148,7 @@ service.interceptors.response.use(
         isRedirecting = true
         ElMessage.error('登录已过期，请重新登录')
         localStorage.removeItem('token')
+        window.dispatchEvent(new Event('session-expired'))
         setTimeout(() => {
           window.location.href = '/login'
         }, 1000)
@@ -122,16 +163,18 @@ service.interceptors.response.use(
     // 403 - 权限不足，只显示错误消息，不跳转
     if (status === 403) {
       const errorMsg = error.response?.data?.message || '权限不足'
-      ElMessage.error({
-        message: errorMsg,
-        duration: 5000,
-        showClose: true
-      })
+      if (!skipErrorMessage) {
+        ElMessage.error({
+          message: errorMsg,
+          duration: 5000,
+          showClose: true
+        })
+      }
       return Promise.reject(error)
     }
 
     // 其他错误 - 只对非登录接口显示错误消息
-    if (!url.includes('/login')) {
+    if (!skipErrorMessage && !url.includes('/login')) {
       const errorMsg = error.response?.data?.message || error.message || '网络错误'
       ElMessage.error(errorMsg)
     }

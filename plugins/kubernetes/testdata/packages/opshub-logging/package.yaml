@@ -1,0 +1,35 @@
+apiVersion: capability.opshub.io/v2
+kind: PackageSource
+metadata:
+  key: opshub-logging
+  displayName: OpsHub Logging
+spec:
+  packageKind: suite
+  deliveryType: helm
+  category: logging
+  upstreamLock: upstream.lock.json
+  promotionRequired: true
+  defaultReleaseName: opshub-logging
+  defaultNamespace: observability
+  retentionPolicy:
+    pvc: retain
+    crd: retain
+    namespace: retain
+    sharedRBAC: retain
+  versions:
+    - version: 0.1.0
+      chartPath: versions/0.1.0/chart
+      artifactLock: versions/0.1.0/artifact.lock.json
+      artifactDigest: sha256:16094c45a84ffb013ff14c1a3b35a5e3ed6af7d94800c72a518472cc8b01d7c7
+      kindProfile: versions/0.1.0/profiles/kind.values.yaml
+      productionValuesDocument: versions/0.1.0/profiles/production.values-document.yaml
+      productionRenderProfile: versions/0.1.0/profiles/production.render-values.yaml
+      verification: versions/0.1.0/verification.yaml
+    - version: 0.2.0
+      chartPath: versions/0.2.0/chart
+      artifactLock: versions/0.2.0/artifact.lock.json
+      artifactDigest: sha256:2b85b25f3da3680915b4d5afb6b67ccc16ed92b011a5e30898e8af6e8544d7a3
+      kindProfile: versions/0.2.0/profiles/kind.values.yaml
+      productionValuesDocument: versions/0.2.0/profiles/production.values-document.yaml
+      productionRenderProfile: versions/0.2.0/profiles/production.render-values.yaml
+      verification: versions/0.2.0/verification.yaml

@@ -1,17 +1,8 @@
 <template>
   <div class="inspection-container">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><DocumentChecked /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">集群巡检</h2>
-          <p class="page-subtitle">对 Kubernetes 集群进行健康检查，生成巡检报告</p>
-        </div>
-      </div>
-      <div class="header-actions">
+    <KubernetesPageHeader title="集群巡检" description="对 Kubernetes 集群进行健康检查，生成巡检报告" :icon="DocumentChecked">
+      <template #actions>
         <el-select
           v-model="selectedClusterId"
           placeholder="选择集群"
@@ -32,12 +23,18 @@
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           {{ inspecting ? '巡检中...' : '开始巡检' }}
         </el-button>
+        <el-button :disabled="!clusterList.length" @click="batchInspectionVisible = true">
+          批量巡检
+        </el-button>
         <el-button @click="historyDialogVisible = true">
           <el-icon style="margin-right: 6px;"><Clock /></el-icon>
           历史记录
         </el-button>
-      </div>
-    </div>
+        <el-button @click="openBatchOperation()">
+          我的操作
+        </el-button>
+      </template>
+    </KubernetesPageHeader>
 
     <!-- 巡检进度 -->
     <div class="progress-section" v-if="inspecting">
@@ -649,10 +646,24 @@
         </div>
       </template>
     </el-dialog>
+
+    <InspectionBatchDialog
+      v-model="batchInspectionVisible"
+      :clusters="clusterList"
+      :initial-cluster-ids="initialBatchClusterIds"
+      @operation="openBatchOperation"
+    />
+    <ResourceOperationsDrawer v-model="batchOperationsVisible" :operation-id="batchOperationId" />
   </div>
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import InspectionBatchDialog from './components/InspectionBatchDialog.vue'
+import ResourceOperationsDrawer from './components/ResourceOperationsDrawer.vue'
+import { parseClusterIds } from './resourceExplorerModel'
+import { useRoute } from 'vue-router'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, onMounted, computed, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -707,12 +718,26 @@ const activeTab = ref('overview')
 const exporting = ref(false)
 
 // 历史记录
+const route = useRoute()
+const batchInspectionVisible = ref(false)
+const batchOperationsVisible = ref(false)
+const batchOperationId = ref('')
+const initialBatchClusterIds = computed(() => {
+  const fromQuery = parseClusterIds(route.query.clusterIds)
+  if (fromQuery.length) return fromQuery
+  return selectedClusterId.value ? [selectedClusterId.value] : []
+})
+function openBatchOperation(id = '') {
+  batchOperationId.value = id
+  batchOperationsVisible.value = true
+}
 const historyDialogVisible = ref(false)
 const historyList = ref<InspectionHistoryItem[]>([])
 const historyLoading = ref(false)
 const historyPage = ref(1)
 const historyPageSize = ref(10)
 const historyTotal = ref(0)
+const pagePreferences = useKubernetesPreferences({ page: 'inspection', cluster: selectedClusterId, fields: { activeTab: preferenceField(activeTab, { values: ['overview', 'cluster', 'nodes', 'workloads', 'network', 'storage', 'security', 'capacity', 'events'] }), historyPageSize: preferenceField(historyPageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 }) } })
 
 // 进度条颜色
 const progressColors = [
@@ -723,8 +748,8 @@ const progressColors = [
 
 // 表格头样式
 const tableHeaderStyle = {
-  background: '#000',
-  color: '#fff',
+  background: '#fafbfc',
+  color: '#606266',
   fontSize: '14px',
   fontWeight: '600'
 }
@@ -823,7 +848,7 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0 && !selectedClusterId.value) {
-      selectedClusterId.value = clusterList.value[0].id
+      selectedClusterId.value = pagePreferences.resolveCluster(clusterList.value)
     }
   } catch (error: any) {
     ElMessage.error('获取集群列表失败: ' + (error.message || '未知错误'))
@@ -980,57 +1005,11 @@ onMounted(() => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 16px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .cluster-select {
   width: 280px;
@@ -1512,14 +1491,7 @@ onMounted(() => {
     grid-template-columns: 1fr;
   }
 
-  .page-header {
-    flex-direction: column;
-    gap: 16px;
-  }
 
-  .header-actions {
-    flex-wrap: wrap;
-  }
 
   .cluster-select {
     width: 100%;

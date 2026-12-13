@@ -1,17 +1,8 @@
 <template>
   <div class="config-container">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Key /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">配置管理</h2>
-          <p class="page-subtitle">管理 Kubernetes ConfigMaps、Secrets 和其他配置资源</p>
-        </div>
-      </div>
-      <div class="header-actions">
+    <KubernetesPageHeader title="配置管理" description="管理 Kubernetes ConfigMaps、Secrets 和其他配置资源" :icon="Key">
+      <template #actions>
         <el-select
           v-model="selectedClusterId"
           placeholder="选择集群"
@@ -32,15 +23,17 @@
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
         </el-button>
-      </div>
-    </div>
+      </template>
+    </KubernetesPageHeader>
 
     <!-- 配置类型标签 -->
-    <div class="config-types-bar">
-      <div
+    <KubernetesViewBar aria-label="配置管理视图">
+      <button
+        type="button"
         v-for="type in configTypes"
         :key="type.value"
-        :class="['type-tab', { active: activeTab === type.value }]"
+        :class="['k8s-view-tab', 'type-tab', { active: activeTab === type.value }]"
+        :aria-pressed="activeTab === type.value"
         @click="handleTabChange(type.value)"
       >
         <el-icon class="type-icon">
@@ -48,14 +41,15 @@
         </el-icon>
         <span class="type-label">{{ type.label }}</span>
         <span v-if="type.count !== undefined" class="type-count">({{ type.count }})</span>
-      </div>
-    </div>
+      </button>
+    </KubernetesViewBar>
 
     <!-- 内容区域 -->
     <div class="content-wrapper">
       <!-- ConfigMaps -->
       <ConfigMapList
         v-show="activeTab === 'configmaps' && selectedClusterId"
+        :preference-active="activeTab === 'configmaps'"
         ref="configMapListRef"
         :clusterId="selectedClusterId"
         @edit="handleEditConfigMap"
@@ -67,6 +61,7 @@
       <!-- Secrets -->
       <SecretList
         v-show="activeTab === 'secrets' && selectedClusterId"
+        :preference-active="activeTab === 'secrets'"
         ref="secretListRef"
         :clusterId="selectedClusterId"
         @edit="handleEditSecret"
@@ -78,8 +73,10 @@
       <!-- ResourceQuotas -->
       <ResourceQuotaList
         v-show="activeTab === 'resourcequotas' && selectedClusterId"
+        :preference-active="activeTab === 'resourcequotas'"
         ref="resourceQuotaListRef"
         :clusterId="selectedClusterId"
+        @yaml="handleEditResourceQuotaYAML"
         @refresh="loadCurrentResources"
         @count-update="(count) => updateCount('resourcequotas', count)"
       />
@@ -87,8 +84,10 @@
       <!-- LimitRanges -->
       <LimitRangeList
         v-show="activeTab === 'limitranges' && selectedClusterId"
+        :preference-active="activeTab === 'limitranges'"
         ref="limitRangeListRef"
         :clusterId="selectedClusterId"
+        @yaml="handleEditLimitRangeYAML"
         @refresh="loadCurrentResources"
         @count-update="(count) => updateCount('limitranges', count)"
       />
@@ -96,8 +95,10 @@
       <!-- HPA -->
       <HPAList
         v-show="activeTab === 'hpa' && selectedClusterId"
+        :preference-active="activeTab === 'hpa'"
         ref="hpaListRef"
         :clusterId="selectedClusterId"
+        @yaml="handleEditHPAYAML"
         @refresh="loadCurrentResources"
         @count-update="(count) => updateCount('hpa', count)"
       />
@@ -105,16 +106,27 @@
       <!-- PodDisruptionBudgets -->
       <PodDisruptionBudgetList
         v-show="activeTab === 'pdb' && selectedClusterId"
+        :preference-active="activeTab === 'pdb'"
         ref="pdbListRef"
         :clusterId="selectedClusterId"
+        @yaml="handleEditPDBYAML"
         @refresh="loadCurrentResources"
         @count-update="(count) => updateCount('pdb', count)"
       />
     </div>
+
+    <ResourceYamlDialog
+      v-model:visible="resourceYamlVisible"
+      :target="selectedYamlTarget"
+      @saved="loadCurrentResources"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import KubernetesViewBar from './components/KubernetesViewBar.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -126,8 +138,9 @@ import {
   Operation,
   TrendCharts
 } from '@element-plus/icons-vue'
-import { getClusterList, type Cluster } from '@/api/kubernetes'
+import { getClusterList, type Cluster, type ResourceYamlTarget } from '@/api/kubernetes'
 import axios from 'axios'
+import ResourceYamlDialog from './components/ResourceYamlDialog.vue'
 import ConfigMapList from './config-components/ConfigMapList.vue'
 import SecretList from './config-components/SecretList.vue'
 import ResourceQuotaList from './config-components/ResourceQuotaList.vue'
@@ -155,6 +168,9 @@ const configTypes = ref<ConfigType[]>([
 const clusterList = ref<Cluster[]>([])
 const selectedClusterId = ref<number>()
 const activeTab = ref('configmaps')
+const pagePreferences = useKubernetesPreferences({ page: 'config', cluster: selectedClusterId, fields: { activeTab: preferenceField(activeTab, { query: 'tab', values: ['configmaps', 'secrets', 'resourcequotas', 'limitranges', 'hpa', 'pdb'] }) } })
+const resourceYamlVisible = ref(false)
+const selectedYamlTarget = ref<ResourceYamlTarget | null>(null)
 
 // 子组件引用
 const configMapListRef = ref()
@@ -170,14 +186,7 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0) {
-      const savedClusterId = localStorage.getItem('config_selected_cluster_id')
-      if (savedClusterId) {
-        const savedId = parseInt(savedClusterId)
-        const exists = clusterList.value.some(c => c.id === savedId)
-        selectedClusterId.value = exists ? savedId : clusterList.value[0].id
-      } else {
-        selectedClusterId.value = clusterList.value[0].id
-      }
+      selectedClusterId.value = pagePreferences.resolveCluster(clusterList.value)
     }
   } catch (error) {
     ElMessage.error('获取集群列表失败')
@@ -186,15 +195,12 @@ const loadClusters = async () => {
 
 // 切换集群
 const handleClusterChange = async () => {
-  if (selectedClusterId.value) {
-    localStorage.setItem('config_selected_cluster_id', selectedClusterId.value.toString())
-  }
+  // The shared preference layer records the selected cluster.
 }
 
 // Tab 切换
 const handleTabChange = (tab: string) => {
   activeTab.value = tab
-  localStorage.setItem('config_active_tab', tab)
 }
 
 // 加载当前资源
@@ -230,7 +236,16 @@ const handleEditConfigMap = (configMap: any) => {
 }
 
 const handleEditConfigMapYAML = (configMap: any) => {
-  ElMessage.info('编辑 ConfigMap YAML 功能开发中...')
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'configmaps',
+    kind: 'ConfigMap',
+    namespace: configMap.namespace,
+    namespaced: true,
+    name: configMap.name
+  })
 }
 
 // Secret 操作
@@ -239,7 +254,78 @@ const handleEditSecret = (secret: any) => {
 }
 
 const handleEditSecretYAML = (secret: any) => {
-  ElMessage.info('编辑 Secret YAML 功能开发中...')
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'secrets',
+    kind: 'Secret',
+    namespace: secret.namespace,
+    namespaced: true,
+    name: secret.name,
+    sensitive: true
+  })
+}
+
+const handleEditResourceQuotaYAML = (row: any) => {
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'resourcequotas',
+    kind: 'ResourceQuota',
+    namespace: row.namespace,
+    namespaced: true,
+    name: row.name
+  })
+}
+
+const handleEditLimitRangeYAML = (row: any) => {
+  openResourceYaml({
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'limitranges',
+    kind: 'LimitRange',
+    namespace: row.namespace,
+    namespaced: true,
+    name: row.name
+  })
+}
+
+const handleEditHPAYAML = (row: any) => {
+  openResourceYaml({
+    apiGroup: 'autoscaling',
+    apiVersion: 'autoscaling/v1',
+    version: 'v1',
+    resource: 'horizontalpodautoscalers',
+    kind: 'HorizontalPodAutoscaler',
+    namespace: row.namespace,
+    namespaced: true,
+    name: row.name
+  })
+}
+
+const handleEditPDBYAML = (row: any) => {
+  openResourceYaml({
+    apiGroup: 'policy',
+    apiVersion: 'policy/v1',
+    version: 'v1',
+    resource: 'poddisruptionbudgets',
+    kind: 'PodDisruptionBudget',
+    namespace: row.namespace,
+    namespaced: true,
+    name: row.name
+  })
+}
+
+const openResourceYaml = (partial: Omit<ResourceYamlTarget, 'clusterId'>) => {
+  if (!selectedClusterId.value) return
+  selectedYamlTarget.value = {
+    clusterId: selectedClusterId.value,
+    ...partial
+  }
+  resourceYamlVisible.value = true
 }
 
 // 更新数量
@@ -252,10 +338,7 @@ const updateCount = (type: string, count: number) => {
 
 onMounted(() => {
   loadClusters()
-  const savedTab = localStorage.getItem('config_active_tab')
-  if (savedTab) {
-    activeTab.value = savedTab
-  }
+
 })
 </script>
 
@@ -266,57 +349,11 @@ onMounted(() => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 16px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .cluster-select {
   width: 280px;
@@ -341,49 +378,14 @@ onMounted(() => {
 }
 
 /* 配置类型标签栏 */
-.config-types-bar {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 12px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  flex-wrap: wrap;
-}
 
-.type-tab {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #1a1a1a;
-  color: #fff;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.3s ease;
-  font-size: 14px;
-  font-weight: 500;
-}
 
-.type-tab:hover {
-  background: #2a2a2a;
-}
 
-.type-tab.active {
-  background: #d4af37;
-  color: #000;
-  border: 1px solid #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3);
-}
 
 .type-icon {
   font-size: 16px;
 }
 
-.type-label {
-  white-space: nowrap;
-}
 
 .type-count {
   font-size: 12px;

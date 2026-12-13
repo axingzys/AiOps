@@ -23,6 +23,9 @@ import "context"
 
 // Repository MFA数据仓库接口
 type Repository interface {
+	WithUserSession(ctx context.Context, userID uint, version uint64, operation func(Repository) error) error
+	ResetForUser(ctx context.Context, userID uint) error
+
 	// GetUserMFA 获取用户的MFA配置
 	GetUserMFA(ctx context.Context, userID uint) (*UserMFA, error)
 

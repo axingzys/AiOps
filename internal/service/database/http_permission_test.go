@@ -13,19 +13,20 @@ import (
 )
 
 type fakeDatabasePermissionRepo struct {
-	hasRules            bool
-	admin               bool
-	allowedIDs          []uint
-	permissions         map[uint]uint
-	err                 error
-	deleteErr           error
-	validateErr         error
-	validatedRoleID     uint
-	validatedInstanceID uint
-	upserted            *dbbiz.DatabaseInstancePermission
-	deletedID           uint
-	byID                *dbbiz.DatabaseInstancePermissionVO
-	byRoleInstance      *dbbiz.DatabaseInstancePermissionVO
+	hasRules               bool
+	admin                  bool
+	allowedIDs             []uint
+	allowedIDsByPermission map[uint][]uint
+	permissions            map[uint]uint
+	err                    error
+	deleteErr              error
+	validateErr            error
+	validatedRoleID        uint
+	validatedInstanceID    uint
+	upserted               *dbbiz.DatabaseInstancePermission
+	deletedID              uint
+	byID                   *dbbiz.DatabaseInstancePermissionVO
+	byRoleInstance         *dbbiz.DatabaseInstancePermissionVO
 }
 
 func (r *fakeDatabasePermissionRepo) HasAnyRules(context.Context) (bool, error) {
@@ -46,7 +47,10 @@ func (r *fakeDatabasePermissionRepo) GetUserInstancePermissions(_ context.Contex
 	return r.permissions[instanceID], nil
 }
 
-func (r *fakeDatabasePermissionRepo) GetUserAccessibleInstanceIDs(context.Context, uint, uint) ([]uint, error) {
+func (r *fakeDatabasePermissionRepo) GetUserAccessibleInstanceIDs(_ context.Context, _ uint, required uint) ([]uint, error) {
+	if r.allowedIDsByPermission != nil {
+		return r.allowedIDsByPermission[required], r.err
+	}
 	return r.allowedIDs, r.err
 }
 

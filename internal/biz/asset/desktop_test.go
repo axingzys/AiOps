@@ -109,7 +109,7 @@ func TestReconcileStaleOpenSessionsMarksTimeout(t *testing.T) {
 	now := time.Date(2026, 4, 26, 12, 0, 0, 0, time.UTC)
 	updatedAt := now.Add(-5 * time.Minute)
 	session := &DesktopSession{ID: 22, UserID: 7, Status: "active", UpdatedAt: updatedAt}
-	repo := &fakeDesktopSessionRepo{staleSessions: []*DesktopSession{session}}
+	repo := &fakeDesktopSessionRepo{staleSessions: []*DesktopSession{session}, sessions: map[uint]*DesktopSession{22: session}}
 	uc := NewDesktopSessionUseCase(nil, nil, repo, conf.DesktopConfig{})
 
 	closed, err := uc.ReconcileStaleOpenSessions(context.Background(), now)

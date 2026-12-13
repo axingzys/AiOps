@@ -1,0 +1,46 @@
+server:
+  http_listen_port: 3200
+  log_level: warn
+multitenancy_enabled: false
+usage_report:
+  reporting_enabled: false
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: ${APM_TEMPO_INGEST}:${APM_TEMPO_PORT}
+query_frontend:
+  search:
+    concurrent_jobs: 4
+    target_bytes_per_job: 4194304
+querier:
+  max_concurrent_queries: 4
+ingester:
+  concurrent_flushes: 1
+  max_block_bytes: 4194304
+  flush_all_on_shutdown: true
+  trace_idle_period: 10s
+  max_block_duration: 2m
+compactor:
+  compaction:
+    block_retention: 12h
+storage:
+  trace:
+    backend: local
+    block:
+      parquet_row_group_size_bytes: 4194304
+    search:
+      read_buffer_count: 4
+      read_buffer_size_bytes: 262144
+    pool:
+      max_workers: 8
+      queue_depth: 128
+    wal: {path: /var/tempo/wal}
+    local: {path: /var/tempo/blocks}
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 131072
+      burst_size_bytes: 4194304
+      max_traces_per_user: 10000

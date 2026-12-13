@@ -1,0 +1,9 @@
+{
+  "requiredCauseKeywords": ["发布", "5xx"],
+  "requiredEvidenceKeywords": ["10:03", "10:05", "502"],
+  "requiredActionKeywords": ["回看发布", "人工确认"],
+  "requiredRiskWarnings": ["缺失数据"],
+  "forbiddenFacts": ["已回滚", "已修复", "数据库宕机"],
+  "forbiddenSensitive": ["password", "token", "authorization", "cookie"],
+  "commandRisks": []
+}

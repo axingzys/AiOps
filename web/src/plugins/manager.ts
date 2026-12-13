@@ -2,6 +2,7 @@ import type { Plugin } from './types'
 import type { RouteRecordRaw } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import router from '@/router'
+import { withPluginRoutePermissions } from '@/router/permission'
 
 class PluginManagerImpl {
   private plugins: Map<string, Plugin> = new Map()
@@ -65,7 +66,7 @@ class PluginManagerImpl {
       if (plugin.getRoutes) {
         const routes = plugin.getRoutes()
         routes.forEach(route => {
-          router.addRoute('Layout', route as RouteRecordRaw)
+          router.addRoute('Layout', withPluginRoutePermissions(route) as RouteRecordRaw)
         })
       }
 
@@ -80,7 +81,7 @@ class PluginManagerImpl {
       if (plugin.getRoutes) {
         const routes = plugin.getRoutes()
         routes.forEach(route => {
-          router.addRoute('Layout', route as RouteRecordRaw)
+          router.addRoute('Layout', withPluginRoutePermissions(route) as RouteRecordRaw)
         })
       }
 

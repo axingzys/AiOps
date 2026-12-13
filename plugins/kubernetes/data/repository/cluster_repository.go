@@ -20,15 +20,10 @@
 package repository
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
-	"errors"
-
 	"gorm.io/gorm"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/data/models"
 )
@@ -173,37 +168,7 @@ func (r *ClusterRepository) GetClientset(cluster *models.Cluster) (*kubernetes.C
 	return clientset, config, nil
 }
 
-// 加密密钥（必须与 biz 包中的密钥相同）
-const encryptionKey = "opshub-k8s-encrypt-key-32bytes!!"
-
 // decryptKubeConfig 解密 kubeconfig（内部使用）
 func decryptKubeConfig(cipherText string) (string, error) {
-	key := []byte(encryptionKey)
-	ciphertext, err := base64.StdEncoding.DecodeString(cipherText)
-	if err != nil {
-		return "", err
-	}
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return "", errors.New("ciphertext too short")
-	}
-
-	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plaintext), nil
+	return DecryptKubeConfig(cipherText)
 }

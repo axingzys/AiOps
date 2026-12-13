@@ -109,6 +109,64 @@ CREATE TABLE `alert_logs` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `alert_incidents`
+--
+
+DROP TABLE IF EXISTS `alert_incidents`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `alert_incidents` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `fingerprint` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `rule_id` bigint unsigned NOT NULL,
+  `resource_type` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'host',
+  `resource_id` bigint unsigned NOT NULL,
+  `resource_name` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `resource_target` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `host_id` bigint unsigned NOT NULL,
+  `metric` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `dimension_key` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `dimension_value` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `severity` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `status` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `current_value` double DEFAULT NULL,
+  `threshold_value` double DEFAULT NULL,
+  `recover_threshold_value` double DEFAULT NULL,
+  `starts_at` datetime(3) DEFAULT NULL,
+  `ends_at` datetime(3) DEFAULT NULL,
+  `first_triggered_at` datetime(3) DEFAULT NULL,
+  `last_evaluated_at` datetime(3) DEFAULT NULL,
+  `last_state_change_at` datetime(3) DEFAULT NULL,
+  `last_notified_at` datetime(3) DEFAULT NULL,
+  `resolved_at` datetime(3) DEFAULT NULL,
+  `acknowledged_at` datetime(3) DEFAULT NULL,
+  `acknowledged_by` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `acknowledgement` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `suppressed_until` datetime(3) DEFAULT NULL,
+  `notify_count` bigint DEFAULT '0',
+  `eval_count` bigint DEFAULT '0',
+  `consecutive_trigger_count` bigint DEFAULT '0',
+  `consecutive_recover_count` bigint DEFAULT '0',
+  `summary` varchar(512) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `labels_json` json DEFAULT NULL,
+  `annotations_json` json DEFAULT NULL,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `idx_alert_incidents_fingerprint` (`fingerprint`),
+  KEY `idx_alert_incidents_rule_id` (`rule_id`),
+  KEY `idx_alert_incident_resource` (`resource_type`,`resource_id`),
+  KEY `idx_alert_incidents_host_id` (`host_id`),
+  KEY `idx_alert_incidents_metric` (`metric`),
+  KEY `idx_alert_incidents_severity` (`severity`),
+  KEY `idx_alert_incidents_status` (`status`),
+  KEY `idx_alert_incidents_last_evaluated_at` (`last_evaluated_at`),
+  KEY `idx_alert_incidents_resolved_at` (`resolved_at`),
+  KEY `idx_alert_incidents_suppressed_until` (`suppressed_until`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `alert_receiver_channels`
 --
 
@@ -367,6 +425,7 @@ CREATE TABLE `asset_host_inventory` (
   `disks_json` json DEFAULT NULL COMMENT '磁盘详情',
   `top_processes_json` json DEFAULT NULL COMMENT '进程快照',
   `listening_ports_json` json DEFAULT NULL COMMENT '监听端口快照',
+  `watch_results_json` json DEFAULT NULL COMMENT '关键进程端口监控结果',
   `config_summary_json` json DEFAULT NULL COMMENT '配置摘要',
   `collected_at` datetime(3) DEFAULT NULL COMMENT '采集时间',
   PRIMARY KEY (`id`),
@@ -553,13 +612,30 @@ CREATE TABLE `host_alert_rules` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `name` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
   `host_id` bigint unsigned DEFAULT NULL,
+  `host_ids_json` json DEFAULT NULL COMMENT '指定主机ID列表',
   `metric` varchar(50) COLLATE utf8mb4_unicode_ci NOT NULL,
   `threshold` double NOT NULL,
   `alert_interval` bigint DEFAULT '600',
+  `window_seconds` bigint DEFAULT '300',
+  `aggregation` varchar(16) COLLATE utf8mb4_unicode_ci DEFAULT 'avg',
+  `trigger_count` bigint DEFAULT '1',
+  `trigger_total` bigint DEFAULT '1',
+  `recover_threshold` double DEFAULT NULL,
+  `recover_count` bigint DEFAULT '1',
+  `repeat_interval` bigint DEFAULT '600',
+  `datasource` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT 'db_snapshot',
+  `dimension_key` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `dimension_value` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `no_data_policy` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT 'ignore',
   `severity` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT 'warning',
   `enabled` tinyint(1) DEFAULT '1',
   `description` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `channel_ids_json` json DEFAULT NULL COMMENT '告警通道ID列表',
+  `watch_config_json` json DEFAULT NULL COMMENT '进程或端口监控配置',
+  `maintenance_windows_json` json DEFAULT NULL COMMENT '维护窗口配置',
+  `suppress_for_minutes` bigint DEFAULT '0' COMMENT '触发后抑制重复通知分钟数',
+  `group_key` varchar(128) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '告警分组键模板',
+  `notification_template` text COLLATE utf8mb4_unicode_ci COMMENT '通知消息模板',
   `created_at` datetime(3) DEFAULT NULL,
   `updated_at` datetime(3) DEFAULT NULL,
   PRIMARY KEY (`id`),

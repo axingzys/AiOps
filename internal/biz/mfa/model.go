@@ -32,14 +32,18 @@ const (
 
 // UserMFA 用户MFA配置（对应 mfa_settings 表）
 type UserMFA struct {
-	ID           uint       `gorm:"primaryKey" json:"id"`
-	UserID       uint       `gorm:"uniqueIndex;not null" json:"userId"`
-	TOTPEnabled  bool       `gorm:"column:totp_enabled;default:false" json:"totpEnabled"`
-	TOTPSecret   string     `gorm:"column:totp_secret;type:varchar(255)" json:"-"` // 加密存储
-	TOTPVerified bool       `gorm:"column:totp_verified;default:false" json:"totpVerified"`
-	BackupCodes  string     `gorm:"type:text" json:"-"` // 加密存储的备用码JSON
-	CreatedAt    time.Time  `json:"createdAt"`
-	UpdatedAt    time.Time  `json:"updatedAt"`
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	UserID              uint       `gorm:"uniqueIndex;not null" json:"userId"`
+	TOTPEnabled         bool       `gorm:"column:totp_enabled;default:false" json:"totpEnabled"`
+	TOTPSecret          string     `gorm:"column:totp_secret;type:varchar(255)" json:"-"` // 加密存储
+	TOTPVerified        bool       `gorm:"column:totp_verified;default:false" json:"totpVerified"`
+	BackupCodes         string     `gorm:"type:text" json:"-"` // 加密存储的备用码JSON
+	PendingSecret       string     `gorm:"type:varchar(255)" json:"-"`
+	EnrollmentID        string     `gorm:"type:varchar(64)" json:"-"`
+	EnrollmentExpiresAt *time.Time `json:"-"`
+	EnrollmentVersion   uint64     `gorm:"not null;default:0" json:"-"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	UpdatedAt           time.Time  `json:"updatedAt"`
 }
 
 // TableName 指定表名
@@ -54,15 +58,15 @@ func (m *UserMFA) IsEnabled() bool {
 
 // MFALog MFA验证日志
 type MFALog struct {
-	ID         uint      `gorm:"primaryKey" json:"id"`
-	UserID     uint      `gorm:"index;not null" json:"userId"`
-	MFAType    MFAType   `gorm:"type:varchar(20)" json:"mfaType"`
-	Action     string    `gorm:"type:varchar(20);not null" json:"action"` // verify/enable/disable/setup
-	IPAddress  string    `gorm:"type:varchar(45)" json:"ipAddress"`
-	UserAgent  string    `gorm:"type:varchar(500)" json:"userAgent"`
-	Success    bool      `gorm:"default:false" json:"success"`
-	Message    string    `gorm:"type:varchar(255)" json:"message"`
-	CreatedAt  time.Time `json:"createdAt"`
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	UserID    uint      `gorm:"index;not null" json:"userId"`
+	MFAType   MFAType   `gorm:"type:varchar(20)" json:"mfaType"`
+	Action    string    `gorm:"type:varchar(20);not null" json:"action"` // verify/enable/disable/setup
+	IPAddress string    `gorm:"type:varchar(45)" json:"ipAddress"`
+	UserAgent string    `gorm:"type:varchar(500)" json:"userAgent"`
+	Success   bool      `gorm:"default:false" json:"success"`
+	Message   string    `gorm:"type:varchar(255)" json:"message"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // TableName 指定表名
@@ -72,36 +76,38 @@ func (MFALog) TableName() string {
 
 // MFASetupResponse MFA设置响应
 type MFASetupResponse struct {
-	Secret     string `json:"secret"`
-	QRCodeURL  string `json:"qrCodeUrl"`
-	ManualCode string `json:"manualCode"`
+	Secret       string `json:"secret"`
+	QRCodeURL    string `json:"qrCodeUrl"`
+	ManualCode   string `json:"manualCode"`
+	EnrollmentID string `json:"enrollmentId"`
 }
 
 // MFAStatusResponse MFA状态响应
 type MFAStatusResponse struct {
-	IsEnabled  bool      `json:"isEnabled"`
-	MFAType    MFAType   `json:"mfaType"`
+	IsEnabled  bool       `json:"isEnabled"`
+	MFAType    MFAType    `json:"mfaType"`
 	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
-	HasBackup  bool      `json:"hasBackup"`
+	HasBackup  bool       `json:"hasBackup"`
 }
 
 // BackupCode 备用码
 type BackupCode struct {
-	Code    string `json:"code"`
-	Used    bool   `json:"used"`
-	UsedAt  *time.Time `json:"usedAt,omitempty"`
+	Code   string     `json:"code"`
+	Used   bool       `json:"used"`
+	UsedAt *time.Time `json:"usedAt,omitempty"`
 }
 
 // TrustedDevice MFA信任设备（对应 mfa_trusted_devices 表）
 type TrustedDevice struct {
-	ID              uint      `gorm:"primaryKey" json:"id"`
-	UserID          uint      `gorm:"index;not null" json:"userId"`
-	DeviceToken     string    `gorm:"type:varchar(255);uniqueIndex;not null" json:"-"`
-	DeviceName      string    `gorm:"type:varchar(255)" json:"deviceName"`
-	IPAddress       string    `gorm:"type:varchar(45)" json:"ipAddress"`
-	LastVerifiedAt  time.Time `json:"lastVerifiedAt"`
-	ExpiresAt       time.Time `gorm:"index" json:"expiresAt"`
-	CreatedAt       time.Time `json:"createdAt"`
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	UserID         uint      `gorm:"index;not null" json:"userId"`
+	TokenVersion   uint64    `gorm:"not null;default:0" json:"-"`
+	DeviceToken    string    `gorm:"type:varchar(255);uniqueIndex;not null" json:"-"`
+	DeviceName     string    `gorm:"type:varchar(255)" json:"deviceName"`
+	IPAddress      string    `gorm:"type:varchar(45)" json:"ipAddress"`
+	LastVerifiedAt time.Time `json:"lastVerifiedAt"`
+	ExpiresAt      time.Time `gorm:"index" json:"expiresAt"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // TableName 指定表名

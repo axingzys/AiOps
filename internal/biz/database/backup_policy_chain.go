@@ -294,6 +294,7 @@ func (uc *UseCase) runBackupPolicySyntheticFull(ctx context.Context, id uint, op
 		RunnerHostID:     host.ID,
 		RunnerID:         runnerIDForHost(host),
 		SourceInstanceID: sourceInstance.ID,
+		PolicyID:         policy.ID,
 		Status:           DatabaseRunnerJobStatusQueued,
 		AllowedCommand:   DatabaseRunnerAllowedCommandMySQLSyntheticFull,
 		CommandSummary:   syntheticFullCommandSummary(policy, instance, triggerReason),
@@ -705,6 +706,13 @@ func (uc *UseCase) buildSyntheticFullPreview(policy *DatabaseBackupPolicyConfig,
 		preview.BlockingReasons = append(preview.BlockingReasons, fmt.Sprintf("当前可合成增量数 %d，小于规则要求 %d", len(incrementals), rule.MergeOldestIncrementals))
 	}
 	limit := rule.MergeOldestIncrementals
+	// An automatic synthetic full must replace a complete chain. Merging only
+	// its oldest window would leave newer incrementals pointing at an artifact
+	// that is no longer their direct parent.
+	if rule.AutoRun && len(incrementals) > limit {
+		limit = len(incrementals)
+		preview.MergeIncrementalCount = limit
+	}
 	if limit > len(incrementals) {
 		limit = len(incrementals)
 	}

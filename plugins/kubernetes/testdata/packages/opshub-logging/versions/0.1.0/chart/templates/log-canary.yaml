@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-log-canary
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "opshub-logging.labels" . | nindent 4 }}
+    app.kubernetes.io/component: log-canary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "opshub-logging.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: log-canary
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "opshub-logging.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: log-canary
+        opshub.io/log-canary: "true"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: log-canary
+          image: {{ printf "%s@%s" .Values.opshub.canary.image.repository .Values.opshub.canary.image.digest | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              while true; do
+                printf '{"opshub_canary":"%s","package_version":"%s"}\n' "{{ .Values.opshub.canary.marker }}" "{{ .Chart.Version }}"
+                sleep {{ .Values.opshub.canary.intervalSeconds }}
+              done
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 25m, memory: 32Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+      terminationGracePeriodSeconds: 5

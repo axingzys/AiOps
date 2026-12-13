@@ -64,7 +64,7 @@
             <el-input-number
               v-model="maxCount"
               :min="1"
-              :max="1000"
+              :max="100"
               size="default"
               :disabled="tracing"
               style="width: 120px"
@@ -86,7 +86,7 @@
           </el-button>
           <el-button
             @click="stopTrace"
-            :disabled="!tracing"
+            :disabled="!tracing && !starting"
             type="danger"
           >
             <el-icon><VideoPause /></el-icon> 停止追踪
@@ -149,7 +149,7 @@
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, VideoPlay, VideoPause, Delete, Folder, Promotion, Filter, Search, Loading } from '@element-plus/icons-vue'
-import { createArthasWebSocket, executeArthasCommand, type ArthasWSMessage } from '@/api/arthas'
+import { useArthasCommand } from './composables/useArthasCommand'
 
 const props = defineProps<{
   clusterId: number | null
@@ -157,6 +157,7 @@ const props = defineProps<{
   pod: string
   container: string
   processId: string
+  podUid?: string
   attached: boolean
 }>()
 
@@ -168,158 +169,20 @@ const maxCount = ref(100)
 const skipJDKMethod = ref(true)
 
 // 状态
-const tracing = ref(false)
-const starting = ref(false)
-const traceCount = ref(0)
+const command = useArthasCommand(props, 'trace')
+const tracing = command.running
+const starting = command.starting
+const traceCount = command.count
 const showHelp = ref<string[]>([])
-const rawOutput = ref('')  // 使用原始字符串而不是数组
+const rawOutput = command.rawOutput
 const outputRef = ref<HTMLElement | null>(null)
 
-// WebSocket 连接
-let ws: WebSocket | null = null
+const cleanOutput = command.cleanOutput
+const outputLineCount = computed(() => rawOutput.value.split('\n').length)
 
-// 计算输出行数
-const outputLineCount = computed(() => {
-  return rawOutput.value.split('\n').length
-})
-
-// 清理输出中的 ANSI 转义码
-const cleanOutput = computed(() => {
-  return rawOutput.value
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\[\d+;\d+m/g, '')
-    .replace(/\[\d+m/g, '')
-    .replace(/\[0m/g, '')
-    .replace(/\[m/g, '')
-})
-
-// 构建 trace 命令
-const buildTraceCommand = (): string => {
-  let cmd = `trace ${classPattern.value} ${methodPattern.value}`
-
-  // 添加条件表达式
-  if (condition.value) {
-    cmd += ` '${condition.value}'`
-  }
-
-  // 添加选项
-  cmd += ` -n ${maxCount.value}`
-
-  if (skipJDKMethod.value) {
-    cmd += ' --skipJDKMethod'
-  }
-
-  return cmd
-}
-
-// 开始追踪
-const startTrace = async () => {
-  if (!classPattern.value || !methodPattern.value) {
-    ElMessage.warning('请输入类名和方法名')
-    return
-  }
-
-  if (!props.clusterId || !props.namespace || !props.pod || !props.container) {
-    ElMessage.warning('请先选择 Pod 和容器')
-    return
-  }
-
-  starting.value = true
-  traceCount.value = 0
-  rawOutput.value = ''
-
-  try {
-    // 创建 WebSocket 连接
-    ws = createArthasWebSocket({
-      clusterId: props.clusterId,
-      namespace: props.namespace,
-      pod: props.pod,
-      container: props.container,
-      processId: props.processId
-    })
-
-    ws.onopen = () => {
-      // 发送 trace 命令
-      const command = buildTraceCommand()
-      rawOutput.value = `[INFO] 执行命令: ${command}\n\n`
-
-      const msg: ArthasWSMessage = {
-        type: 'command',
-        command: command
-      }
-      ws?.send(JSON.stringify(msg))
-      tracing.value = true
-      starting.value = false
-      ElMessage.success('开始追踪')
-    }
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data)
-        if (data.type === 'output') {
-          // 追踪输出 - 直接追加到原始输出
-          const content = data.content
-          rawOutput.value += content
-
-          // 统计追踪次数（通过检测特定模式）
-          if (content.includes('---ts=') || content.includes('`---')) {
-            traceCount.value++
-          }
-
-          // 自动滚动到底部
-          scrollToBottom()
-        } else if (data.type === 'error') {
-          rawOutput.value += `\n[ERROR] ${data.content}\n`
-          ElMessage.error(data.content)
-        } else if (data.type === 'info') {
-          rawOutput.value += `[INFO] ${data.content}\n`
-        }
-      } catch (e) {
-        // 如果不是 JSON，直接追加原始数据
-        rawOutput.value += event.data
-      }
-    }
-
-    ws.onerror = (error) => {
-      rawOutput.value += '\n[ERROR] WebSocket 连接错误\n'
-      tracing.value = false
-      starting.value = false
-      ElMessage.error('WebSocket 连接失败')
-    }
-
-    ws.onclose = () => {
-      tracing.value = false
-      starting.value = false
-      rawOutput.value += '\n[INFO] 追踪已停止\n'
-    }
-
-  } catch (error: any) {
-    ElMessage.error('启动追踪失败: ' + (error.message || '未知错误'))
-    starting.value = false
-  }
-}
-
-// 停止追踪
-const stopTrace = () => {
-  if (ws) {
-    const msg: ArthasWSMessage = {
-      type: 'stop'
-    }
-    ws.send(JSON.stringify(msg))
-    ws.close()
-    ws = null
-  }
-  tracing.value = false
-  rawOutput.value += '\n[INFO] 用户停止追踪\n'
-  ElMessage.info('已停止追踪')
-}
-
-// 清空输出
-const clearOutput = () => {
-  rawOutput.value = ''
-  traceCount.value = 0
-}
+const startTrace = () => command.start({ classPattern: classPattern.value, methodPattern: methodPattern.value, condition: condition.value, maxCount: maxCount.value, skipJDKMethod: skipJDKMethod.value })
+const stopTrace = command.stop
+const clearOutput = command.clear
 
 // 滚动到底部
 const scrollToBottom = async () => {
@@ -329,22 +192,7 @@ const scrollToBottom = async () => {
   }
 }
 
-// 组件卸载时清理
-onUnmounted(() => {
-  if (ws) {
-    ws.close()
-    ws = null
-  }
-})
-
-// 监听 attached 状态变化
-watch(() => props.attached, (newVal) => {
-  if (!newVal && ws) {
-    ws.close()
-    ws = null
-    tracing.value = false
-  }
-})
+watch(rawOutput, scrollToBottom)
 </script>
 
 <style scoped>

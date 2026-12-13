@@ -1,17 +1,8 @@
 <template>
   <div class="workloads-container">
     <!-- 页面头部 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Tools /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">工作负载</h2>
-          <p class="page-subtitle">管理 Kubernetes 工作负载资源</p>
-        </div>
-      </div>
-      <div class="header-actions">
+    <KubernetesPageHeader title="工作负载" description="管理 Kubernetes 工作负载资源" :icon="Tools">
+      <template #actions>
         <el-select
           v-model="selectedClusterId"
           placeholder="选择集群"
@@ -28,19 +19,28 @@
             :value="cluster.id"
           />
         </el-select>
+        <el-button @click="router.push({ path: '/kubernetes/helm', query: { ...(selectedClusterId ? { clusterId: String(selectedClusterId) } : {}), ...(selectedNamespace ? { namespace: selectedNamespace } : {}) } })">
+          <el-icon style="margin-right: 6px;"><Box /></el-icon>
+          Helm 应用
+        </el-button>
         <el-button class="black-button" @click="loadWorkloads">
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
         </el-button>
-      </div>
-    </div>
+      </template>
+    </KubernetesPageHeader>
 
+    <el-alert v-if="accessError" :title="accessError" type="warning" :closable="false" show-icon>
+      <el-button link @click="refreshAccess">重新检查权限</el-button>
+    </el-alert>
     <!-- 工作负载类型标签 -->
-    <div class="workload-types-bar">
-      <div
+    <KubernetesViewBar aria-label="工作负载类型">
+      <button
+        type="button"
         v-for="type in workloadTypes"
         :key="type.value"
-        :class="['type-tab', { active: selectedType === type.value }]"
+        :class="['k8s-view-tab', 'type-tab', { active: selectedType === type.value }]"
+        :aria-pressed="selectedType === type.value"
         @click="handleTypeChange(type.value)"
       >
         <el-icon class="type-icon">
@@ -48,48 +48,45 @@
         </el-icon>
         <span class="type-label">{{ type.label }}</span>
         <span class="type-count" v-if="type.count !== undefined">({{ type.count }})</span>
-      </div>
-    </div>
+      </button>
+    </KubernetesViewBar>
 
     <!-- 操作栏 -->
-    <div class="action-bar">
-      <div class="search-section">
-        <el-input
-          v-model="searchName"
-          placeholder="搜索工作负载名称..."
-          clearable
-          @clear="handleSearch"
-          @keyup.enter="handleSearch"
-          @input="handleSearch"
-          class="search-input"
-        >
-          <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
-          </template>
-        </el-input>
+    <KubernetesFilterBar as="section" aria-label="筛选和创建工作负载">
+      <el-input
+        v-model="searchName"
+        placeholder="搜索工作负载名称..."
+        clearable
+        @clear="handleSearch"
+        @keyup.enter="handleSearch"
+        @input="handleSearch"
+        class="search-input"
+      >
+        <template #prefix>
+          <el-icon class="search-icon"><Search /></el-icon>
+        </template>
+      </el-input>
 
-        <el-select
-          v-model="selectedNamespace"
-          placeholder="所有命名空间"
-          clearable
-          filterable
-          @change="handleSearch"
-          class="namespace-select"
-        >
-          <template #prefix>
-            <el-icon class="search-icon"><FolderOpened /></el-icon>
-          </template>
-          <el-option
-            v-for="ns in namespaceList"
-            :key="ns.name"
-            :label="ns.name"
-            :value="ns.name"
-          />
-        </el-select>
-      </div>
-
-      <div class="action-buttons">
-        <el-button type="primary" @click="handleAddWorkloadYAML" class="add-button">
+      <el-select
+        v-model="selectedNamespace"
+        placeholder="全部已授权命名空间"
+        clearable
+        filterable
+        @change="handleNamespaceChange"
+        class="namespace-select"
+      >
+        <template #prefix>
+          <el-icon class="search-icon"><FolderOpened /></el-icon>
+        </template>
+        <el-option
+          v-for="ns in namespaceList"
+          :key="ns.name"
+          :label="ns.name"
+          :value="ns.name"
+        />
+      </el-select>
+      <template #actions>
+        <el-button type="primary" :disabled="!canCreateWorkload" @click="handleAddWorkloadYAML" class="add-button">
           <el-icon><Document /></el-icon>
           YAML创建
         </el-button>
@@ -97,12 +94,23 @@
         <el-button
           v-if="selectedType !== 'Pod'"
           type="success"
-          @click="handleAddWorkloadForm"
+          :disabled="!canCreateWorkload" @click="handleAddWorkloadForm"
           class="add-button-form"
         >
           <el-icon><Edit /></el-icon>
           表单创建
         </el-button>
+      </template>
+    </KubernetesFilterBar>
+
+    <div v-if="selectedNamespace" class="namespace-context-strip">
+      <div class="namespace-context-main">
+        <span class="context-muted">当前上下文</span>
+        <span class="context-value">{{ selectedCluster?.alias || selectedCluster?.name || selectedClusterId }} / {{ selectedNamespace }}</span>
+      </div>
+      <div class="namespace-context-actions">
+        <el-button link class="context-action" @click="handleShowNamespacePods">只看 Pod</el-button>
+        <el-button link class="context-action" @click="handleClearNamespaceFilter">清除命名空间筛选</el-button>
       </div>
     </div>
 
@@ -114,7 +122,7 @@
       <div class="batch-action-right">
         <el-button
           v-if="selectedType === 'Deployment' || selectedType === 'StatefulSet' || selectedType === 'DaemonSet'"
-          @click="handleBatchRestart"
+          :disabled="!canBatchWorkloads('update')" @click="handleBatchRestart"
           :loading="batchActionLoading"
           class="batch-btn"
         >
@@ -123,7 +131,7 @@
         </el-button>
         <el-button
           v-if="selectedType === 'Deployment' || selectedType === 'StatefulSet'"
-          @click="handleBatchPause"
+          :disabled="!canBatchWorkloads('update')" @click="handleBatchPause"
           :loading="batchActionLoading"
           type="warning"
           class="batch-btn"
@@ -133,7 +141,7 @@
         </el-button>
         <el-button
           v-if="selectedType === 'Deployment' || selectedType === 'StatefulSet'"
-          @click="handleBatchResume"
+          :disabled="!canBatchWorkloads('update')" @click="handleBatchResume"
           :loading="batchActionLoading"
           type="success"
           class="batch-btn"
@@ -142,7 +150,7 @@
           批量恢复
         </el-button>
         <el-button
-          @click="handleBatchDelete"
+          :disabled="!canBatchWorkloads('delete')" @click="handleBatchDelete"
           :loading="batchActionLoading"
           type="danger"
           class="batch-btn"
@@ -166,7 +174,6 @@
         :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
         :row-style="{ height: '56px' }"
         :cell-style="{ padding: '8px 0' }"
-        @selection-change="handleSelectionChange"
       >
         <!-- 选择列 -->
         <el-table-column type="selection" width="55" fixed="left" />
@@ -200,7 +207,7 @@
         <!-- Pod 专用列 -->
         <template v-if="selectedType === 'Pod'">
           <!-- CPU/内存 列 -->
-          <el-table-column label="CPU/内存" min-width="150">
+          <el-table-column label="CPU/内存配置" min-width="150">
             <template #default="{ row }">
               <div class="resource-cell">
                 <div v-if="row.cpu || row.memory" class="resource-item">
@@ -418,70 +425,164 @@
         </el-table-column>
 
         <!-- 操作列 -->
-        <el-table-column label="操作" width="180" fixed="right" align="center">
+        <el-table-column label="操作" width="365" fixed="right" align="center">
           <template #default="{ row }">
             <!-- Pod 类型工作负载的特殊菜单 -->
             <template v-if="selectedType === 'Pod'">
-              <el-popover
-                placement="bottom"
-                :width="220"
-                trigger="click"
-                @before-enter="fetchPodDetailsForMenu(row.name, row.namespace)"
-              >
-                <template #reference>
-                  <el-button link class="action-btn">
-                    <el-icon :size="18"><Edit /></el-icon>
+              <div class="action-buttons compact-actions">
+                <AIOpsTriggerButton
+                  v-if="selectedClusterId"
+                  mode="table"
+                  label="研判"
+                  :highlight="row.status !== 'Running' && row.status !== 'Succeeded'"
+                  :target="{
+                    scenario: 'k8s_pod',
+                    clusterId: selectedClusterId,
+                    namespace: row.namespace,
+                    resourceKind: 'Pod',
+                    resourceName: row.name,
+                  }"
+                />
+                <el-tooltip content="监控" placement="top">
+                  <el-button link class="action-btn" aria-label="监控" @click="openPodMonitor(row)">
+                    <el-icon :size="16"><Monitor /></el-icon>
                   </el-button>
-                </template>
-                <div v-loading="podMenuLoading" class="pod-action-menu">
-                  <template v-if="podMenuData && podMenuData.spec?.containers">
-                    <!-- 容器选项 -->
-                    <div v-for="container in podMenuData.spec.containers" :key="container.name" class="container-actions">
-                      <div class="container-name">{{ container.name }}</div>
-                      <div class="container-menu-items">
-                        <div class="menu-item" @click="handleOpenFileBrowser(row.name, container.name, row.namespace)">
-                          <el-icon><FolderOpened /></el-icon>
-                          <span>文件浏览</span>
-                        </div>
-                        <div class="menu-item" @click="handleOpenTerminal(row.name, container.name, row.namespace)">
-                          <el-icon><Monitor /></el-icon>
-                          <span>终端</span>
-                        </div>
-                        <div class="menu-item" @click="handleOpenLogs(row.name, container.name, row.namespace)">
-                          <el-icon><Document /></el-icon>
-                          <span>日志</span>
+                </el-tooltip>
+                <el-tooltip content="终端" placement="top">
+                  <el-button link class="action-btn" :disabled="!canPodAction('exec', row)" @click="openPodTerminalFromRow(row)">
+                    <el-icon :size="16"><Platform /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-button link class="action-btn" :disabled="!canPodAction('debug', row)" @click="openPodDebug(row)">调试</el-button>
+                <el-tooltip content="文件浏览" placement="top">
+                  <el-button link class="action-btn" :disabled="!canPodAction('exec', row)" @click="openPodFileBrowserFromRow(row)">
+                    <el-icon :size="16"><FolderOpened /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip content="日志查询" placement="top">
+                  <el-button link class="action-btn" aria-label="日志查询" :disabled="!canAccess('logs.query', row.namespace)" @click="openPodLogQuery(row)">
+                    <el-icon :size="16"><DocumentChecked /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-popover
+                  placement="bottom-end"
+                  :width="240"
+                  trigger="click"
+                  popper-class="workload-action-popper"
+                  @before-enter="fetchPodDetailsForMenu(row.name, row.namespace)"
+                >
+                  <template #reference>
+                    <el-button link class="action-btn" title="更多">
+                      <el-icon :size="16"><MoreFilled /></el-icon>
+                    </el-button>
+                  </template>
+                  <div v-loading="podMenuLoading" class="pod-action-menu">
+                    <template v-if="podMenuData && podMenuData.spec?.containers">
+                      <!-- 容器选项 -->
+                      <div v-for="container in podMenuData.spec.containers" :key="container.name" class="container-actions">
+                        <div class="container-name">{{ container.name }}</div>
+                        <div class="container-menu-items">
+                          <div class="menu-item" v-if="canPodAction('exec', row)" @click="handleOpenFileBrowser(row.name, container.name, row.namespace)">
+                            <el-icon><FolderOpened /></el-icon>
+                            <span>文件浏览</span>
+                          </div>
+                          <div class="menu-item" v-if="canPodAction('exec', row)" @click="handleOpenTerminal(row.name, container.name, row.namespace, podMenuData, true)">
+                            <el-icon><Monitor /></el-icon>
+                            <span>终端</span>
+                          </div>
+                          <div class="menu-item" v-if="canPodAction('logs', row)" @click="handleOpenLogs(row.name, container.name, row.namespace)">
+                            <el-icon><Document /></el-icon>
+                            <span>实时日志</span>
+                          </div>
+                          <div class="menu-item" v-if="canAccess('logs.query', row.namespace)" @click="openContainerLogQuery(row, container.name)">
+                            <el-icon><DocumentChecked /></el-icon>
+                            <span>日志查询</span>
+                          </div>
                         </div>
                       </div>
+                      <!-- 分割线 -->
+                      <el-divider style="margin: 8px 0" />
+                      <!-- 删除 Pod -->
+                      <div class="menu-item danger" v-if="canWorkload('delete', row)" @click="handleDeletePod(row.name, row.namespace)">
+                        <el-icon><Delete /></el-icon>
+                        <span>删除 Pod</span>
+                      </div>
+                    </template>
+                    <div v-else-if="!podMenuLoading" class="menu-error">
+                      加载失败
                     </div>
-                    <!-- 分割线 -->
-                    <el-divider style="margin: 8px 0" />
-                    <!-- 删除 Pod -->
-                    <div class="menu-item danger" @click="handleDeletePod(row.name, row.namespace)">
-                      <el-icon><Delete /></el-icon>
-                      <span>删除 Pod</span>
-                    </div>
-                  </template>
-                  <div v-else-if="!podMenuLoading" class="menu-error">
-                    加载失败
                   </div>
-                </div>
-              </el-popover>
+                </el-popover>
+              </div>
             </template>
             <!-- 非Pod 类型工作负载的标准操作 -->
             <template v-else>
-              <div class="action-buttons">
+              <div class="action-buttons compact-actions">
+                <AIOpsTriggerButton
+                  v-if="selectedClusterId && ['Deployment', 'StatefulSet', 'DaemonSet'].includes(selectedType)"
+                  mode="table"
+                  label="研判"
+                  :target="{
+                    scenario: 'k8s_workload',
+                    clusterId: selectedClusterId,
+                    namespace: row.namespace,
+                    resourceKind: selectedType,
+                    resourceName: row.name,
+                  }"
+                />
                 <!-- YAML 按钮 -->
-                <el-button link class="action-btn" @click="handleWorkloadYAML(row)" title="YAML">
-                  <el-icon :size="16"><Document /></el-icon>
-                </el-button>
+                <el-tooltip content="YAML" placement="top">
+                  <el-button link class="action-btn" @click="handleWorkloadYAML(row)">
+                    <el-icon :size="16"><Document /></el-icon>
+                  </el-button>
+                </el-tooltip>
                 <!-- 编辑按钮 -->
-                <el-button link class="action-btn" @click="handleWorkloadEdit(row)" title="编辑">
-                  <el-icon :size="16"><Edit /></el-icon>
-                </el-button>
-                <!-- 删除按钮 -->
-                <el-button link class="action-btn danger" @click="handleWorkloadDelete(row)" title="删除">
-                  <el-icon :size="16"><Delete /></el-icon>
-                </el-button>
+                <el-tooltip content="编辑" placement="top">
+                  <el-button link class="action-btn" :disabled="!canWorkload('patch', row)" @click="handleWorkloadEdit(row)">
+                    <el-icon :size="16"><Edit /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <!-- 监控按钮 -->
+                <el-tooltip v-if="isMonitorableWorkload(row.type)" content="监控" placement="top">
+                  <el-button link class="action-btn" aria-label="监控" @click="openWorkloadMonitor(row)">
+                    <el-icon :size="16"><Monitor /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip v-if="supportsLoggingWorkload(row.type)" content="日志查询" placement="top">
+                  <el-button link class="action-btn" aria-label="日志查询" :disabled="!canAccess('logs.query', row.namespace)" @click="openWorkloadLogQuery(row)">
+                    <el-icon :size="16"><DocumentChecked /></el-icon>
+                  </el-button>
+                </el-tooltip>
+
+                <!-- 终端按钮 -->
+                <el-tooltip v-if="supportsWorkloadTerminal(row.type)" content="终端" placement="top">
+                  <el-button link class="action-btn" :disabled="!canAccess('pods.exec', row.namespace)" @click="openWorkloadTerminalSelector(row)">
+                    <el-icon :size="16"><Platform /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-tooltip v-if="supportsWorkloadFileBrowser(row.type)" content="文件浏览" placement="top">
+                  <el-button link class="action-btn" :disabled="!canAccess('pods.files', row.namespace)" @click="openWorkloadFileBrowserSelector(row)">
+                    <el-icon :size="16"><FolderOpened /></el-icon>
+                  </el-button>
+                </el-tooltip>
+                <el-dropdown
+                  trigger="click"
+                  placement="bottom-end"
+                  popper-class="workload-action-popper"
+                  @command="(command) => handleWorkloadMoreCommand(command, row)"
+                >
+                  <el-button link class="action-btn" title="更多">
+                    <el-icon :size="16"><MoreFilled /></el-icon>
+                  </el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="delete" :disabled="!canWorkload('delete', row)">
+                        <el-icon><Delete /></el-icon>
+                        <span class="danger-menu-text">删除</span>
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </template>
           </template>
@@ -533,38 +634,14 @@
       </template>
     </el-dialog>
 
-    <!-- YAML 编辑弹窗 -->
-    <el-dialog
-      v-model="yamlDialogVisible"
-      :title="`工作负载 YAML - ${selectedWorkload?.name || ''}`"
-      width="900px"
-      class="yaml-dialog"
-    >
-      <div class="yaml-dialog-content">
-        <div class="yaml-editor-wrapper">
-          <div class="yaml-line-numbers">
-            <div v-for="line in yamlLineCount" :key="line" class="line-number">{{ line }}</div>
-          </div>
-          <textarea
-            v-model="yamlContent"
-            class="yaml-textarea"
-            placeholder="YAML 内容"
-            spellcheck="false"
-            @input="handleYamlInput"
-            @scroll="handleYamlScroll"
-            ref="yamlTextarea"
-          ></textarea>
-        </div>
-      </div>
-      <template #footer>
-        <div class="dialog-footer">
-          <el-button @click="yamlDialogVisible = false">取消</el-button>
-          <el-button type="primary" class="black-button" @click="handleSaveYAML" :loading="yamlSaving">
-            保存
-          </el-button>
-        </div>
-      </template>
-    </el-dialog>
+    <!-- YAML 查看 / 编辑 / 对比弹窗 -->
+    <WorkloadYamlDialog
+      v-model:visible="yamlDialogVisible"
+      :cluster-id="selectedClusterId"
+      :workload="selectedWorkload"
+      :readonly="!canWorkload('patch', selectedWorkload)"
+      @saved="loadWorkloads"
+    />
 
     <!-- 工作负载详情对话框 -->
     <el-dialog
@@ -576,6 +653,20 @@
       <div v-if="detailData" class="detail-wrapper">
         <!-- 基本信息区域 -->
         <div class="basic-info-section">
+          <div class="detail-toolbar">
+            <el-button size="small" :loading="detailStatusLoading" @click="refreshDetailWorkload">刷新状态</el-button>
+            <span v-if="detailStatusCheckedAt">状态读取于 {{ detailStatusCheckedAt }}</span>
+            <el-button v-if="isMonitorableWorkload(detailData.type)" size="small" class="black-button" @click="openWorkloadMonitor(detailData)">
+              <el-icon><Monitor /></el-icon>
+              监控
+            </el-button>
+            <el-button v-if="supportsLoggingWorkload(detailData.type)" size="small" @click="openWorkloadLogQuery(detailData)">
+              <el-icon><DocumentChecked /></el-icon>
+              日志查询
+            </el-button>
+          </div>
+          <el-alert v-if="detailStatusError" :title="detailStatusError" type="error" :closable="false" show-icon />
+          <el-alert v-else-if="detailRolloutStatus" :title="detailRolloutStatus.label" :description="detailRolloutStatus.message" :type="detailRolloutStatus.tone" :closable="false" show-icon />
           <!-- 第一行：名称、命名空间、存活时间 -->
           <div class="info-row">
             <div class="info-item">
@@ -655,14 +746,15 @@
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column label="CPU" width="120" align="center">
+                <el-table-column label="CPU 使用量" width="120" align="center">
                   <template #default="{ row }">
-                    <span class="resource-value">{{ getPodCPU(row) }}</span>
+                    <el-tooltip :content="getPodMetricTooltip(row)" placement="top"><span class="resource-value">{{ getPodCPU(row) }}</span></el-tooltip>
+                    <small v-if="getPodMetricStatus(row) && getPodMetricStatus(row)?.state !== 'ready'" class="monitor-sample-warning">{{ sampleStatusLabel(getPodMetricStatus(row)) }}</small>
                   </template>
                 </el-table-column>
-                <el-table-column label="内存" width="120" align="center">
+                <el-table-column label="内存使用量" width="120" align="center">
                   <template #default="{ row }">
-                    <span class="resource-value">{{ getPodMemory(row) }}</span>
+                    <el-tooltip :content="getPodMetricTooltip(row)" placement="top"><span class="resource-value">{{ getPodMemory(row) }}</span></el-tooltip>
                   </template>
                 </el-table-column>
                 <el-table-column label="重启" width="80" align="center">
@@ -677,6 +769,10 @@
                       <el-button type="primary" size="small" circle :icon="MoreFilled" />
                       <template #dropdown>
                         <el-dropdown-menu>
+                          <el-dropdown-item :command="{ action: 'monitor', pod: row.metadata?.name }">
+                            <el-icon><Monitor /></el-icon>
+                            <span>监控</span>
+                          </el-dropdown-item>
                           <el-dropdown-item v-for="container in row.spec?.containers || []" :key="container.name" disabled>
                             <div class="container-group-header">{{ container.name }}</div>
                           </el-dropdown-item>
@@ -686,7 +782,11 @@
                           </el-dropdown-item>
                           <el-dropdown-item v-for="container in row.spec?.containers || []" :key="`logs-${container.name}`" :command="{ action: 'logs', container: container.name, pod: row.metadata?.name }">
                             <el-icon><Document /></el-icon>
-                            <span>{{ container.name }} 日志</span>
+                            <span>{{ container.name }} 实时日志</span>
+                          </el-dropdown-item>
+                          <el-dropdown-item v-for="container in row.spec?.containers || []" :key="`query-logs-${container.name}`" :command="{ action: 'queryLogs', container: container.name, pod: row.metadata?.name }">
+                            <el-icon><DocumentChecked /></el-icon>
+                            <span>{{ container.name }} 日志查询</span>
                           </el-dropdown-item>
                         </el-dropdown-menu>
                       </template>
@@ -879,7 +979,7 @@
             </div>
           </el-tab-pane>
 
-          <el-tab-pane label="暂停" name="paused">
+          <el-tab-pane v-if="detailData.type === 'Deployment'" label="暂停" name="paused">
             <div class="tab-content">
               <div class="paused-content">
                 <div class="paused-header">
@@ -906,13 +1006,13 @@
                       :loading="pauseLoading"
                       active-text="已暂停"
                       inactive-text="运行中"
-                      @change="handlePauseChange"
+                      :disabled="!canWorkload('update', detailData)" @change="handlePauseChange"
                       style="--el-switch-on-color: #f56c6c; --el-switch-off-color: #67c23a;"
                     />
                   </div>
                   <div class="paused-description">
                     <el-alert
-                      :title="isWorkloadPaused ? '暂停状态下，新的 Pod 副本不会被创建，但现有的 Pod 不会被删除。' : '正常运行状态下，控制器会根据指定的副本数创建和管理 Pod。'"
+                      :title="isWorkloadPaused ? '模板发布已暂停，已有副本仍由控制器维护。恢复更新后再确认发布结果。' : '模板更新未暂停，实际发布结果请查看控制器状态和就绪副本。'"
                       :type="isWorkloadPaused ? 'warning' : 'success'"
                       :closable="false"
                       show-icon
@@ -940,8 +1040,9 @@
             </div>
           </el-tab-pane>
 
-          <el-tab-pane label="历史版本" name="revisions">
+          <el-tab-pane v-if="detailData.type === 'Deployment'" label="历史版本" name="revisions">
             <div class="tab-content">
+              <el-alert v-if="detailData.revisionHistoryError" :title="detailData.revisionHistoryError" type="warning" :closable="false" show-icon />
               <div v-if="sortedReplicaSets.length > 0" class="revisions-content">
                 <el-table :data="sortedReplicaSets" class="revisions-table" stripe>
                   <el-table-column label="版本" width="140" align="center">
@@ -1022,6 +1123,8 @@
                         </el-button>
                         <el-button
                           v-if="!isCurrentReplicaSet(row)"
+                          :disabled="!canWorkload('patch', detailData) || rollbackLoading || isWorkloadPaused || !/^[1-9]\d*$/.test(getReplicaSetRevision(row))"
+                          :loading="rollbackLoading"
                           type="warning"
                           size="small"
                           plain
@@ -1199,8 +1302,152 @@
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="editDialogVisible = false">取消</el-button>
-          <el-button type="primary" class="black-button" @click="handleSaveEdit" :loading="editSaving">
+          <el-button type="primary" class="black-button" :disabled="!canWorkload(isCreateMode ? 'create' : 'patch', editWorkloadData)" @click="handleSaveEdit" :loading="editSaving">
             保存
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- Pod 容器选择对话框 -->
+    <el-dialog
+      v-model="containerSelectVisible"
+      title="选择要进入的容器"
+      width="min(920px, 88vw)"
+      class="container-select-dialog"
+      :close-on-click-modal="false"
+    >
+      <div class="container-select-content">
+        <div class="container-select-context">
+          <span>{{ selectedCluster?.alias || selectedCluster?.name || 'k8s' }}</span>
+          <span>/</span>
+          <span>{{ containerSelectContext.namespace }}</span>
+          <span>/</span>
+          <span>{{ containerSelectContext.pod }}</span>
+        </div>
+        <el-table
+          :data="terminalContainerOptions"
+          class="container-select-table"
+          size="small"
+          highlight-current-row
+          @row-click="selectTerminalContainerRow"
+        >
+          <el-table-column width="48" align="center">
+            <template #default="{ row }">
+              <el-radio v-model="selectedContainerName" :label="row.name" />
+            </template>
+          </el-table-column>
+          <el-table-column prop="name" label="容器" min-width="160" show-overflow-tooltip>
+            <template #default="{ row }">
+              <div class="container-option-name">
+                <span>{{ row.name }}</span>
+                <el-tag v-if="row.recommended" size="small" type="success" effect="plain">推荐</el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="image" label="镜像" min-width="260" show-overflow-tooltip />
+          <el-table-column prop="roleLabel" label="判断" width="120">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.recommended ? 'success' : 'info'" effect="plain">
+                {{ row.roleLabel }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="state" label="状态" width="130">
+            <template #default="{ row }">
+              <div class="container-state-cell">
+                <span>{{ row.state }}</span>
+                <span v-if="row.reason" class="container-state-reason">{{ row.reason }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="Ready" width="86" align="center">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.ready ? 'success' : 'warning'" effect="plain">
+                {{ row.ready ? '是' : '否' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="restartCount" label="重启" width="72" align="center" />
+        </el-table>
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button @click="containerSelectVisible = false">取消</el-button>
+          <el-button
+            class="black-button"
+            type="primary"
+            :disabled="!selectedContainerName"
+            @click="confirmContainerSelection"
+          >
+            进入终端
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 工作负载 Pod 终端选择 -->
+    <el-dialog
+      v-model="workloadPodSelectVisible"
+      :title="`选择 Pod 终端 - ${workloadTerminalContext.type} ${workloadTerminalContext.namespace}/${workloadTerminalContext.name}`"
+      width="min(1040px, 92vw)"
+      :close-on-click-modal="false"
+      class="workload-terminal-pod-dialog"
+    >
+      <div class="workload-terminal-pod-tip">
+        优先展示 Running + Ready 的 Pod。DaemonSet 场景请确认节点后再进入终端。
+      </div>
+      <el-table
+        v-loading="workloadPodSelectLoading"
+        :data="workloadTerminalPods"
+        size="default"
+        class="terminal-pod-table"
+        highlight-current-row
+        @current-change="selectWorkloadTerminalPod"
+        @row-dblclick="confirmWorkloadTerminalPod"
+      >
+        <el-table-column label="Pod" min-width="260" show-overflow-tooltip>
+          <template #default="{ row }">
+            <div class="terminal-pod-name-cell">
+              <span class="terminal-pod-name">{{ row.metadata?.name }}</span>
+              <small>{{ formatAge(row.metadata?.creationTimestamp) }}</small>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="110" align="center">
+          <template #default="{ row }">
+            <el-tag :type="getPodStatusType(row.status?.phase)" size="small" effect="plain">
+              {{ getPodStatusText(row.status?.phase) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Ready" width="100" align="center">
+          <template #default="{ row }">
+            {{ getReadyContainers(row) }}/{{ row.spec?.containers?.length || 0 }}
+          </template>
+        </el-table-column>
+        <el-table-column label="重启" width="90" align="center">
+          <template #default="{ row }">
+            <span :class="{ 'restart-high': getRestartCount(row) > 5 }">{{ getRestartCount(row) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="spec.nodeName" label="节点" min-width="150" show-overflow-tooltip />
+        <el-table-column label="容器" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ (row.spec?.containers || []).map(item => item.name).join(', ') || '-' }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button @click="workloadPodSelectVisible = false">取消</el-button>
+          <el-button
+            class="black-button"
+            type="primary"
+            :disabled="!selectedWorkloadTerminalPod"
+            @click="confirmWorkloadTerminalPod"
+          >
+            进入终端
           </el-button>
         </div>
       </template>
@@ -1209,31 +1456,106 @@
     <!-- 终端对话框 -->
     <el-dialog
       v-model="terminalDialogVisible"
-      :title="`终端 - Pod: ${terminalData.pod} | 容器: ${terminalData.container}`"
-      width="90%"
+      :width="terminalDialogWidth"
       :close-on-click-modal="false"
-      class="terminal-dialog"
+      :class="['terminal-dialog', 'terminal-shell-dialog', { 'is-terminal-fullscreen': terminalFullscreen }]"
       @close="handleCloseTerminal"
       @opened="handleDialogOpened"
     >
-      <div class="terminal-container">
-        <div v-if="!terminalConnected" class="terminal-loading-overlay">
-          <el-icon class="is-loading"><Loading /></el-icon>
-          <span>正在连接终端...</span>
-        </div>
-        <div class="terminal-wrapper" ref="terminalWrapper"></div>
-      </div>
-      <template #footer>
-        <div class="dialog-footer">
-          <el-button @click="terminalDialogVisible = false">关闭</el-button>
+      <template #header>
+        <div class="terminal-dialog-header">
+          <div class="terminal-title-block">
+            <div class="terminal-title">Pod 终端</div>
+            <div class="terminal-subtitle">
+              {{ selectedCluster?.alias || selectedCluster?.name || 'k8s' }} / {{ terminalData.namespace }} / {{ terminalData.pod }} / {{ terminalData.container }}
+            </div>
+          </div>
+          <div class="terminal-header-actions">
+            <span :class="['terminal-status-pill', `is-${terminalStatus}`]">
+              <span class="terminal-status-dot"></span>
+              {{ terminalStatusText }}
+            </span>
+            <span class="terminal-meta-pill is-audit">审计中</span>
+            <el-dropdown
+              v-if="terminalContainerOptions.length > 1"
+              trigger="click"
+              @command="handleSwitchTerminalContainer"
+            >
+              <el-button size="small" class="terminal-select-button" :disabled="terminalBusy">
+                容器 {{ terminalData.container }}
+                <el-icon><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item
+                    v-for="option in terminalContainerOptions"
+                    :key="option.name"
+                    :command="option.name"
+                  >
+                    <div class="terminal-container-option">
+                      <span>{{ option.name }}</span>
+                      <small>{{ option.roleLabel }} / {{ option.state }}</small>
+                    </div>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <span v-else class="terminal-meta-pill">
+              容器 {{ terminalData.container }}
+            </span>
+            <el-dropdown trigger="click" @command="handleSwitchTerminalShell">
+              <el-button size="small" class="terminal-select-button" :disabled="terminalBusy">
+                Shell {{ terminalShell }}
+                <el-icon><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item
+                    v-for="option in terminalShellOptions"
+                    :key="option.value"
+                    :command="option.value"
+                  >
+                    <div class="terminal-shell-option">
+                      <span>{{ option.label }}</span>
+                      <small>{{ option.description }}</small>
+                    </div>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-button size="small" :disabled="terminalBusy" @click="handleReconnectTerminal">
+              <el-icon><Refresh /></el-icon>
+              重连
+            </el-button>
+            <el-button size="small" @click="handleClearTerminal">
+              <el-icon><Delete /></el-icon>
+              清屏
+            </el-button>
+            <el-button size="small" @click="handleToggleTerminalFullscreen">
+              <el-icon><FullScreen /></el-icon>
+              {{ terminalFullscreen ? '还原' : '全屏' }}
+            </el-button>
+            <el-button size="small" @click="handleOpenTerminalNewWindow">
+              新窗口
+            </el-button>
+          </div>
         </div>
       </template>
+      <div class="terminal-shell-container">
+        <div class="terminal-container">
+          <div v-if="terminalBusy" class="terminal-loading-overlay">
+            <el-icon class="is-loading"><Loading /></el-icon>
+            <span>{{ terminalLoadingText }}</span>
+          </div>
+          <div class="terminal-wrapper" ref="terminalWrapper"></div>
+        </div>
+      </div>
     </el-dialog>
 
     <!-- 日志对话框 -->
     <el-dialog
       v-model="logsDialogVisible"
-      :title="`日志 - Pod: ${logsData.pod} | 容器: ${logsData.container}`"
+      :title="`实时日志 - Pod: ${logsData.pod} | 容器: ${logsData.container}`"
       width="90%"
       :close-on-click-modal="false"
       class="logs-dialog"
@@ -1345,13 +1667,296 @@
       </template>
     </el-dialog>
 
+    <!-- Pod / 工作负载监控窗口 -->
+    <el-dialog
+      v-model="resourceMonitorDrawerVisible"
+      width="min(94vw, 1440px)"
+      top="3vh"
+      :fullscreen="monitorFullscreen"
+      destroy-on-close
+      class="resource-monitor-dialog"
+      @opened="resizeResourceHistoryChart"
+      @close="handleCloseResourceMonitor"
+    >
+      <template #header>
+        <div class="monitor-dialog-header">
+          <div class="monitor-heading"><span>{{ resourceMonitorTitle }}</span><small>集群：{{ selectedCluster?.alias || selectedCluster?.name || '—' }}</small></div>
+          <div class="monitor-window-actions">
+            <el-button v-if="monitorParentTarget" size="small" @click="returnToWorkloadMonitor">返回工作负载</el-button>
+            <el-button size="small" :aria-pressed="monitorFullscreen" @click="monitorFullscreen = !monitorFullscreen">{{ monitorFullscreen ? '退出全屏' : '全屏' }}</el-button>
+          </div>
+        </div>
+        <div class="monitor-controls-row">
+          <MonitorToolbar v-model:interval="monitorInterval" :admin="monitorAdmin" :refreshing="resourceMonitorRefreshing" :history-state="monitorHistoryState" :grafana-url="monitorGrafanaUrl" @refresh="refreshResourceMonitor" @configure="monitorDatasourceVisible = true" />
+        </div>
+      </template>
+      <div ref="resourceMonitorBodyRef" class="resource-monitor-body">
+        <el-skeleton v-if="resourceMonitorLoading" :rows="2" animated />
+        <el-empty v-if="!resourceMonitorLoading && resourceMonitorError && !podMonitorOverview && !workloadMonitorOverview" :description="resourceMonitorError" />
+
+        <template v-if="resourceMonitorDrawerVisible">
+          <el-alert v-if="resourceMonitorError && (podMonitorOverview || workloadMonitorOverview)" :title="`刷新失败，以下为上次结果：${resourceMonitorError}`" type="warning" :closable="false" />
+          <el-tabs v-model="monitorActiveTab" class="monitor-view-tabs" aria-label="监控视图">
+            <el-tab-pane label="概览" name="overview" />
+            <el-tab-pane v-if="workloadMonitorOverview" :label="`Pod（${workloadMonitorOverview.pods.total}）`" name="pods" />
+            <el-tab-pane :label="`事件（${resourceMonitorEvents.length}）`" name="events" />
+          </el-tabs>
+          <MonitorCapabilityAlert compact :status="monitorSource?.metricsStatus" :message="resourceMonitorCapabilityMessage" :version="selectedCluster?.version" :container-scope="monitorSource?.containerScope" @retry="refreshResourceMonitor" />
+
+          <MonitorMetricCards v-if="podMonitorOverview && monitorActiveTab === 'overview'" :cards="podMonitorCards" />
+
+          <MonitorMetricCards v-else-if="workloadMonitorOverview && monitorActiveTab === 'overview'" :cards="workloadMonitorCards" />
+
+          <section v-show="monitorActiveTab === 'overview'" class="monitor-section">
+            <div class="monitor-section-title-row">
+              <div class="monitor-section-title">
+                资源趋势
+                <span v-if="monitorContainerName" class="monitor-section-subtitle">/ {{ monitorContainerName }}</span>
+              </div>
+              <div class="monitor-section-actions">
+                <el-button v-if="monitorContainerName" size="small" @click="showPodTotalHistory">Pod 整体</el-button>
+                <el-radio-group v-model="resourceMonitorRange" size="small" :disabled="resourceHistoryLoading">
+                  <el-radio-button label="1h">1h</el-radio-button>
+                  <el-radio-button label="24h">24h</el-radio-button>
+                  <el-radio-button label="7d">7d</el-radio-button>
+                  <el-radio-button label="15d">15d</el-radio-button>
+                </el-radio-group>
+              </div>
+            </div>
+            <details v-if="workloadMonitorOverview" class="monitor-scope-note"><summary>历史统计口径</summary><p>当前仍存在的 Pod 在本次资源存续期内的历史合计；滚动更新或缩容后已删除的 Pod 不计入。</p></details>
+            <el-alert v-if="monitorConfiguration?.configured && monitorConfiguration?.scopeStatus !== 'ready'" :title="monitorConfiguration?.message || '历史数据源范围需要管理员确认。'" type="warning" :closable="false" />
+            <el-alert v-if="monitorHistoryConfigured === false" title="历史趋势尚未配置" type="info" :closable="false">
+              <p>配置当前集群的 Prometheus 数据源后，可查询已采集并保留的历史资源指标；绑定不会补采过去的数据。</p>
+              <el-button v-if="monitorAdmin" size="small" @click="monitorDatasourceVisible = true">配置 Prometheus</el-button>
+              <span v-else>请联系管理员配置。</span>
+            </el-alert>
+            <MonitorSplitHistory
+              v-else
+              ref="resourceHistoryChartComponentRef"
+              :points="resourceMonitorHistory?.points || []"
+              :loading="resourceHistoryLoading"
+              :error="resourceHistoryError"
+              :metrics="resourceMonitorHistory?.metrics"
+              :workload="!!workloadMonitorOverview"
+              :start="resourceMonitorHistory?.start"
+              :end="resourceMonitorHistory?.end"
+            />
+          </section>
+
+          <template v-if="podMonitorOverview && monitorActiveTab === 'overview'">
+            <section class="monitor-section">
+              <div class="monitor-section-title">容器</div>
+              <el-table :data="podMonitorOverview.containers" size="small" class="monitor-table">
+                <el-table-column prop="name" label="名称" min-width="130" show-overflow-tooltip />
+                <el-table-column label="Ready" width="80" align="center">
+                  <template #default="{ row }">
+                    <el-tag :type="row.ready ? 'success' : 'warning'" size="small">{{ row.ready ? '是' : '否' }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="CPU" width="90" align="right">
+                  <template #default="{ row }">{{ formatMilliCPU(row.cpuUsedMilli) }}</template>
+                </el-table-column>
+                <el-table-column label="内存" width="100" align="right">
+                  <template #default="{ row }">{{ formatBytes(row.memoryUsedBytes) }}</template>
+                </el-table-column>
+                <el-table-column label="采样状态" width="105"><template #default="{ row }">{{ sampleStatusLabel(row.metricsStatus) }}</template></el-table-column>
+                <el-table-column prop="restartCount" label="重启" width="70" align="center" />
+                <el-table-column label="CPU Request / Limit" min-width="155"><template #default="{ row }">{{ formatMilliCPU(row.cpuRequestMilli) }} / {{ formatMilliCPU(row.cpuLimitMilli) }}</template></el-table-column>
+                <el-table-column label="内存 Request / Limit" min-width="165"><template #default="{ row }">{{ formatBytes(row.memoryRequestBytes) }} / {{ formatBytes(row.memoryLimitBytes) }}</template></el-table-column>
+                <el-table-column label="操作" width="80" align="center">
+                  <template #default="{ row }">
+                    <el-button link size="small" @click="showContainerHistory(row.name)">趋势</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </section>
+
+            <section class="monitor-section">
+              <div class="monitor-section-title">Conditions</div>
+              <div v-if="podMonitorOverview.conditions.length" class="condition-list">
+                <div v-for="condition in podMonitorOverview.conditions" :key="condition.type" class="condition-row">
+                  <div>
+                    <strong>{{ condition.type }}</strong>
+                    <span>{{ condition.reason || '-' }}</span>
+                  </div>
+                  <el-tag :type="conditionTagType(condition.status)" size="small">{{ condition.status }}</el-tag>
+                </div>
+              </div>
+              <el-empty v-else description="暂无 Conditions" :image-size="80" />
+            </section>
+          </template>
+
+          <section v-if="workloadMonitorOverview && monitorActiveTab === 'pods'" class="monitor-section">
+            <MonitorPodTable :key="monitorIdentity()" :pods="workloadMonitorOverview.pods.items || []" @open="drillIntoMonitorPod" />
+          </section>
+          <section v-if="workloadMonitorOverview && monitorActiveTab === 'overview'" class="monitor-section">
+            <div class="monitor-section-title-row"><div class="monitor-section-title">Pod 状态</div><el-button link type="primary" @click="monitorActiveTab = 'pods'">查看全部 {{ workloadMonitorOverview.pods.total }} 个 Pod</el-button></div>
+            <div class="monitor-pod-summary"><el-tag v-for="phase in workloadPhaseRows" :key="phase.name" type="info" effect="plain">{{ phase.name }} {{ phase.count }}</el-tag><span v-if="!workloadMonitorOverview.pods.total">当前没有 Pod</span></div>
+            <MonitorPodTable v-if="workloadProblemPods.length" :pods="workloadProblemPods" @open="drillIntoMonitorPod" />
+            <p v-else-if="workloadMonitorOverview.pods.total" class="monitor-section-subtitle">当前 Pod 均已就绪；资源采样状态见上方。</p>
+          </section>
+
+          <section v-if="monitorActiveTab === 'events'" class="monitor-section">
+            <div class="monitor-section-title">事件</div>
+            <MonitorEventsList :events="resourceMonitorEvents" empty-text="暂无事件" />
+          </section>
+        </template>
+      </div>
+    </el-dialog>
+
+    <ClusterDatasourceDialog v-model="monitorDatasourceVisible" :cluster-id="selectedClusterId" :cluster-name="selectedCluster?.alias || selectedCluster?.name" @saved="monitorDatasourceSaved" />
+
     <!-- Pod 详情对话框 -->
     <PodDetail
       v-model:visible="podDetailVisible"
       :cluster-id="selectedClusterId"
       :namespace="selectedPodNamespace"
       :pod-name="selectedPodName"
+      :uid="selectedPodUID"
     />
+
+    <!-- 工作负载 / Pod 文件浏览目标选择 -->
+    <el-dialog
+      v-model="fileTargetSelectVisible"
+      :title="fileTargetDialogTitle"
+      width="min(1080px, 92vw)"
+      :close-on-click-modal="false"
+      class="file-target-dialog"
+    >
+      <div class="file-target-content">
+        <div class="file-target-tip">
+          选择 Running 状态的 Pod 和目标容器后打开文件浏览。多容器 Pod 默认不静默进入，避免误选 Sidecar。
+        </div>
+        <el-table
+          v-loading="fileTargetLoading"
+          :data="fileTargetPods"
+          size="small"
+          class="file-target-pod-table"
+          highlight-current-row
+          @current-change="selectFileTargetPod"
+          @row-click="selectFileTargetPod"
+        >
+          <el-table-column label="Pod" min-width="260" show-overflow-tooltip>
+            <template #default="{ row }">
+              <div class="terminal-pod-name-cell">
+                <span class="terminal-pod-name">{{ row.metadata?.name }}</span>
+                <small>{{ formatAge(row.metadata?.creationTimestamp) }}</small>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="110" align="center">
+            <template #default="{ row }">
+              <el-tag :type="getPodStatusType(row.status?.phase)" size="small" effect="plain">
+                {{ getPodStatusText(row.status?.phase) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="Ready" width="96" align="center">
+            <template #default="{ row }">
+              {{ getReadyContainers(row) }}/{{ row.spec?.containers?.length || 0 }}
+            </template>
+          </el-table-column>
+          <el-table-column label="重启" width="82" align="center">
+            <template #default="{ row }">
+              <span :class="{ 'restart-high': getRestartCount(row) > 5 }">{{ getRestartCount(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="spec.nodeName" label="节点" min-width="150" show-overflow-tooltip />
+          <el-table-column label="容器" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span>{{ (row.spec?.containers || []).map(item => item.name).join(', ') || '-' }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div class="file-target-section-title">容器</div>
+        <el-table
+          :data="fileTargetContainerOptions"
+          size="small"
+          class="container-select-table"
+          highlight-current-row
+          @row-click="selectFileTargetContainer"
+        >
+          <el-table-column width="48" align="center">
+            <template #default="{ row }">
+              <el-radio v-model="selectedFileTargetContainer" :label="row.name" />
+            </template>
+          </el-table-column>
+          <el-table-column prop="name" label="容器" min-width="160" show-overflow-tooltip>
+            <template #default="{ row }">
+              <div class="container-option-name">
+                <span>{{ row.name }}</span>
+                <el-tag v-if="row.recommended" size="small" type="success" effect="plain">推荐</el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="image" label="镜像" min-width="260" show-overflow-tooltip />
+          <el-table-column prop="roleLabel" label="判断" width="120">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.recommended ? 'success' : 'info'" effect="plain">
+                {{ row.roleLabel }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="state" label="状态" width="130">
+            <template #default="{ row }">
+              <div class="container-state-cell">
+                <span>{{ row.state }}</span>
+                <span v-if="row.reason" class="container-state-reason">{{ row.reason }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="Ready" width="86" align="center">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.ready ? 'success' : 'warning'" effect="plain">
+                {{ row.ready ? '是' : '否' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="restartCount" label="重启" width="72" align="center" />
+          <el-table-column label="文件浏览" width="170">
+            <template #default="{ row }">
+              <div class="file-browser-capability-cell">
+                <el-tag
+                  size="small"
+                  :type="getFileTargetCapability(row).tagType"
+                  effect="plain"
+                >
+                  <el-icon v-if="getFileTargetCapability(row).status === 'loading'" class="is-loading">
+                    <Loading />
+                  </el-icon>
+                  {{ getFileTargetCapability(row).label }}
+                </el-tag>
+                <el-tooltip
+                  v-if="getFileTargetCapability(row).reason"
+                  :content="getFileTargetCapability(row).reason"
+                  placement="top"
+                  effect="light"
+                >
+                  <el-icon class="capability-reason-icon"><Warning /></el-icon>
+                </el-tooltip>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div v-if="selectedFileTargetCapability.reason" class="file-target-capability-summary">
+          {{ selectedFileTargetCapability.reason }}
+        </div>
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button @click="fileTargetSelectVisible = false">取消</el-button>
+          <el-button
+            class="black-button"
+            type="primary"
+            :disabled="fileTargetConfirmDisabled"
+            @click="confirmFileTargetSelection"
+          >
+            {{ fileTargetConfirmText }}
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
 
     <!-- File Browser 对话框 -->
     <FileBrowser
@@ -1360,13 +1965,24 @@
       :namespace="selectedFileBrowserNamespace"
       :pod-name="selectedFileBrowserPod"
       :container-name="selectedFileBrowserContainer"
+      @open-terminal="handleOpenTerminalFromFileBrowser"
     />
+
+    <ResourceOperationsDrawer v-model="operationDrawerVisible" :operation-id="currentOperationId" />
+    <DebugSessionDialog v-model="debugSessionVisible" :target="debugSessionTarget" />
+
   </div>
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import KubernetesViewBar from './components/KubernetesViewBar.vue'
+import KubernetesFilterBar from './components/KubernetesFilterBar.vue'
+import AIOpsTriggerButton from '@/components/aiops/AIOpsTriggerButton.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, onMounted, computed, nextTick, onUnmounted, watch } from 'vue'
 import { ElMessage, ElMessageBox, ElLoading } from 'element-plus'
+import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
 import * as yaml from 'js-yaml'
 import { Terminal } from '@xterm/xterm'
@@ -1406,9 +2022,28 @@ import {
   Warning,
   VideoPause,
   VideoPlay,
-  Plus
+  Plus,
+  FullScreen
 } from '@element-plus/icons-vue'
-import { getClusterList, updateWorkload, getConfigMaps, getSecrets, getPersistentVolumeClaims, type Cluster } from '@/api/kubernetes'
+import {
+  getClusterList,
+  getGrafanaLink,
+  getPodContainerMonitorHistory,
+  getPodMonitorHistory,
+  getPodMonitorOverview,
+  getWorkloadMonitorHistory,
+  getWorkloadMonitorOverview,
+  updateWorkload,
+  getConfigMaps,
+  getSecrets,
+  getPersistentVolumeClaims,
+  type Cluster,
+  type PodMonitorHistory,
+  type PodMonitorOverview,
+  type WorkloadMonitorHistory,
+  type WorkloadMonitorOverview,
+  type ResourceMetricsStatus
+} from '@/api/kubernetes'
 // 导入工作负载编辑组件
 import BasicInfo from './workload-components/BasicInfo.vue'
 import ContainerConfig from './workload-components/ContainerConfig.vue'
@@ -1421,6 +2056,25 @@ import Others from './workload-components/spec/Others.vue'
 import VolumeConfig from './workload-components/VolumeConfig.vue'
 import PodDetail from './PodDetail.vue'
 import FileBrowser from './FileBrowser.vue'
+import WorkloadYamlDialog from './components/WorkloadYamlDialog.vue'
+import MonitorCapabilityAlert from './components/MonitorCapabilityAlert.vue'
+import MonitorEventsList from './components/MonitorEventsList.vue'
+import MonitorSplitHistory from './components/MonitorSplitHistory.vue'
+import MonitorPodTable from './components/MonitorPodTable.vue'
+import { formatMonitorCPU, sumPodMetric, type MonitorPod } from './components/monitorPresentation'
+import MonitorMetricCards from './components/MonitorMetricCards.vue'
+import MonitorToolbar from './components/MonitorToolbar.vue'
+import ClusterDatasourceDialog from './components/ClusterDatasourceDialog.vue'
+import { useMonitorChannel } from './composables/useMonitorChannel'
+import { useKubernetesAccess } from './composables/useKubernetesAccess'
+import { usePermissionStore } from '@/stores/permission'
+import { buildResourceLoggingLocation, type ResourceLoggingTarget } from './logging-workbench/loggingResourceNavigation'
+import { getWorkloadRolloutStatus, isCurrentDeploymentReplicaSet } from './workloadRolloutStatus'
+import ResourceOperationsDrawer from './components/ResourceOperationsDrawer.vue'
+import DebugSessionDialog from './components/DebugSessionDialog.vue'
+import type { ResourceRef } from '@/api/resourceExplorer'
+import { buildPodTerminalConnection } from '@/api/podTerminalTransport'
+import { newOperationKey, submitResourceAction } from '@/api/resourceOperations'
 
 // 工作负载接口定义
 interface Workload {
@@ -1465,6 +2119,8 @@ const clusterList = ref<Cluster[]>([])
 const namespaceList = ref<Namespace[]>([])
 const selectedClusterId = ref<number>()
 const selectedNamespace = ref<string>('')
+const route = useRoute()
+const router = useRouter()
 
 // 计算属性：当前选中的集群对象
 const selectedCluster = computed(() => {
@@ -1472,6 +2128,133 @@ const selectedCluster = computed(() => {
 })
 const selectedType = ref<string>('Deployment') // 默认选择 Deployment
 const workloadList = ref<Workload[]>([])
+const { access: workloadAccess, loading: accessLoading, error: accessError, refresh: refreshAccess, can: canAccess, allows: allowsResource } = useKubernetesAccess(selectedClusterId, selectedNamespace)
+const workloadResources: Record<string, [string, string]> = {
+  Deployment: ['apps', 'deployments'], StatefulSet: ['apps', 'statefulsets'],
+  DaemonSet: ['apps', 'daemonsets'], ReplicaSet: ['apps', 'replicasets'],
+  ReplicationController: ['', 'replicationcontrollers'], Job: ['batch', 'jobs'],
+  CronJob: ['batch', 'cronjobs'], Pod: ['', 'pods'],
+}
+function canWorkload(verb: string, row: any) {
+  if (!row) return false
+  const kind = row.type || row.kind || selectedType.value
+  const resource = workloadResources[kind]
+  if (!resource) return false
+  const ns = row.namespace || row.metadata?.namespace || ''
+  const name = row.name || row.metadata?.name || ''
+  return allowsResource(verb, resource[0], resource[1], ns, verb === 'create' ? '' : name)
+}
+function canPodAction(action: 'exec' | 'logs' | 'debug', row: any) {
+  if (!row) return false
+  const ns = row.namespace || row.metadata?.namespace || ''
+  const name = row.name || row.metadata?.name || ''
+  if (action === 'debug') return allowsResource('patch', '', 'pods/ephemeralcontainers', ns, name) && allowsResource('create', '', 'pods/exec', ns, name)
+  return allowsResource(action === 'logs' ? 'get' : 'create', '', `pods/${action === 'logs' ? 'log' : 'exec'}`, ns, name)
+}
+function requirePermission(allowed: boolean) {
+  if (!allowed) ElMessage.warning('当前账号没有此操作权限，请在「访问控制 → 我的权限」查看授权范围')
+  return allowed
+}
+const canCreateWorkload = computed(() => canWorkload('create', { type: selectedType.value, namespace: selectedNamespace.value }))
+const canBatchWorkloads = (verb: string) => selectedWorkloads.value.length > 0 && selectedWorkloads.value.every(row => canWorkload(verb, row))
+function captureResourceContext() {
+  const key = () => JSON.stringify([selectedClusterId.value, selectedNamespace.value, selectedType.value])
+  const initial = key()
+  return () => initial === key()
+}
+
+
+
+type ResourceMonitorTarget = {
+  type: 'pod' | 'workload'
+  namespace: string
+  name: string
+  kind?: string
+}
+
+const resourceMonitorDrawerVisible = ref(false)
+const resourceMonitorRange = ref('1h')
+const resourceMonitorBodyRef = ref<HTMLElement | null>(null)
+const monitorActiveTab = ref('overview')
+const monitorFullscreen = ref(false)
+const monitorParentTarget = ref<ResourceMonitorTarget | null>(null)
+const monitorContainerName = ref('')
+const selectedResourceMonitorTarget = ref<ResourceMonitorTarget | null>(null)
+const resourceHistoryChartComponentRef = ref<{ resize: () => void } | null>(null)
+const monitorInterval = ref(15)
+const monitorHistoryInterval = computed(() => monitorInterval.value ? 60 : 0)
+const monitorDatasourceVisible = ref(false)
+const platformPermissions = usePermissionStore()
+const monitorAdmin = computed(() => platformPermissions.has('kubernetes:datasource:manage'))
+const monitorIdentity = () => `${selectedClusterId.value}/${selectedResourceMonitorTarget.value?.type}/${selectedResourceMonitorTarget.value?.kind}/${selectedResourceMonitorTarget.value?.namespace}/${selectedResourceMonitorTarget.value?.name}`
+const monitorEnabled = () => resourceMonitorDrawerVisible.value && !!selectedClusterId.value && !!selectedResourceMonitorTarget.value
+const currentMonitor = useMonitorChannel<PodMonitorOverview | WorkloadMonitorOverview>({
+  enabled: monitorEnabled, identity: monitorIdentity, interval: monitorInterval,
+  retryDelay: result => result?.source.metricsStatus?.state === 'not_provided' ? 60 : undefined,
+  merge: (previous, incoming) => {
+    const resource = 'pod' in incoming ? incoming.pod : incoming.workload
+    const oldResource = previous && ('pod' in previous ? previous.pod : previous.workload)
+    const sameResource = !!oldResource && (resource.uid || resource.createdAt) === (oldResource.uid || oldResource.createdAt)
+    return { ...incoming, events: incoming.events ?? (sameResource ? previous?.events : []) ?? [] }
+  },
+  fetch: (signal, { silent }) => {
+    const target = selectedResourceMonitorTarget.value!
+    return target.type === 'pod'
+      ? getPodMonitorOverview(selectedClusterId.value!, target.namespace, target.name, { signal, includeDetails: !silent })
+      : getWorkloadMonitorOverview(selectedClusterId.value!, target.namespace, target.kind || '', target.name, { signal, includeDetails: !silent })
+  }
+})
+const podMonitorOverview = computed(() => currentMonitor.data.value && 'pod' in currentMonitor.data.value ? currentMonitor.data.value : null)
+const workloadMonitorOverview = computed(() => currentMonitor.data.value && 'workload' in currentMonitor.data.value ? currentMonitor.data.value : null)
+const resourceMonitorLoading = currentMonitor.loading
+const resourceMonitorError = currentMonitor.error
+const historyMonitor = useMonitorChannel<PodMonitorHistory | WorkloadMonitorHistory>({
+  enabled: () => monitorEnabled() && ![401, 403, 404].includes(currentMonitor.errorStatus.value || 0), identity: () => `${monitorIdentity()}/${resourceMonitorRange.value}/${monitorContainerName.value}`, interval: monitorHistoryInterval,
+  fetch: signal => {
+    const target = selectedResourceMonitorTarget.value!
+    return target.type === 'pod'
+      ? monitorContainerName.value
+        ? getPodContainerMonitorHistory(selectedClusterId.value!, target.namespace, target.name, monitorContainerName.value, resourceMonitorRange.value, { signal })
+        : getPodMonitorHistory(selectedClusterId.value!, target.namespace, target.name, resourceMonitorRange.value, { signal })
+      : getWorkloadMonitorHistory(selectedClusterId.value!, target.namespace, target.kind || '', target.name, resourceMonitorRange.value, { signal })
+  }
+})
+const resourceMonitorHistory = historyMonitor.data
+watch(() => podMonitorOverview.value?.pod.uid || workloadMonitorOverview.value?.workload.uid || podMonitorOverview.value?.pod.createdAt || workloadMonitorOverview.value?.workload.createdAt, (identity, previous) => {
+  if (identity && previous && identity !== previous) {
+    monitorContainerName.value = ''
+    void historyMonitor.refresh(true)
+  }
+})
+const resourceHistoryLoading = historyMonitor.loading
+const resourceHistoryError = computed(() => historyMonitor.error.value || (historyMonitor.data.value?.status === 'error' ? historyMonitor.data.value?.message : '') || '')
+const grafanaMonitor = useMonitorChannel({
+  enabled: () => monitorEnabled() && currentMonitor.data.value?.monitoring?.grafanaSupported === true, identity: () => `${monitorIdentity()}/${resourceMonitorRange.value}`, interval: ref(0),
+  fetch: signal => {
+    const target = selectedResourceMonitorTarget.value!
+    return getGrafanaLink(selectedClusterId.value!, { resourceType: target.type, namespace: target.namespace, kind: target.kind, name: target.name, range: resourceMonitorRange.value }, { signal })
+  }
+})
+const monitorGrafanaUrl = computed(() => grafanaMonitor.data.value?.supported && /^https?:\/\//.test(grafanaMonitor.data.value.url || '') ? grafanaMonitor.data.value.url : '')
+const monitorDatasourceSaved = () => { void currentMonitor.refresh(true); void historyMonitor.refresh(true); void grafanaMonitor.refresh(true) }
+const resourceMonitorRefreshing = computed(() => currentMonitor.refreshing.value || historyMonitor.refreshing.value)
+const monitorSource = computed(() => currentMonitor.data.value?.source)
+const monitorConfiguration = computed(() => currentMonitor.data.value?.monitoring)
+const monitorHistoryConfigured = computed(() => currentMonitor.data.value?.monitoring?.configured ?? monitorSource.value?.prometheusConfigured ?? monitorSource.value?.prometheusAvailable)
+const monitorHistoryState = computed(() => {
+  if (resourceHistoryLoading.value) return '查询中'
+  const status = resourceMonitorHistory.value?.status
+  if (monitorHistoryConfigured.value === false) return '未配置'
+  if (status === 'error' || historyMonitor.error.value) return '查询异常'
+  if (status === 'partial') return '部分可用'
+  if (status === 'ready' || resourceMonitorHistory.value?.points?.some(point => Object.entries(point).some(([key, value]) => key !== 'time' && typeof value === 'number'))) return '可用'
+  return resourceHistoryError.value ? '查询异常 / 待配置' : '暂无数据'
+})
+const refreshResourceMonitor = () => {
+  void currentMonitor.refresh()
+  void historyMonitor.refresh()
+  void grafanaMonitor.refresh()
+}
 
 // 工作负载类型配置
 const workloadTypes = ref([
@@ -1483,12 +2266,41 @@ const workloadTypes = ref([
   { label: 'Pod', value: 'Pod', icon: 'Box', count: 0 }
 ])
 
+const tabQueryToWorkloadType: Record<string, string> = {
+  deployment: 'Deployment',
+  deployments: 'Deployment',
+  statefulset: 'StatefulSet',
+  statefulsets: 'StatefulSet',
+  daemonset: 'DaemonSet',
+  daemonsets: 'DaemonSet',
+  job: 'Job',
+  jobs: 'Job',
+  cronjob: 'CronJob',
+  cronjobs: 'CronJob',
+  pod: 'Pod',
+  pods: 'Pod'
+}
+
+const workloadTypeToTabQuery: Record<string, string> = {
+  Deployment: 'deployments',
+  StatefulSet: 'statefulsets',
+  DaemonSet: 'daemonsets',
+  Job: 'jobs',
+  CronJob: 'cronjobs',
+  Pod: 'pods'
+}
+
 // 搜索条件
 const searchName = ref('')
 
 // 分页状态
 const currentPage = ref(1)
 const pageSize = ref(10)
+const pagePreferences = useKubernetesPreferences({ page: 'workloads', cluster: selectedClusterId, namespace: selectedNamespace, fields: {
+  selectedType: preferenceField(selectedType, { query: 'tab', parse: value => tabQueryToWorkloadType[String(value).toLowerCase()] || 'Deployment', values: ['Deployment', 'StatefulSet', 'DaemonSet', 'Job', 'CronJob', 'Pod'] }),
+  searchName: preferenceField(searchName, { query: 'name', session: true }),
+  pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 })
+}, onReset: async () => { currentPage.value = 1; syncWorkloadRouteQuery(true); await loadWorkloads() } })
 
 // 标签弹窗
 const labelDialogVisible = ref(false)
@@ -1496,26 +2308,71 @@ const labelList = ref<{ key: string; value: string }[]>([])
 
 // YAML 编辑弹窗
 const yamlDialogVisible = ref(false)
-const yamlContent = ref('')
-const yamlSaving = ref(false)
 const selectedWorkload = ref<Workload | null>(null)
-const yamlTextarea = ref<HTMLTextAreaElement | null>(null)
 
 // 工作负载详情弹窗
 const detailDialogVisible = ref(false)
 const detailData = ref<any>(null)
+const operationDrawerVisible = ref(false), currentOperationId = ref('')
+const debugSessionVisible = ref(false), debugSessionTarget = ref<ResourceRef | null>(null)
+let rollbackAttempt = { signature: '', key: '' }
 const activeDetailTab = ref('pods')
+const detailStatusLoading = ref(false)
+const detailStatusError = ref('')
+const detailStatusCheckedAt = ref('')
+const rollbackLoading = ref(false)
+const detailRolloutStatus = computed(() => detailData.value?.workload
+  ? getWorkloadRolloutStatus(detailData.value.type, detailData.value.workload)
+  : null)
 
 // Pod 详情弹窗
 const podDetailVisible = ref(false)
 const selectedPodName = ref('')
 const selectedPodNamespace = ref('')
+const selectedPodUID = ref('')
 
 // File Browser 对话框
 const fileBrowserVisible = ref(false)
 const selectedFileBrowserPod = ref('')
 const selectedFileBrowserNamespace = ref('')
 const selectedFileBrowserContainer = ref('')
+const fileTargetSelectVisible = ref(false)
+const fileTargetLoading = ref(false)
+const fileTargetPods = ref<any[]>([])
+const selectedFileTargetPod = ref<any | null>(null)
+const selectedFileTargetContainer = ref('')
+const fileTargetContainerOptions = ref<TerminalContainerOption[]>([])
+const fileTargetCapabilities = ref<Record<string, FileTargetCapabilityState>>({})
+const fileTargetCapabilityCache = new Map<string, FileTargetCapabilityState>()
+let fileTargetCapabilitySeq = 0
+const fileTargetContext = ref({
+  name: '',
+  namespace: '',
+  type: ''
+})
+const fileTargetDialogTitle = computed(() => {
+  const scope = fileTargetContext.value.type === 'Pod' ? 'Pod' : fileTargetContext.value.type || '工作负载'
+  const namespace = fileTargetContext.value.namespace || '-'
+  const name = fileTargetContext.value.name || '-'
+  return `选择文件浏览目标 - ${scope} ${namespace}/${name}`
+})
+const selectedFileTargetCapability = computed(() => {
+  if (!selectedFileTargetContainer.value) {
+    return makeFileTargetCapabilityState('unknown', '待选择容器', '')
+  }
+  return getFileTargetCapabilityByName(selectedFileTargetContainer.value)
+})
+const fileTargetConfirmDisabled = computed(() => {
+  return !selectedFileTargetPod.value ||
+    !selectedFileTargetContainer.value ||
+    selectedFileTargetCapability.value.status === 'loading'
+})
+const fileTargetConfirmText = computed(() => {
+  if (selectedFileTargetCapability.value.status === 'loading') return '检测中...'
+  if (selectedFileTargetCapability.value.status === 'unsupported') return '打开查看原因'
+  if (selectedFileTargetCapability.value.status === 'forbidden') return '打开查看权限说明'
+  return '打开文件浏览'
+})
 
 // Pod 操作菜单数据
 const podMenuData = ref<any>(null)
@@ -1534,16 +2391,142 @@ const secrets = ref<{ name: string }[]>([])
 const pvcs = ref<{ name: string }[]>([])
 
 // 终端弹窗
+type TerminalStatus =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'failed'
+  | 'forbidden'
+  | 'container_not_found'
+  | 'pod_not_running'
+  | 'pod_deleted'
+  | 'shell_not_found'
+type TerminalShell = 'auto' | 'bash' | 'sh' | 'ash'
+
+interface TerminalContainerOption {
+  name: string
+  image: string
+  ready: boolean
+  restartCount: number
+  state: string
+  reason: string
+  roleLabel: string
+  recommended: boolean
+  nonPrimary: boolean
+  sortWeight: number
+}
+
+type FileTargetCapabilityStatus =
+  | 'unknown'
+  | 'loading'
+  | 'supported'
+  | 'partial'
+  | 'readonly'
+  | 'listOnly'
+  | 'unsupported'
+  | 'forbidden'
+  | 'error'
+
+type FileBrowserMode = 'full' | 'partial' | 'readonly' | 'listOnly' | 'unsupported' | 'unknown'
+
+interface ContainerFileCapabilities {
+  canList?: boolean
+  canReadFile?: boolean
+  canDownload?: boolean
+  canDownloadFile?: boolean
+  canUpload?: boolean
+  canUploadFile?: boolean
+  canCreateFile?: boolean
+  canCreateDirectory?: boolean
+  canRename?: boolean
+  canDelete?: boolean
+  canPreview?: boolean
+  canEdit?: boolean
+  canOpenTerminal?: boolean
+  mode?: FileBrowserMode
+  unsupportedReason?: string
+  missingCommands?: string[]
+  disabledReasons?: Record<string, string>
+}
+
+interface FileTargetCapabilityState {
+  status: FileTargetCapabilityStatus
+  label: string
+  reason: string
+  tagType: '' | 'success' | 'warning' | 'info' | 'danger'
+  mode?: FileBrowserMode
+  missingCommands?: string[]
+  canList?: boolean
+  expiresAt?: number
+}
+
+const terminalShellOptions: Array<{ value: TerminalShell; label: string; description: string }> = [
+  { value: 'auto', label: 'auto', description: '后端按 bash / sh / ash 自动选择' },
+  { value: 'bash', label: 'bash', description: '优先进入 bash' },
+  { value: 'sh', label: 'sh', description: '进入 POSIX sh' },
+  { value: 'ash', label: 'ash', description: '进入 BusyBox / Alpine ash' }
+]
+
 const terminalDialogVisible = ref(false)
 const terminalConnected = ref(false)
+const terminalBusy = ref(false)
+const terminalStatus = ref<TerminalStatus>('disconnected')
+const terminalShell = ref<TerminalShell>('auto')
+const terminalFullscreen = ref(false)
 const terminalData = ref({
   pod: '',
   container: '',
   namespace: ''
 })
+const terminalInitialCommand = ref('')
+const terminalDialogWidth = computed(() => terminalFullscreen.value ? 'calc(100vw - 24px)' : 'min(1760px, 96vw)')
 const terminalWrapper = ref<HTMLDivElement | null>(null)
+const terminalPodDetail = ref<any | null>(null)
+const terminalContainerOptions = ref<TerminalContainerOption[]>([])
+const containerSelectVisible = ref(false)
+const selectedContainerName = ref('')
+const containerSelectContext = ref({
+  pod: '',
+  namespace: ''
+})
+const workloadPodSelectVisible = ref(false)
+const workloadPodSelectLoading = ref(false)
+const workloadTerminalPods = ref<any[]>([])
+const selectedWorkloadTerminalPod = ref<any | null>(null)
+const workloadTerminalContext = ref({
+  name: '',
+  namespace: '',
+  type: ''
+})
 let terminalWebSocket: WebSocket | null = null
 let terminal: any = null
+let terminalFitAddon: FitAddon | null = null
+let terminalDataDisposable: { dispose: () => void } | null = null
+let terminalResizeDisposable: { dispose: () => void } | null = null
+let terminalConnectionId = 0
+let terminalInputConfirming = false
+const terminalRouteAutoOpenHandled = ref(false)
+
+const terminalStatusText = computed(() => {
+  const textMap: Record<TerminalStatus, string> = {
+    connecting: '连接中',
+    connected: '已连接',
+    reconnecting: '重连中',
+    disconnected: '已断开',
+    failed: '连接失败',
+    forbidden: '权限不足',
+    container_not_found: '容器不存在',
+    pod_not_running: 'Pod 不可用',
+    pod_deleted: 'Pod 已删除',
+    shell_not_found: 'Shell 不可用'
+  }
+  return textMap[terminalStatus.value] || '未知'
+})
+
+const terminalLoadingText = computed(() => {
+  return terminalStatus.value === 'reconnecting' ? '正在重连终端...' : '正在连接终端...'
+})
 
 // 日志弹窗
 const logsDialogVisible = ref(false)
@@ -1786,10 +2769,174 @@ const paginatedWorkloadList = computed(() => {
   return filteredWorkloadList.value.slice(start, end)
 })
 
-// 计算YAML行数
-const yamlLineCount = computed(() => {
-  if (!yamlContent.value) return 1
-  return yamlContent.value.split('\n').length
+const getQueryString = (value: unknown) => {
+  if (Array.isArray(value)) return value[0] ? String(value[0]) : ''
+  return value ? String(value) : ''
+}
+
+const getRouteClusterId = () => {
+  const rawClusterId = getQueryString(route.query.clusterId)
+  const clusterId = Number(rawClusterId)
+  return Number.isFinite(clusterId) && clusterId > 0 ? clusterId : undefined
+}
+
+const getRouteNamespace = () => getQueryString(route.query.namespace)
+
+const getRouteWorkloadType = () => {
+  const tab = getQueryString(route.query.tab).toLowerCase()
+  return tabQueryToWorkloadType[tab] || ''
+}
+
+const applyWorkloadRouteQueryState = () => {
+  const namespace = getRouteNamespace()
+  const workloadType = getRouteWorkloadType()
+
+  if (route.query.namespace !== undefined) selectedNamespace.value = namespace
+  if (route.query.name !== undefined) searchName.value = getQueryString(route.query.name)
+  if (workloadType) {
+    selectedType.value = workloadType
+  }
+}
+
+const isSameWorkloadQuery = (nextQuery: Record<string, string>) => {
+  const currentQuery = {
+    clusterId: getQueryString(route.query.clusterId),
+    namespace: getRouteNamespace(),
+    tab: getQueryString(route.query.tab)
+  }
+  return currentQuery.clusterId === (nextQuery.clusterId || '')
+    && currentQuery.namespace === (nextQuery.namespace || '')
+    && currentQuery.tab === (nextQuery.tab || '')
+}
+
+const syncWorkloadRouteQuery = (replace = false) => {
+  const query: Record<string, string> = {}
+  if (selectedClusterId.value) query.clusterId = String(selectedClusterId.value)
+  if (selectedNamespace.value) query.namespace = selectedNamespace.value
+  query.tab = workloadTypeToTabQuery[selectedType.value] || 'deployments'
+
+  if (isSameWorkloadQuery(query)) return
+
+  const navigation = {
+    path: '/kubernetes/workloads',
+    query
+  }
+  void (replace ? router.replace(navigation) : router.push(navigation))
+}
+
+const maybeOpenTerminalFromRoute = async () => {
+  if (terminalRouteAutoOpenHandled.value) return
+  if (getQueryString(route.query.terminal) !== 'pod') return
+  const namespace = getQueryString(route.query.terminalNamespace) || getRouteNamespace()
+  const podName = getQueryString(route.query.terminalPod)
+  const containerName = getQueryString(route.query.terminalContainer)
+  const shell = normalizeTerminalShell(getQueryString(route.query.terminalShell))
+  if (!namespace || !podName || !containerName) return
+
+  terminalRouteAutoOpenHandled.value = true
+  terminalShell.value = shell
+  rememberTerminalShell(shell)
+  try {
+    await handleOpenTerminal(podName, containerName, namespace)
+  } catch (error: any) {
+    ElMessage.error('打开终端失败: ' + (error.response?.data?.message || error.message))
+  }
+}
+
+let openedResourceRoute = ''
+const maybeOpenResourceDetailFromRoute = async () => {
+  if (getQueryString(route.query.open) !== 'detail') return
+  const clusterId = getRouteClusterId()
+  const namespace = getRouteNamespace()
+  const name = getQueryString(route.query.name)
+  const uid = getQueryString(route.query.uid)
+  const type = getRouteWorkloadType()
+  if (!clusterId || clusterId !== selectedClusterId.value || !namespace || !name || !uid || !type) return
+  const key = [clusterId, namespace, type, name, uid].join('/')
+  if (key === openedResourceRoute) return
+  openedResourceRoute = key
+  if (type === 'Pod') {
+    try {
+      const response = await axios.get(`/api/v1/plugins/kubernetes/resources/pods/${namespace}/${name}`, {
+        params: { clusterId }, headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      })
+      if (response.data.data?.metadata?.uid !== uid) throw new Error('资源已删除或重建，请返回来源页面刷新后重试')
+      showPodDetail(response.data.data)
+    } catch (error: any) { ElMessage.error(error.response?.data?.message || error.message || '资源详情读取失败') }
+  } else {
+    await handleShowDetail({ name, namespace, type } as Workload, uid)
+  }
+}
+
+const resourceMonitorTitle = computed(() => {
+  const target = selectedResourceMonitorTarget.value
+  if (!target) return '资源监控'
+  if (target.type === 'pod') return `Pod 监控 - ${target.namespace}/${target.name}`
+  return `${target.kind} 监控 - ${target.namespace}/${target.name}`
+})
+
+
+const resourceMonitorCapabilityMessage = computed(() => monitorSource.value && !monitorSource.value.metricsStatus && !monitorSource.value.metricsApiAvailable ? '暂时无法确认资源指标服务状态，请重新检测。' : '')
+const sampleStatusLabel = (status?: { state: string }) => ({ ready: '可用', no_sample: '等待采集', partial: '部分暂缺', stale: '数据已过期', forbidden: '无权限', unavailable: '服务不可用', not_provided: '未提供', unknown: '未确认' }[status?.state || ''] || '—')
+const podMonitorCards = computed(() => {
+  const overview = podMonitorOverview.value
+  if (!overview) return []
+  return [
+    {
+      label: 'CPU 实际使用',
+      value: formatMilliCPU(overview.cpu.usedMilli),
+      progress: overview.cpu.limitPercent,
+      progressLabel: '占 Limit',
+      sub: `Request ${overview.cpu.requestMilli ? formatMilliCPU(overview.cpu.requestMilli) : '—'} · Limit ${overview.cpu.limitMilli ? formatMilliCPU(overview.cpu.limitMilli) : '—'} · 占 Request ${displayMonitorPercent(overview.cpu.requestPercent)} · 占 Limit ${displayMonitorPercent(overview.cpu.limitPercent)}`
+    },
+    {
+      label: '内存实际使用',
+      value: formatBytes(overview.memory.usedBytes),
+      progress: overview.memory.limitPercent,
+      progressLabel: '占 Limit',
+      sub: `Request ${overview.memory.requestBytes ? formatBytes(overview.memory.requestBytes) : '—'} · Limit ${overview.memory.limitBytes ? formatBytes(overview.memory.limitBytes) : '—'} · 占 Request ${displayMonitorPercent(overview.memory.requestPercent)} · 占 Limit ${displayMonitorPercent(overview.memory.limitPercent)}`
+    },
+    {
+      label: '重启',
+      value: overview.restarts,
+      sub: `${overview.pod.phase} · ${overview.pod.nodeName || '-'}`
+    },
+    {
+      label: '就绪容器',
+      value: `${overview.containers.filter(container => container.ready).length} / ${overview.containers.length}`,
+      sub: '当前普通容器的就绪状态'
+    }
+  ]
+})
+
+const workloadMonitorCards = computed(() => {
+  const overview = workloadMonitorOverview.value
+  if (!overview) return []
+  const samples = overview.pods.items || []
+  const metricSub = (key: 'cpuUsedMilli' | 'memoryUsedBytes') => {
+    const count = samples.filter(pod => typeof pod[key] === 'number' && Number.isFinite(pod[key])).length
+    return `已采集 ${count}/${overview.pods.total} 个 Pod${count < overview.pods.total ? ' · 仅含已采集部分' : ' · 普通容器合计'}`
+  }
+  const desired = overview.workload.desiredReplicas
+  return [
+    { label: 'CPU 实际使用合计', value: formatMilliCPU(sumPodMetric(samples, 'cpuUsedMilli')), sub: metricSub('cpuUsedMilli') },
+    { label: '内存实际使用合计', value: formatBytes(sumPodMetric(samples, 'memoryUsedBytes')), sub: metricSub('memoryUsedBytes') },
+    { label: '就绪副本 / 期望副本', value: desired > 0 ? `${overview.workload.readyReplicas} / ${desired}` : '期望为 0',
+      progress: desired > 0 ? overview.workload.readyReplicas / desired * 100 : null,
+      sub: `可用 ${overview.workload.availableReplicas} · 已更新 ${overview.workload.updatedReplicas}${desired === 0 ? ' · 不代表业务可用' : ''}` },
+    { label: '累计重启', value: samples.reduce((total, pod) => total + (pod.restartCount || 0), 0), sub: '当前 Pod 的累计重启次数' }
+  ]
+})
+
+const workloadPhaseRows = computed(() => {
+  const distribution = workloadMonitorOverview.value?.pods.phaseDistribution || {}
+  return Object.entries(distribution).map(([name, count]) => ({ name, count }))
+})
+
+const workloadProblemPods = computed(() => (workloadMonitorOverview.value?.pods.items || []).filter(pod => !pod.ready))
+
+const resourceMonitorEvents = computed(() => {
+  return podMonitorOverview.value?.events || workloadMonitorOverview.value?.events || []
 })
 
 // 计算ReplicaSet YAML行数
@@ -1847,6 +2994,41 @@ const formatAge = (createdAt: string | undefined): string => {
   return `${diffYears}年前`
 }
 
+const displayMonitorPercent = (value?: number | null) => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)}%` : '—'
+
+const formatMilliCPU = formatMonitorCPU
+
+const formatBytes = (bytes?: number | null) => {
+  if (bytes == null || !Number.isFinite(bytes)) return '—'
+  if (bytes === 0) return '0 B'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value = value / 1024
+    index++
+  }
+  return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`
+}
+
+const formatPercent = (value?: number) => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0
+  return Math.min(100, Math.max(0, Number(value.toFixed(1))))
+}
+
+const formatDateTime = (value?: string) => {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString()
+}
+
+const conditionTagType = (status: string) => {
+  if (status === 'True') return 'success'
+  if (status === 'False') return 'info'
+  return 'warning'
+}
+
 // 获取显示的镜像（最多显示2个）
 const getDisplayImages = (images?: string[]) => {
   if (!images || images.length === 0) return []
@@ -1871,6 +3053,158 @@ const showLabels = (row: Workload) => {
   }))
   labelDialogVisible.value = true
 }
+
+const isMonitorableWorkload = (kind?: string) => {
+  return ['Deployment', 'StatefulSet', 'DaemonSet'].includes(kind || '')
+}
+
+const supportsWorkloadTerminal = (kind?: string) => {
+  return ['Deployment', 'StatefulSet', 'DaemonSet', 'Job'].includes(kind || '')
+}
+
+const supportsWorkloadFileBrowser = (kind?: string) => {
+  return ['Deployment', 'StatefulSet', 'DaemonSet'].includes(kind || '')
+}
+
+const supportsLoggingWorkload = (kind?: string) => {
+  return ['Deployment', 'StatefulSet', 'DaemonSet', 'Job'].includes(kind || '')
+}
+
+const navigateToLogQuery = (target: ResourceLoggingTarget) => {
+  if (!requirePermission(canAccess('logs.query', target.namespace))) return
+  if (!selectedClusterId.value) return
+  void router.push(buildResourceLoggingLocation(selectedClusterId.value, target, {
+    namespace: selectedNamespace.value,
+    tab: workloadTypeToTabQuery[selectedType.value] || 'deployments',
+    name: searchName.value,
+  }))
+}
+
+const openPodLogQuery = (pod: any) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+  const namespace = pod.namespace || pod.metadata?.namespace || detailData.value?.namespace
+  const name = pod.name || pod.metadata?.name
+  if (!namespace || !name) {
+    ElMessage.warning('Pod 信息不完整')
+    return
+  }
+  navigateToLogQuery({ scope: 'pod', namespace, pod: name })
+}
+
+const openContainerLogQuery = (pod: any, containerName: string) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+  const namespace = pod.namespace || pod.metadata?.namespace || detailData.value?.namespace
+  const name = pod.name || pod.metadata?.name
+  if (!namespace || !name || !containerName) {
+    ElMessage.warning('容器信息不完整')
+    return
+  }
+  navigateToLogQuery({ scope: 'container', namespace, pod: name, container: containerName })
+}
+
+const openWorkloadLogQuery = (workload: any) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+  const kind = workload.type || workload.kind
+  if (!supportsLoggingWorkload(kind)) {
+    ElMessage.info('当前阶段日志查询支持 Deployment、StatefulSet、DaemonSet 和 Job')
+    return
+  }
+  const namespace = workload.namespace || workload.workload?.metadata?.namespace
+  const name = workload.name || workload.workload?.metadata?.name
+  if (!namespace || !name) {
+    ElMessage.warning('工作负载信息不完整')
+    return
+  }
+  navigateToLogQuery({ scope: 'workload', namespace, workloadKind: kind, workloadName: name })
+}
+
+const openPodMonitor = async (pod: any) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+  const namespace = pod.namespace || pod.metadata?.namespace || detailData.value?.namespace
+  const name = pod.name || pod.metadata?.name
+  if (!namespace || !name) {
+    ElMessage.warning('Pod 信息不完整')
+    return
+  }
+  monitorActiveTab.value = 'overview'
+  monitorParentTarget.value = null
+  selectedResourceMonitorTarget.value = { type: 'pod', namespace, name }
+  resourceMonitorDrawerVisible.value = true
+  resourceMonitorRange.value = '1h'
+  monitorContainerName.value = ''
+
+}
+
+const openWorkloadMonitor = async (workload: any) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+  const kind = workload.type || workload.kind
+  if (!isMonitorableWorkload(kind)) {
+    ElMessage.info('当前阶段仅支持 Deployment、StatefulSet 和 DaemonSet 监控')
+    return
+  }
+  const namespace = workload.namespace || workload.workload?.metadata?.namespace
+  const name = workload.name || workload.workload?.metadata?.name
+  if (!namespace || !name) {
+    ElMessage.warning('工作负载信息不完整')
+    return
+  }
+  monitorActiveTab.value = 'overview'
+  monitorParentTarget.value = null
+  selectedResourceMonitorTarget.value = { type: 'workload', namespace, name, kind }
+  resourceMonitorDrawerVisible.value = true
+  resourceMonitorRange.value = '1h'
+  monitorContainerName.value = ''
+
+}
+
+const drillIntoMonitorPod = (pod: MonitorPod) => {
+  if (selectedResourceMonitorTarget.value?.type === 'workload') monitorParentTarget.value = { ...selectedResourceMonitorTarget.value }
+  selectedResourceMonitorTarget.value = { type: 'pod', namespace: pod.namespace, name: pod.name }
+  monitorActiveTab.value = 'overview'
+  monitorContainerName.value = ''
+}
+const returnToWorkloadMonitor = () => {
+  selectedResourceMonitorTarget.value = monitorParentTarget.value
+  monitorParentTarget.value = null
+  monitorActiveTab.value = 'pods'
+  monitorContainerName.value = ''
+}
+watch([monitorActiveTab, monitorFullscreen], async () => { await nextTick(); resizeResourceHistoryChart() })
+watch(monitorActiveTab, async () => { await nextTick(); if (resourceMonitorBodyRef.value) resourceMonitorBodyRef.value.scrollTop = 0 })
+
+const showContainerHistory = (containerName: string) => { monitorContainerName.value = containerName }
+const showPodTotalHistory = () => { monitorContainerName.value = '' }
+
+const resizeResourceHistoryChart = () => {
+  resourceHistoryChartComponentRef.value?.resize()
+}
+
+const handleCloseResourceMonitor = () => {
+  resourceMonitorDrawerVisible.value = false
+  selectedResourceMonitorTarget.value = null
+  monitorParentTarget.value = null
+  monitorActiveTab.value = 'overview'
+  monitorContainerName.value = ''
+}
+watch([selectedClusterId, selectedNamespace], () => {
+  handleCloseResourceMonitor()
+  monitorDatasourceVisible.value = false
+})
 
 // 复制到剪贴板
 const copyToClipboard = async (text: string, type: string) => {
@@ -1915,16 +3249,16 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0) {
-      const savedClusterId = localStorage.getItem('workloads_selected_cluster_id')
-      if (savedClusterId) {
-        const savedId = parseInt(savedClusterId)
-        const exists = clusterList.value.some(c => c.id === savedId)
-        selectedClusterId.value = exists ? savedId : clusterList.value[0].id
-      } else {
-        selectedClusterId.value = clusterList.value[0].id
-      }
+      selectedClusterId.value = pagePreferences.resolveCluster(clusterList.value)
+      if (!selectedClusterId.value) return
+      applyWorkloadRouteQueryState()
       await loadNamespaces()
       await loadWorkloads()
+      await maybeOpenTerminalFromRoute()
+      await maybeOpenResourceDetailFromRoute()
+      if (route.query.clusterId || route.query.namespace || route.query.tab) {
+        syncWorkloadRouteQuery(true)
+      }
     }
   } catch (error) {
     ElMessage.error('获取集群列表失败')
@@ -1933,6 +3267,7 @@ const loadClusters = async () => {
 
 // 加载命名空间列表
 const loadNamespaces = async () => {
+  const contextStillCurrent = captureResourceContext()
   if (!selectedClusterId.value) return
 
   try {
@@ -1944,20 +3279,20 @@ const loadNamespaces = async () => {
         headers: { Authorization: `Bearer ${token}` }
       }
     )
+    if (!contextStillCurrent()) return
     namespaceList.value = response.data.data || []
+    pagePreferences.validateNamespaces(namespaceList.value)
   } catch (error) {
+    if (!contextStillCurrent()) return
     namespaceList.value = []
   }
 }
 
 // 切换集群
 const handleClusterChange = async () => {
-  if (selectedClusterId.value) {
-    localStorage.setItem('workloads_selected_cluster_id', selectedClusterId.value.toString())
-  }
-  selectedNamespace.value = ''
   currentPage.value = 1
   await loadNamespaces()
+  syncWorkloadRouteQuery()
   await loadWorkloads()
 }
 
@@ -1965,6 +3300,7 @@ const handleClusterChange = async () => {
 const handleTypeChange = (type: string) => {
   selectedType.value = type
   currentPage.value = 1
+  syncWorkloadRouteQuery()
   loadWorkloads()
 }
 
@@ -1998,8 +3334,29 @@ const handleSearch = () => {
   loadWorkloads()
 }
 
+const handleNamespaceChange = () => {
+  currentPage.value = 1
+  syncWorkloadRouteQuery()
+  loadWorkloads()
+}
+
+const handleShowNamespacePods = () => {
+  selectedType.value = 'Pod'
+  currentPage.value = 1
+  syncWorkloadRouteQuery()
+  loadWorkloads()
+}
+
+const handleClearNamespaceFilter = () => {
+  selectedNamespace.value = ''
+  currentPage.value = 1
+  syncWorkloadRouteQuery()
+  loadWorkloads()
+}
+
 // YAML创建工作负载
 const handleAddWorkloadYAML = () => {
+  if (!requirePermission(canCreateWorkload.value)) return
 
   if (!selectedClusterId.value && clusterList.value.length > 0) {
     // 如果没有选择集群但有集群列表，自动选择第一个
@@ -2016,12 +3373,14 @@ const handleAddWorkloadYAML = () => {
 
   // 重置状态
   selectedWorkloadType.value = workloadType
-  createYamlContent.value = workloadTemplates[workloadType] || workloadTemplates.Deployment
+  createYamlContent.value = (workloadTemplates[workloadType] || workloadTemplates.Deployment).replace(/namespace: default/g, `namespace: ${selectedNamespace.value || 'default'}`)
   createWorkloadDialogVisible.value = true
 }
 
 // 表单创建工作负载
 const handleAddWorkloadForm = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canCreateWorkload.value)) return
 
   if (!selectedClusterId.value && clusterList.value.length > 0) {
     // 如果没有选择集群但有集群列表，自动选择第一个
@@ -2104,12 +3463,21 @@ const handleAddWorkloadForm = async () => {
   // 加载节点列表
   await loadNodes()
 
+    if (!contextStillCurrent()) return
   activeEditTab.value = 'containers'
   editDialogVisible.value = true
 }
 
 // 创建工作负载（YAML方式）
 const handleCreateFromYaml = async () => {
+  try {
+    const objects = yaml.loadAll(createYamlContent.value).filter(Boolean) as any[]
+    if (!objects.length || !objects.every(item => canWorkload('create', { type: item.kind, namespace: item.metadata?.namespace || 'default' }))) {
+      requirePermission(false)
+      return
+    }
+  } catch { ElMessage.warning('YAML 格式无效'); return }
+
   if (!createYamlContent.value.trim()) {
     ElMessage.warning('请输入YAML内容')
     return
@@ -2144,6 +3512,7 @@ const createYamlLineCount = computed(() => {
 
 // 加载工作负载列表
 const loadWorkloads = async () => {
+  const contextStillCurrent = captureResourceContext()
   if (!selectedClusterId.value) return
 
   loading.value = true
@@ -2160,6 +3529,7 @@ const loadWorkloads = async () => {
         headers: { Authorization: `Bearer ${token}` }
       }
     )
+    if (!contextStillCurrent()) return
     const allWorkloads = response.data.data || []
 
     // 根据选中的类型过滤
@@ -2172,6 +3542,7 @@ const loadWorkloads = async () => {
     // 更新每个类型的数量
     updateWorkloadTypeCounts(allWorkloads)
   } catch (error) {
+    if (!contextStillCurrent()) return
     workloadList.value = []
     ElMessage.error('获取工作负载列表失败')
   } finally {
@@ -2231,7 +3602,7 @@ const handleActionCommand = async (command: string | any, row: Workload) => {
       }
       break
     case 'yaml':
-      handleShowYAML()
+      yamlDialogVisible.value = true
       break
     case 'pods':
       ElMessage.info('Pods 列表功能开发中...')
@@ -2249,16 +3620,19 @@ const handleActionCommand = async (command: string | any, row: Workload) => {
 }
 
 // 获取 Pod 详情用于操作菜单
+const fetchPodDetail = async (podName: string, namespace: string) => {
+  const token = localStorage.getItem('token')
+  const response = await axios.get(`/api/v1/plugins/kubernetes/resources/pods/${namespace}/${podName}`, {
+    params: { clusterId: selectedClusterId.value },
+    headers: { Authorization: `Bearer ${token}` }
+  })
+  return response.data.data
+}
+
 const fetchPodDetailsForMenu = async (podName: string, namespace: string) => {
   podMenuLoading.value = true
   try {
-    const token = localStorage.getItem('token')
-    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/pods/${namespace}/${podName}`, {
-      params: { clusterId: selectedClusterId.value },
-      headers: { Authorization: `Bearer ${token}` }
-    })
-    // 后端现在返回标准格式 {code: 0, message: "success", data: pod}
-    podMenuData.value = response.data.data
+    podMenuData.value = await fetchPodDetail(podName, namespace)
   } catch (error: any) {
     ElMessage.error('获取 Pod 详情失败: ' + (error.response?.data?.message || error.message))
     podMenuData.value = null
@@ -2267,8 +3641,695 @@ const fetchPodDetailsForMenu = async (podName: string, namespace: string) => {
   }
 }
 
+const terminalUserKey = () => {
+  return localStorage.getItem('userId') || localStorage.getItem('user_id') || localStorage.getItem('username') || 'default'
+}
+
+const getTerminalOwnerKey = (pod: any) => {
+  const owner = pod?.metadata?.ownerReferences?.[0]
+  const clusterId = selectedClusterId.value || 'unknown'
+  const namespace = pod?.metadata?.namespace || 'default'
+  if (owner?.uid) {
+    return `${terminalUserKey()}:${clusterId}:${namespace}:${owner.kind || 'Owner'}:${owner.uid}`
+  }
+  if (pod?.metadata?.uid) {
+    return `${terminalUserKey()}:${clusterId}:${namespace}:Pod:${pod.metadata.uid}`
+  }
+  return `${terminalUserKey()}:${clusterId}:${namespace}:Pod:${pod?.metadata?.name || 'unknown'}`
+}
+
+const getTerminalContainerCacheKey = (pod: any) => {
+  return `opshub:k8s:terminal:last-container:${getTerminalOwnerKey(pod)}`
+}
+
+const getCachedTerminalContainer = (pod: any, options: TerminalContainerOption[]) => {
+  try {
+    const raw = localStorage.getItem(getTerminalContainerCacheKey(pod))
+    if (!raw) return ''
+    const parsed = JSON.parse(raw)
+    const updatedAt = parsed?.updatedAt ? new Date(parsed.updatedAt).getTime() : 0
+    if (!parsed?.container || !updatedAt || Date.now() - updatedAt > 30 * 24 * 60 * 60 * 1000) {
+      localStorage.removeItem(getTerminalContainerCacheKey(pod))
+      return ''
+    }
+    if (!options.some(option => option.name === parsed.container)) {
+      localStorage.removeItem(getTerminalContainerCacheKey(pod))
+      return ''
+    }
+    return parsed.container
+  } catch (error) {
+    localStorage.removeItem(getTerminalContainerCacheKey(pod))
+    return ''
+  }
+}
+
+const rememberTerminalContainer = (pod: any, containerName: string) => {
+  if (!pod || !containerName) return
+  localStorage.setItem(getTerminalContainerCacheKey(pod), JSON.stringify({
+    container: containerName,
+    updatedAt: new Date().toISOString()
+  }))
+}
+
+const getTerminalShellCacheKey = () => {
+  return `opshub:k8s:terminal:shell:${terminalUserKey()}:${selectedClusterId.value || 'unknown'}`
+}
+
+const normalizeTerminalShell = (value: unknown): TerminalShell => {
+  const shell = String(value || 'auto').toLowerCase()
+  return terminalShellOptions.some(option => option.value === shell) ? shell as TerminalShell : 'auto'
+}
+
+const loadPreferredTerminalShell = () => {
+  terminalShell.value = normalizeTerminalShell(localStorage.getItem(getTerminalShellCacheKey()))
+}
+
+const rememberTerminalShell = (shell: TerminalShell) => {
+  localStorage.setItem(getTerminalShellCacheKey(), shell)
+}
+
+const getContainerStatus = (pod: any, containerName: string) => {
+  const status = pod?.status?.containerStatuses?.find((item: any) => item.name === containerName)
+  if (!status) {
+    return {
+      ready: false,
+      restartCount: 0,
+      state: 'Unknown',
+      reason: ''
+    }
+  }
+  if (status.state?.running) {
+    return {
+      ready: !!status.ready,
+      restartCount: status.restartCount || 0,
+      state: 'Running',
+      reason: status.ready ? '' : 'NotReady'
+    }
+  }
+  if (status.state?.waiting) {
+    return {
+      ready: !!status.ready,
+      restartCount: status.restartCount || 0,
+      state: 'Waiting',
+      reason: status.state.waiting.reason || ''
+    }
+  }
+  if (status.state?.terminated) {
+    return {
+      ready: !!status.ready,
+      restartCount: status.restartCount || 0,
+      state: 'Terminated',
+      reason: status.state.terminated.reason || ''
+    }
+  }
+  return {
+    ready: !!status.ready,
+    restartCount: status.restartCount || 0,
+    state: 'Unknown',
+    reason: ''
+  }
+}
+
+const classifyContainerRole = (containerName: string) => {
+  const patterns: Array<{ pattern: RegExp; label: string; weight: number }> = [
+    { pattern: /^istio-proxy$/i, label: '服务网格代理', weight: 80 },
+    { pattern: /^envoy$/i, label: '服务网格代理', weight: 80 },
+    { pattern: /^linkerd-proxy$/i, label: '服务网格代理', weight: 80 },
+    { pattern: /fluent-bit/i, label: '日志采集', weight: 75 },
+    { pattern: /filebeat/i, label: '日志采集', weight: 75 },
+    { pattern: /log-agent/i, label: '日志采集', weight: 75 },
+    { pattern: /config-reloader/i, label: '配置重载', weight: 70 },
+    { pattern: /prometheus.*reloader/i, label: '配置重载', weight: 70 },
+    { pattern: /^vector$/i, label: 'Agent', weight: 65 },
+    { pattern: /otel-collector/i, label: 'Agent', weight: 65 },
+    { pattern: /jaeger-agent/i, label: 'Agent', weight: 65 },
+    { pattern: /skywalking-agent/i, label: 'Agent', weight: 65 },
+    { pattern: /sidecar/i, label: '疑似 Sidecar', weight: 60 }
+  ]
+  const matched = patterns.find(item => item.pattern.test(containerName))
+  if (matched) {
+    return {
+      label: matched.label,
+      nonPrimary: true,
+      weight: matched.weight
+    }
+  }
+  return {
+    label: '业务候选',
+    nonPrimary: false,
+    weight: 0
+  }
+}
+
+const buildTerminalContainerOptions = (pod: any): TerminalContainerOption[] => {
+  const containers = pod?.spec?.containers || []
+  const defaultContainer = pod?.metadata?.annotations?.['kubectl.kubernetes.io/default-container'] || ''
+  const options = containers.map((container: any) => {
+    const status = getContainerStatus(pod, container.name)
+    const role = classifyContainerRole(container.name)
+    const runningWeight = status.state === 'Running' ? 0 : status.state === 'Waiting' ? 30 : 50
+    const readyWeight = status.ready ? 0 : 10
+    const annotationWeight = container.name === defaultContainer ? -100 : 0
+    return {
+      name: container.name,
+      image: container.image || '-',
+      ready: status.ready,
+      restartCount: status.restartCount,
+      state: status.state,
+      reason: status.reason,
+      roleLabel: container.name === defaultContainer ? '默认容器' : role.label,
+      recommended: container.name === defaultContainer,
+      nonPrimary: role.nonPrimary,
+      sortWeight: annotationWeight + role.weight + runningWeight + readyWeight
+    }
+  })
+  return options.sort((a, b) => a.sortWeight - b.sortWeight || a.restartCount - b.restartCount || a.name.localeCompare(b.name))
+}
+
+const resolveTerminalContainer = (pod: any, explicitContainer = '') => {
+  const options = buildTerminalContainerOptions(pod)
+  const containerExists = (name: string) => !!name && options.some(option => option.name === name)
+
+  if (explicitContainer && containerExists(explicitContainer)) {
+    return { container: explicitContainer, needsSelection: false, options, manual: true }
+  }
+
+  const cachedContainer = getCachedTerminalContainer(pod, options)
+  if (cachedContainer) {
+    options.forEach(option => {
+      option.recommended = option.name === cachedContainer
+    })
+    return { container: cachedContainer, needsSelection: false, options, manual: false }
+  }
+
+  const annotationContainer = pod?.metadata?.annotations?.['kubectl.kubernetes.io/default-container'] || ''
+  if (containerExists(annotationContainer)) {
+    options.forEach(option => {
+      option.recommended = option.name === annotationContainer
+    })
+    return { container: annotationContainer, needsSelection: false, options, manual: false }
+  }
+
+  if (options.length === 1) {
+    return { container: options[0].name, needsSelection: false, options, manual: false }
+  }
+
+  const primaryCandidates = options.filter(option => !option.nonPrimary && option.state === 'Running')
+  if (primaryCandidates.length === 1) {
+    primaryCandidates[0].recommended = true
+    return { container: primaryCandidates[0].name, needsSelection: false, options, manual: false }
+  }
+
+  const nonSidecarCandidates = options.filter(option => !option.nonPrimary)
+  if (nonSidecarCandidates.length === 1) {
+    nonSidecarCandidates[0].recommended = true
+    return { container: nonSidecarCandidates[0].name, needsSelection: false, options, manual: false }
+  }
+
+  if (options.length > 0) {
+    options[0].recommended = true
+  }
+  return { container: '', needsSelection: true, options, manual: false }
+}
+
+const openPodTerminalFromRow = async (row: Workload) => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canPodAction('exec', row))) return
+  try {
+    const pod = await fetchPodDetail(row.name, row.namespace)
+    if (!contextStillCurrent()) return
+    await openTerminalForPod(pod)
+  } catch (error: any) {
+    ElMessage.error('获取 Pod 详情失败: ' + (error.response?.data?.message || error.message))
+  }
+}
+const openPodDebug = async (row: Workload) => {
+  if (!requirePermission(canPodAction('debug', row))) return
+  const clusterId = selectedClusterId.value
+  if (!clusterId) return
+  try {
+    const pod = await fetchPodDetail(row.name, row.namespace)
+    if (selectedClusterId.value !== clusterId) return
+    if (!pod.metadata?.uid) throw new Error('Pod 身份不可读取，请刷新后重试')
+    debugSessionTarget.value = { clusterId, apiGroup: '', version: 'v1', resource: 'pods', kind: 'Pod', namespace: row.namespace, name: row.name, uid: pod.metadata.uid, resourceVersion: pod.metadata.resourceVersion }
+    debugSessionVisible.value = true
+  } catch (error: any) { ElMessage.error(error.response?.data?.message || error.message || '读取 Pod 失败') }
+}
+
+const getPodTerminalScore = (pod: any) => {
+  const phase = pod?.status?.phase
+  const total = pod?.spec?.containers?.length || 0
+  const ready = Number(getReadyContainers(pod)) || 0
+  const deletionTimestamp = pod?.metadata?.deletionTimestamp
+  if (deletionTimestamp) return 100
+  if (phase === 'Running' && total > 0 && ready === total) return 0
+  if (phase === 'Running') return 10
+  if (phase === 'Pending') return 50
+  return 80
+}
+
+const sortPodsForTerminal = (pods: any[]) => {
+  return [...pods].sort((a, b) => {
+    const scoreDiff = getPodTerminalScore(a) - getPodTerminalScore(b)
+    if (scoreDiff !== 0) return scoreDiff
+    return getRestartCount(a) - getRestartCount(b)
+  })
+}
+
+const fileTargetCapabilityTTL = 60 * 1000
+
+const makeFileTargetCapabilityState = (
+  status: FileTargetCapabilityStatus,
+  label: string,
+  reason: string,
+  tagType: FileTargetCapabilityState['tagType'] = 'info',
+  extra: Partial<FileTargetCapabilityState> = {}
+): FileTargetCapabilityState => ({
+  status,
+  label,
+  reason,
+  tagType,
+  ...extra
+})
+
+const getRawContainerStatus = (pod: any, containerName: string) => {
+  return [
+    ...(pod?.status?.containerStatuses || []),
+    ...(pod?.status?.initContainerStatuses || []),
+    ...(pod?.status?.ephemeralContainerStatuses || [])
+  ].find((item: any) => item.name === containerName)
+}
+
+const getFileTargetCapabilityKey = (pod: any, containerName: string) => {
+  const namespace = pod?.metadata?.namespace || fileTargetContext.value.namespace || ''
+  const podName = pod?.metadata?.name || ''
+  const podUID = pod?.metadata?.uid || podName
+  const status = getRawContainerStatus(pod, containerName)
+  return [
+    selectedClusterId.value || 'unknown',
+    namespace,
+    podUID,
+    containerName,
+    status?.containerID || '',
+    status?.imageID || ''
+  ].join('|')
+}
+
+const setFileTargetCapability = (key: string, state: FileTargetCapabilityState) => {
+  fileTargetCapabilities.value = {
+    ...fileTargetCapabilities.value,
+    [key]: state
+  }
+}
+
+const inferFileBrowserMode = (caps: ContainerFileCapabilities): FileBrowserMode => {
+  if (caps.mode) return caps.mode
+  if (!caps.canList) return 'unsupported'
+  const readCapabilities = [
+    caps.canReadFile,
+    caps.canPreview,
+    caps.canDownloadFile ?? caps.canDownload
+  ]
+  const writeCapabilities = [
+    caps.canUploadFile ?? caps.canUpload,
+    caps.canCreateFile,
+    caps.canCreateDirectory,
+    caps.canRename,
+    caps.canDelete,
+    caps.canEdit
+  ]
+  const hasAnyRead = readCapabilities.some(Boolean)
+  const hasAnyWrite = writeCapabilities.some(Boolean)
+  const hasAllCoreWrite = [
+    caps.canUploadFile ?? caps.canUpload,
+    caps.canCreateFile,
+    caps.canCreateDirectory,
+    caps.canRename,
+    caps.canDelete
+  ].every(Boolean)
+
+  if (hasAnyRead && hasAllCoreWrite) return 'full'
+  if (hasAnyRead && hasAnyWrite) return 'partial'
+  if (hasAnyRead) return 'readonly'
+  return 'listOnly'
+}
+
+const summarizeCapabilityDisabledReasons = (caps: ContainerFileCapabilities) => {
+  const values = Object.values(caps.disabledReasons || {})
+    .filter(Boolean)
+    .filter((value, index, arr) => arr.indexOf(value) === index)
+  if (values.length === 0) return ''
+  return values.slice(0, 3).join('；')
+}
+
+const buildFileTargetCapabilityState = (caps: ContainerFileCapabilities): FileTargetCapabilityState => {
+  const missing = caps.missingCommands || []
+  if (!caps.canList) {
+    const missingText = missing.length ? `缺少 ${missing.slice(0, 3).join('/')}` : '原因未知'
+    const reason = caps.disabledReasons?.list || `不支持当前文件浏览模式：${missingText}`
+    return makeFileTargetCapabilityState(
+      'unsupported',
+      `不支持：${missingText}`,
+      reason,
+      'danger',
+      {
+        mode: 'unsupported',
+        missingCommands: missing,
+        canList: false
+      }
+    )
+  }
+
+  const mode = inferFileBrowserMode(caps)
+  const modeText: Record<FileBrowserMode, { label: string; status: FileTargetCapabilityStatus; tagType: FileTargetCapabilityState['tagType'] }> = {
+    full: { label: '可浏览', status: 'supported', tagType: 'success' },
+    partial: { label: '部分可用', status: 'partial', tagType: 'warning' },
+    readonly: { label: '只读可浏览', status: 'readonly', tagType: 'warning' },
+    listOnly: { label: '仅可列目录', status: 'listOnly', tagType: 'warning' },
+    unsupported: { label: '不支持', status: 'unsupported', tagType: 'danger' },
+    unknown: { label: '未知', status: 'unknown', tagType: 'info' }
+  }
+  const config = modeText[mode]
+  return makeFileTargetCapabilityState(
+    config.status,
+    config.label,
+    summarizeCapabilityDisabledReasons(caps),
+    config.tagType,
+    {
+      mode,
+      missingCommands: missing,
+      canList: true
+    }
+  )
+}
+
+const parseFileTargetCapabilityError = (error: any) => {
+  const data = error?.response?.data || {}
+  const code = data.errorCode || 'UNKNOWN_ERROR'
+  const message = data.msg || data.message || error?.message || '文件浏览能力检测失败'
+  return { code, message }
+}
+
+const buildFileTargetErrorCapabilityState = (error: any): FileTargetCapabilityState => {
+  const parsed = parseFileTargetCapabilityError(error)
+  if (parsed.code === 'EXEC_FORBIDDEN') {
+    return makeFileTargetCapabilityState('forbidden', '权限不足', '当前账号无 pods/exec 权限，无法检测或打开容器文件浏览。', 'danger')
+  }
+  if (['COMMAND_NOT_FOUND', 'SHELL_NOT_FOUND', 'LIST_COMMAND_NOT_FOUND', 'UNSUPPORTED_CONTAINER', 'CONTAINER_NOT_RUNNING', 'POD_NOT_RUNNING'].includes(parsed.code)) {
+    return makeFileTargetCapabilityState('unsupported', '不支持', parsed.message, 'danger')
+  }
+  return makeFileTargetCapabilityState('error', '探测失败', parsed.message, 'warning')
+}
+
+const getFileTargetCapabilityByName = (containerName: string) => {
+  if (!selectedFileTargetPod.value || !containerName) {
+    return makeFileTargetCapabilityState('unknown', '待选择', '')
+  }
+  const key = getFileTargetCapabilityKey(selectedFileTargetPod.value, containerName)
+  return fileTargetCapabilities.value[key] || makeFileTargetCapabilityState(
+    containerName === selectedFileTargetContainer.value ? 'unknown' : 'unknown',
+    containerName === selectedFileTargetContainer.value ? '待检测' : '选择后检测',
+    '',
+    'info'
+  )
+}
+
+const getFileTargetCapability = (row: TerminalContainerOption) => {
+  return getFileTargetCapabilityByName(row.name)
+}
+
+const loadSelectedFileTargetCapability = async () => {
+  const pod = selectedFileTargetPod.value
+  const containerName = selectedFileTargetContainer.value
+  if (!pod || !containerName || !selectedClusterId.value) return
+
+  const key = getFileTargetCapabilityKey(pod, containerName)
+  const cached = fileTargetCapabilityCache.get(key)
+  if (cached?.expiresAt && cached.expiresAt > Date.now()) {
+    setFileTargetCapability(key, cached)
+    return
+  }
+
+  const option = fileTargetContainerOptions.value.find(item => item.name === containerName)
+  if (option && option.state !== 'Running') {
+    setFileTargetCapability(key, makeFileTargetCapabilityState(
+      'unsupported',
+      '容器未运行',
+      option.reason ? `容器未运行：${option.reason}` : '容器未运行，无法使用 exec 文件浏览。',
+      'danger',
+      { canList: false }
+    ))
+    return
+  }
+
+  const seq = ++fileTargetCapabilitySeq
+  setFileTargetCapability(key, makeFileTargetCapabilityState('loading', '检测中', '', 'info'))
+  try {
+    const token = localStorage.getItem('token')
+    const response = await axios.get('/api/v1/plugins/kubernetes/pods/files/capabilities', {
+      params: {
+        clusterId: selectedClusterId.value,
+        namespace: pod?.metadata?.namespace || fileTargetContext.value.namespace,
+        podName: pod?.metadata?.name,
+        containerName
+      },
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 20000
+    })
+    if (seq !== fileTargetCapabilitySeq || !fileTargetSelectVisible.value) return
+    const caps = (response.data?.data || {}) as ContainerFileCapabilities
+    const state = buildFileTargetCapabilityState(caps)
+    const cachedState = { ...state, expiresAt: Date.now() + fileTargetCapabilityTTL }
+    fileTargetCapabilityCache.set(key, cachedState)
+    setFileTargetCapability(key, cachedState)
+  } catch (error: any) {
+    if (seq !== fileTargetCapabilitySeq || !fileTargetSelectVisible.value) return
+    const state = buildFileTargetErrorCapabilityState(error)
+    const cachedState = { ...state, expiresAt: Date.now() + 15 * 1000 }
+    fileTargetCapabilityCache.set(key, cachedState)
+    setFileTargetCapability(key, cachedState)
+  }
+}
+
+const refreshFileTargetContainers = (pod: any) => {
+  if (!pod) {
+    fileTargetContainerOptions.value = []
+    selectedFileTargetContainer.value = ''
+    return
+  }
+  const options = buildTerminalContainerOptions(pod)
+  fileTargetContainerOptions.value = options
+  selectedFileTargetContainer.value = options.find(option => option.recommended)?.name || (options.length === 1 ? options[0].name : '')
+  loadSelectedFileTargetCapability()
+}
+
+const selectFileTargetPod = (pod: any) => {
+  selectedFileTargetPod.value = pod || null
+  refreshFileTargetContainers(pod)
+}
+
+const selectFileTargetContainer = (row: TerminalContainerOption) => {
+  selectedFileTargetContainer.value = row.name
+  loadSelectedFileTargetCapability()
+}
+
+const resetFileTargetSelector = () => {
+  fileTargetCapabilitySeq += 1
+  fileTargetPods.value = []
+  selectedFileTargetPod.value = null
+  selectedFileTargetContainer.value = ''
+  fileTargetContainerOptions.value = []
+  fileTargetCapabilities.value = {}
+}
+
+const openFileBrowserForPod = async (pod: any, explicitContainer = '') => {
+  if (!pod) return
+  const podName = pod?.metadata?.name || ''
+  const namespace = pod?.metadata?.namespace || ''
+  const options = buildTerminalContainerOptions(pod)
+  const containerExists = (name: string) => !!name && options.some(option => option.name === name)
+
+  if (explicitContainer && containerExists(explicitContainer)) {
+    handleOpenFileBrowser(podName, explicitContainer, namespace)
+    return
+  }
+
+  if (options.length === 1) {
+    handleOpenFileBrowser(podName, options[0].name, namespace)
+    return
+  }
+
+  fileTargetContext.value = {
+    name: podName,
+    namespace,
+    type: 'Pod'
+  }
+  fileTargetPods.value = [pod]
+  selectedFileTargetPod.value = pod
+  fileTargetContainerOptions.value = options
+  selectedFileTargetContainer.value = options.find(option => option.recommended)?.name || ''
+  fileTargetSelectVisible.value = true
+  loadSelectedFileTargetCapability()
+}
+
+const openPodFileBrowserFromRow = async (row: Workload) => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canPodAction('exec', row))) return
+  try {
+    const pod = await fetchPodDetail(row.name, row.namespace)
+    if (!contextStillCurrent()) return
+    await openFileBrowserForPod(pod)
+  } catch (error: any) {
+    ElMessage.error('获取 Pod 详情失败: ' + (error.response?.data?.message || error.message))
+  }
+}
+
+const openWorkloadFileBrowserSelector = async (row: Workload) => {
+  if (!requirePermission(canAccess('pods.files', row.namespace))) return
+  if (!supportsWorkloadFileBrowser(row.type)) {
+    ElMessage.warning('当前资源类型暂不支持工作负载文件浏览')
+    return
+  }
+
+  fileTargetContext.value = {
+    name: row.name,
+    namespace: row.namespace,
+    type: row.type
+  }
+  resetFileTargetSelector()
+  fileTargetSelectVisible.value = true
+  fileTargetLoading.value = true
+
+  try {
+    const token = localStorage.getItem('token')
+    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${row.namespace}/${row.name}/pods`, {
+      params: {
+        clusterId: selectedClusterId.value,
+        type: row.type
+      },
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    const pods = sortPodsForTerminal(response.data?.data?.items || [])
+    fileTargetPods.value = pods
+    selectFileTargetPod(pods[0] || null)
+    if (!pods.length) {
+      ElMessage.warning('当前工作负载下没有可选择的 Pod')
+    }
+  } catch (error: any) {
+    ElMessage.error('获取工作负载 Pod 失败: ' + (error.response?.data?.message || error.message))
+    fileTargetSelectVisible.value = false
+  } finally {
+    fileTargetLoading.value = false
+  }
+}
+
+const confirmFileTargetSelection = () => {
+  if (!selectedFileTargetPod.value || !selectedFileTargetContainer.value) {
+    ElMessage.warning('请选择 Pod 和容器')
+    return
+  }
+  const pod = selectedFileTargetPod.value
+  if (selectedFileTargetCapability.value.status === 'unsupported' || selectedFileTargetCapability.value.status === 'forbidden') {
+    ElMessage.warning(selectedFileTargetCapability.value.reason || '当前容器预检显示文件浏览不可用，将打开详情说明')
+  }
+  fileTargetSelectVisible.value = false
+  handleOpenFileBrowser(
+    pod?.metadata?.name || '',
+    selectedFileTargetContainer.value,
+    pod?.metadata?.namespace || fileTargetContext.value.namespace
+  )
+}
+
+const selectWorkloadTerminalPod = (pod: any) => {
+  selectedWorkloadTerminalPod.value = pod || null
+}
+
+const openWorkloadTerminalSelector = async (row: Workload) => {
+  if (!requirePermission(canAccess('pods.exec', row.namespace))) return
+  if (!supportsWorkloadTerminal(row.type)) {
+    ElMessage.warning('当前资源类型暂不支持工作负载终端')
+    return
+  }
+
+  workloadTerminalContext.value = {
+    name: row.name,
+    namespace: row.namespace,
+    type: row.type
+  }
+  workloadTerminalPods.value = []
+  selectedWorkloadTerminalPod.value = null
+  workloadPodSelectVisible.value = true
+  workloadPodSelectLoading.value = true
+
+  try {
+    const token = localStorage.getItem('token')
+    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${row.namespace}/${row.name}/pods`, {
+      params: {
+        clusterId: selectedClusterId.value,
+        type: row.type
+      },
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    const pods = sortPodsForTerminal(response.data?.data?.items || [])
+    workloadTerminalPods.value = pods
+    selectedWorkloadTerminalPod.value = pods[0] || null
+    if (!pods.length) {
+      ElMessage.warning('当前工作负载下没有可选择的 Pod')
+    }
+  } catch (error: any) {
+    ElMessage.error('获取工作负载 Pod 失败: ' + (error.response?.data?.message || error.message))
+    workloadPodSelectVisible.value = false
+  } finally {
+    workloadPodSelectLoading.value = false
+  }
+}
+
+const confirmWorkloadTerminalPod = async () => {
+  if (!selectedWorkloadTerminalPod.value) return
+  workloadPodSelectVisible.value = false
+  await openTerminalForPod(selectedWorkloadTerminalPod.value)
+}
+
+const openTerminalForPod = async (pod: any, explicitContainer = '', rememberManualSelection = false, initialCommand = '') => {
+  const resolved = resolveTerminalContainer(pod, explicitContainer)
+  terminalPodDetail.value = pod
+  terminalContainerOptions.value = resolved.options
+  if (resolved.needsSelection) {
+    containerSelectContext.value = {
+      pod: pod?.metadata?.name || '',
+      namespace: pod?.metadata?.namespace || ''
+    }
+    selectedContainerName.value = resolved.options.find(option => option.recommended)?.name || ''
+    containerSelectVisible.value = true
+    return
+  }
+  await startTerminalSession(
+    pod?.metadata?.name || '',
+    resolved.container,
+    pod?.metadata?.namespace || '',
+    pod,
+    rememberManualSelection && resolved.manual,
+    initialCommand
+  )
+}
+
+const confirmContainerSelection = async () => {
+  if (!terminalPodDetail.value || !selectedContainerName.value) return
+  containerSelectVisible.value = false
+  rememberTerminalContainer(terminalPodDetail.value, selectedContainerName.value)
+  await startTerminalSession(
+    terminalPodDetail.value?.metadata?.name || containerSelectContext.value.pod,
+    selectedContainerName.value,
+    terminalPodDetail.value?.metadata?.namespace || containerSelectContext.value.namespace,
+    terminalPodDetail.value,
+    false
+  )
+}
+
 // 删除 Pod
 const handleDeletePod = async (podName: string, namespace: string) => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('delete', { type: 'Pod', name: podName, namespace }))) return
   try {
     await ElMessageBox.confirm(
       `确定要删除 Pod "${podName}" 吗？此操作不可撤销！`,
@@ -2287,7 +4348,8 @@ const handleDeletePod = async (podName: string, namespace: string) => {
     })
 
     try {
-      const token = localStorage.getItem('token')
+      if (!contextStillCurrent() || !requirePermission(canWorkload('delete', { type: 'Pod', name: podName, namespace }))) return
+    const token = localStorage.getItem('token')
       await axios.delete(`/api/v1/plugins/kubernetes/resources/workloads/${namespace}/${podName}`, {
         params: {
           clusterId: selectedClusterId.value,
@@ -2316,11 +4378,12 @@ const handleDeletePod = async (podName: string, namespace: string) => {
 // 工作负载 YAML 操作（用于非Pod类型）
 const handleWorkloadYAML = (row: Workload) => {
   selectedWorkload.value = row
-  handleShowYAML()
+  yamlDialogVisible.value = true
 }
 
 // 工作负载编辑操作（用于非Pod类型）
 const handleWorkloadEdit = (row: Workload) => {
+  if (!requirePermission(canWorkload('patch', row))) return
   selectedWorkload.value = row
   handleShowEditDialog()
 }
@@ -2329,6 +4392,12 @@ const handleWorkloadEdit = (row: Workload) => {
 const handleWorkloadDelete = (row: Workload) => {
   selectedWorkload.value = row
   handleDelete()
+}
+
+const handleWorkloadMoreCommand = (command: string, row: Workload) => {
+  if (command === 'delete') {
+    handleWorkloadDelete(row)
+  }
 }
 
 // 批量操作相关函数
@@ -2341,6 +4410,8 @@ const clearSelection = () => {
 }
 
 const handleBatchDelete = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canBatchWorkloads('delete'))) return
   if (selectedWorkloads.value.length === 0) {
     ElMessage.warning('请先选择要删除的工作负载')
     return
@@ -2357,6 +4428,7 @@ const handleBatchDelete = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canBatchWorkloads('delete'))) return
     batchActionLoading.value = true
     const token = localStorage.getItem('token')
 
@@ -2401,6 +4473,8 @@ const handleBatchDelete = async () => {
 }
 
 const handleBatchRestart = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canBatchWorkloads('update'))) return
   if (selectedWorkloads.value.length === 0) {
     ElMessage.warning('请先选择要重启的工作负载')
     return
@@ -2417,6 +4491,7 @@ const handleBatchRestart = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canBatchWorkloads('update'))) return
     batchActionLoading.value = true
     const token = localStorage.getItem('token')
 
@@ -2425,7 +4500,6 @@ const handleBatchRestart = async () => {
       name: w.name,
       type: w.type || selectedType.value
     }))
-
 
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/workloads/batch/restart',
@@ -2436,12 +4510,10 @@ const handleBatchRestart = async () => {
       { headers: { Authorization: `Bearer ${token}` } }
     )
 
-
     if (response.data.code === 0) {
       const results = response.data.data.results || []
       const successCount = results.filter(r => r.success).length
       const failureCount = results.filter(r => !r.success).length
-
 
       if (failureCount > 0) {
         // 显示失败详情
@@ -2467,6 +4539,8 @@ const handleBatchRestart = async () => {
 }
 
 const handleBatchPause = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canBatchWorkloads('update'))) return
   if (selectedWorkloads.value.length === 0) {
     ElMessage.warning('请先选择要停止的工作负载')
     return
@@ -2483,6 +4557,7 @@ const handleBatchPause = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canBatchWorkloads('update'))) return
     batchActionLoading.value = true
     const token = localStorage.getItem('token')
 
@@ -2527,6 +4602,8 @@ const handleBatchPause = async () => {
 }
 
 const handleBatchResume = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canBatchWorkloads('update'))) return
   if (selectedWorkloads.value.length === 0) {
     ElMessage.warning('请先选择要恢复的工作负载')
     return
@@ -2543,6 +4620,7 @@ const handleBatchResume = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canBatchWorkloads('update'))) return
     batchActionLoading.value = true
     const token = localStorage.getItem('token')
 
@@ -2588,6 +4666,7 @@ const handleBatchResume = async () => {
 
 // 加载节点列表
 const loadNodes = async () => {
+  if (!canAccess('nodes.view')) { nodeList.value = []; return }
   if (!selectedClusterId.value) {
     nodeList.value = []
     return
@@ -2640,7 +4719,6 @@ const handleUpdateScheduling = (data: { schedulingType: string; specifiedNode: s
     return
   }
 
-
   // 使用 Object.assign 确保响应式更新
   Object.assign(editWorkloadData.value, {
     schedulingType: data.schedulingType,
@@ -2684,6 +4762,7 @@ const updateJobConfig = (data: any) => {
 const showPodDetail = (pod: any) => {
   selectedPodName.value = pod.metadata?.name || ''
   selectedPodNamespace.value = pod.metadata?.namespace || detailData.value.namespace || ''
+  selectedPodUID.value = pod.metadata?.uid || ''
   podDetailVisible.value = true
 }
 
@@ -2700,7 +4779,7 @@ const handlePodWorkloadClick = async (workload: Workload) => {
 }
 
 // 显示工作负载详情
-const handleShowDetail = async (workload: Workload) => {
+const handleShowDetail = async (workload: Workload, expectedUID?: string) => {
   try {
     const token = localStorage.getItem('token')
     const clusterId = selectedClusterId.value
@@ -2711,10 +4790,11 @@ const handleShowDetail = async (workload: Workload) => {
         params: { clusterId, type: workload.type },
         headers: { Authorization: `Bearer ${token}` }
       }),
-      axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${workload.namespace}/${workload.name}/replicasets`, {
-        params: { clusterId },
+      workload.type === 'Deployment' ? axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${workload.namespace}/${workload.name}/replicasets`, {
+        params: { clusterId, type: workload.type },
         headers: { Authorization: `Bearer ${token}` }
-      }),
+      }).catch((error: any) => ({ data: { data: { items: [], error: error.response?.data?.message || '历史版本读取失败' } } }))
+        : Promise.resolve({ data: { data: { items: [], error: '' } } }),
       axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${workload.namespace}/${workload.name}/pods`, {
         params: { clusterId, type: workload.type },
         headers: { Authorization: `Bearer ${token}` }
@@ -2742,19 +4822,25 @@ const handleShowDetail = async (workload: Workload) => {
 
     // 提取工作负载对象
     const workloadObj = workloadRes.data.data.items?.[0]
+    if (!workloadObj || (expectedUID && workloadObj.metadata?.uid !== expectedUID)) {
+      throw new Error('资源不存在或已重建，请返回来源页面刷新后重试')
+    }
 
     // 整理详情数据
     detailData.value = {
+      clusterId,
       name: workload.name,
       namespace: workload.namespace,
       type: workload.type,
       workload: workloadObj,
       replicaSets: replicaSetsRes.data.data.items || [],
+      revisionHistoryError: replicaSetsRes.data.data.error || '',
       pods: podsRes.data.data.items || [],
       services: servicesRes.data.data.items || [],
       ingresses: ingressesRes.data.data.items || []
     }
-
+    detailStatusError.value = ''
+    detailStatusCheckedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
 
     // 更新暂停状态
     isWorkloadPaused.value = !!workloadObj.spec?.paused
@@ -2796,7 +4882,46 @@ const handleShowDetail = async (workload: Workload) => {
     activeDetailTab.value = 'pods'
     detailDialogVisible.value = true
   } catch (error: any) {
-    ElMessage.error('获取工作负载详情失败')
+    ElMessage.error(error.response?.data?.message || error.message || '获取工作负载详情失败')
+  }
+}
+
+// Refresh controller observations without treating submission as rollout completion.
+const refreshDetailWorkload = async () => {
+  const target = detailData.value
+  if (!target || detailStatusLoading.value) return
+  detailStatusLoading.value = true
+  detailStatusError.value = ''
+  try {
+    const token = localStorage.getItem('token')
+    const options = { params: { clusterId: target.clusterId, type: target.type }, headers: { Authorization: `Bearer ${token}` } }
+    const response = await axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${target.namespace}/${target.name}`, options)
+    if (detailData.value !== target) return
+    const workload = response.data.data.items?.[0]
+    if (!workload) throw new Error('工作负载状态为空')
+    if (workload.metadata?.uid !== target.workload?.metadata?.uid) {
+      detailStatusError.value = '工作负载已删除或重建，请关闭后重新打开详情。'
+      target.replicaSets = []
+      return
+    }
+    target.workload = workload
+    isWorkloadPaused.value = !!workload.spec?.paused
+    detailStatusCheckedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    if (target.type === 'Deployment') {
+      try {
+        const history = await axios.get(`/api/v1/plugins/kubernetes/resources/workloads/${target.namespace}/${target.name}/replicasets`, options)
+        if (detailData.value !== target) return
+        target.replicaSets = history.data.data.items || []
+        target.revisionHistoryError = ''
+      } catch (error: any) {
+        target.replicaSets = []
+        target.revisionHistoryError = error.response?.data?.message || '历史版本读取失败'
+      }
+    }
+  } catch (error: any) {
+    if (detailData.value === target) detailStatusError.value = '状态刷新失败，之前的数据可能已过期：' + (error.response?.data?.message || error.message)
+  } finally {
+    detailStatusLoading.value = false
   }
 }
 
@@ -2989,6 +5114,7 @@ const workloadType = computed(() => {
 
 // 处理暂停状态变化
 const handlePauseChange = async (value: boolean) => {
+  if (!requirePermission(canWorkload('update', detailData.value))) return
   if (!detailData.value?.workload) return
 
   pauseLoading.value = true
@@ -3078,18 +5204,7 @@ const getReplicaSetStatusText = (replicaSet: any) => {
 
 // 判断是否为当前版本的 ReplicaSet
 const isCurrentReplicaSet = (replicaSet: any) => {
-  if (!detailData.value?.workload) return false
-  const workload = detailData.value.workload
-
-  // 对于 Deployment，检查当前 ReplicaSet 是否匹配
-  if (workload.status?.currentReplicas) {
-    // 通过 annotations 中的 revision 判断
-    const currentRevision = workload.metadata?.annotations?.['deployment.kubernetes.io/revision']
-    const replicaSetRevision = replicaSet.metadata?.annotations?.['deployment.kubernetes.io/revision']
-    return currentRevision === replicaSetRevision
-  }
-
-  return false
+  return detailData.value?.type === 'Deployment' && isCurrentDeploymentReplicaSet(detailData.value.workload, replicaSet)
 }
 
 // 获取状态点图标
@@ -3141,9 +5256,21 @@ const handleCopyReplicaSetYAML = async () => {
 
 // 回滚到指定版本
 const handleRollback = async (replicaSet: any) => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('patch', detailData.value))) return
+  const target = detailData.value
+  if (!target || target.type !== 'Deployment' || rollbackLoading.value) return
+  const revision = getReplicaSetRevision(replicaSet)
+  const uid = target.workload?.metadata?.uid
+  const resourceVersion = target.workload?.metadata?.resourceVersion
+  if (!uid || !resourceVersion || !/^[1-9]\d*$/.test(revision)) {
+    ElMessage.warning('缺少有效版本或资源身份，请刷新详情后重试')
+    return
+  }
+  rollbackLoading.value = true
   try {
     await ElMessageBox.confirm(
-      `确定要回滚到版本 #${getReplicaSetRevision(replicaSet)} 吗？此操作将创建一个新的 ReplicaSet 并更新工作负载。`,
+      `确定提交 ${target.namespace}/${target.name} 到版本 #${revision} 的回滚吗？这会更新 Deployment 模板，提交后需要确认副本就绪状态。`,
       '回滚确认',
       {
         confirmButtonText: '确定',
@@ -3152,43 +5279,20 @@ const handleRollback = async (replicaSet: any) => {
       }
     )
 
-    const token = localStorage.getItem('token')
-    const clusterId = selectedClusterId.value
-    const namespace = detailData.value.namespace
-    const name = detailData.value.name
-    const type = detailData.value.type
-
-    // 调用后端回滚API
-    await axios.post(
-      `/api/v1/plugins/kubernetes/workloads/rollback`,
-      {
-        clusterId,
-        namespace,
-        name,
-        type,
-        revision: getReplicaSetRevision(replicaSet)
-      },
-      { headers: { Authorization: `Bearer ${token}` } }
-    )
-
-    ElMessage.success('回滚成功')
-
-    // 保存当前标签页
-    const currentTab = activeDetailTab.value
-
-    // 刷新详情
-    await handleShowDetail({
-      namespace,
-      name,
-      type
-    } as Workload)
-
-    // 恢复标签页
-    activeDetailTab.value = currentTab
+    if (!contextStillCurrent() || !requirePermission(canWorkload('patch', target))) return
+    const resource = { clusterId: target.clusterId, apiGroup: 'apps', version: 'v1', resource: 'deployments', kind: 'Deployment', namespace: target.namespace, name: target.name, uid, resourceVersion }
+    const signature = JSON.stringify({ resource, revision })
+    if (rollbackAttempt.signature !== signature) rollbackAttempt = { signature, key: newOperationKey() }
+    const operation = await submitResourceAction(target.clusterId, { action: 'deployment-rollback', target: resource, parameters: { revision }, idempotencyKey: rollbackAttempt.key })
+    rollbackAttempt = { signature: '', key: '' }
+    currentOperationId.value = operation.id; operationDrawerVisible.value = true
+    ElMessage.success('回滚任务已提交，将持续确认目标副本的更新和就绪结果')
   } catch (error: any) {
-    if (error !== 'cancel') {
-      ElMessage.error('回滚失败: ' + (error.response?.data?.message || error.message))
+    if (error !== 'cancel' && error !== 'close') {
+      ElMessage.error('回滚提交失败: ' + (error.response?.data?.message || error.message))
     }
+  } finally {
+    rollbackLoading.value = false
   }
 }
 
@@ -3206,69 +5310,36 @@ const getRuntimeInfo = () => {
 
   // Pod 状态
   const runningPods = pods.filter((p: any) => p.status?.phase === 'Running')
+  const readyPods = pods.filter((p: any) => p.status?.conditions?.some((condition: any) => condition.type === 'Ready' && condition.status === 'True'))
   const pendingPods = pods.filter((p: any) => p.status?.phase === 'Pending')
-  const failedPods = pods.filter((p: any) => !['Running', 'Succeeded'].includes(p.status?.phase))
+  const failedPods = pods.filter((p: any) => p.status?.phase === 'Failed')
 
   info.push({
     category: 'Pod 状态',
     icon: 'Box',
     iconClass: 'icon-pod',
-    status: runningPods.length === pods.length ? '正常' : '异常',
-    statusIcon: runningPods.length === pods.length ? 'CircleCheck' : 'Warning',
-    statusType: runningPods.length === pods.length ? 'success' : 'warning',
+    status: pods.length === 0 ? '暂无 Pod' : readyPods.length === pods.length ? '全部就绪' : '存在未就绪 Pod',
+    statusIcon: pods.length > 0 && readyPods.length === pods.length ? 'CircleCheck' : 'Warning',
+    statusType: pods.length > 0 && readyPods.length === pods.length ? 'success' : 'warning',
     isLoading: false,
-    message: `总计 ${pods.length} 个 Pod：运行中 ${runningPods.length} 个，等待中 ${pendingPods.length} 个，失败 ${failedPods.length} 个`,
+    message: `总计 ${pods.length} 个 Pod：运行中 ${runningPods.length} 个，就绪 ${readyPods.length} 个，等待中 ${pendingPods.length} 个，失败 ${failedPods.length} 个。Pod 列表为打开详情时的快照。`,
     lastUpdate: calculateAge(workload.metadata?.creationTimestamp)
   })
 
-  // 副本状态
-  const specReplicas = workload.spec?.replicas || 0
-  const statusReplicas = workload.status?.replicas || 0
-  const updatedReplicas = workload.status?.updatedReplicas || 0
-  const availableReplicas = workload.status?.availableReplicas || 0
-  const readyReplicas = workload.status?.readyReplicas || 0
-
-  const replicasHealthy = specReplicas === availableReplicas && specReplicas === readyReplicas
-
-  info.push({
-    category: '副本状态',
-    icon: 'CopyDocument',
-    iconClass: 'icon-replica',
-    status: replicasHealthy ? '正常' : '更新中',
-    statusIcon: replicasHealthy ? 'CircleCheck' : 'Loading',
-    statusType: replicasHealthy ? 'success' : 'primary',
-    isLoading: !replicasHealthy,
-    message: `期望 ${specReplicas} 个，当前 ${statusReplicas} 个，可用 ${availableReplicas} 个，就绪 ${readyReplicas} 个，已更新 ${updatedReplicas} 个`,
-    lastUpdate: calculateAge(workload.status?.conditions?.find((c: any) => c.type === 'Progressing')?.lastTransitionTime)
-  })
-
-  // 更新状态
+  // Controller conditions are not a boolean "updating" flag: a completed
+  // Deployment retains Progressing=True, while a deadline failure is False.
+  const rollout = getWorkloadRolloutStatus(detailData.value.type, workload)
   const progressingCondition = workload.status?.conditions?.find((c: any) => c.type === 'Progressing')
-  const availableCondition = workload.status?.conditions?.find((c: any) => c.type === 'Available')
-
   info.push({
-    category: '更新状态',
+    category: '发布状态',
     icon: 'Refresh',
     iconClass: 'icon-update',
-    status: progressingCondition?.status === 'True' ? '进行中' : '已完成',
-    statusIcon: progressingCondition?.status === 'True' ? 'Loading' : 'CircleCheck',
-    statusType: progressingCondition?.status === 'True' ? 'primary' : 'success',
-    isLoading: progressingCondition?.status === 'True',
-    message: progressingCondition?.message || '副本集更新正常',
-    lastUpdate: calculateAge(progressingCondition?.lastTransitionTime)
-  })
-
-  // 可用性状态
-  info.push({
-    category: '可用性',
-    icon: 'CircleCheck',
-    iconClass: 'icon-available',
-    status: availableCondition?.status === 'True' ? '可用' : '不可用',
-    statusIcon: availableCondition?.status === 'True' ? 'CircleCheck' : 'CircleClose',
-    statusType: availableCondition?.status === 'True' ? 'success' : 'danger',
+    status: detailStatusError.value ? '状态待确认' : rollout.label,
+    statusIcon: rollout.tone === 'success' ? 'CircleCheck' : rollout.tone === 'error' ? 'CircleClose' : 'Clock',
+    statusType: detailStatusError.value ? 'warning' : rollout.tone === 'error' ? 'danger' : rollout.tone,
     isLoading: false,
-    message: availableCondition?.message || '工作负载可用性检查',
-    lastUpdate: calculateAge(availableCondition?.lastTransitionTime)
+    message: detailStatusError.value || rollout.message,
+    lastUpdate: calculateAge(progressingCondition?.lastTransitionTime)
   })
 
   // 暂停状态
@@ -3283,7 +5354,7 @@ const getRuntimeInfo = () => {
       statusIcon: isPaused ? 'VideoPause' : 'VideoPlay',
       statusType: isPaused ? 'info' : 'success',
       isLoading: false,
-      message: isPaused ? '工作负载更新已暂停，不会创建新的副本' : '工作负载正常运行，会自动更新副本',
+      message: isPaused ? '模板更新已暂停，已有副本仍由控制器维护' : '模板更新未暂停，实际结果请查看发布状态',
       lastUpdate: '-'
     })
   }
@@ -3340,68 +5411,14 @@ const getContainerImages = (workload: any) => {
 
 // 获取 Pod CPU 使用率
 // Pod metrics 数据
-const podMetricsData = ref<Record<string, { cpu: number, memory: number, cpuStr: string, memoryStr: string }>>({})
+const podMetricsData = ref<Record<string, { cpu: number | null; memory: number | null; cpuStr: string; memoryStr: string; metricsStatus?: ResourceMetricsStatus }>>({})
+const getPodCPU = (pod: any) => formatMilliCPU(podMetricsData.value[`${pod.metadata?.namespace}/${pod.metadata?.name}`]?.cpu)
+const getPodMemory = (pod: any) => formatBytes(podMetricsData.value[`${pod.metadata?.namespace}/${pod.metadata?.name}`]?.memory)
 
-// 获取 Pod CPU 使用量（从 metrics 数据）
-const getPodCPU = (pod: any) => {
-  const podName = pod.metadata?.name
-  const metrics = podMetricsData.value[podName]
-
-  if (metrics && metrics.cpu > 0) {
-    return metrics.cpuStr
-  }
-
-  // 如果没有 metrics，显示 requests 值
-  const cpuRequests = pod.spec?.containers?.reduce((sum: number, c: any) => {
-    const cpu = c.resources?.requests?.cpu
-    if (cpu) {
-      if (cpu.endsWith('m')) {
-        return sum + parseInt(cpu)
-      }
-      return sum + parseInt(cpu) * 1000
-    }
-    return sum
-  }, 0) || 0
-
-  if (cpuRequests > 0) {
-    if (cpuRequests >= 1000) {
-      return `${(cpuRequests / 1000).toFixed(1)} Core (req)`
-    }
-    return `${cpuRequests}m (req)`
-  }
-  return '-'
-}
-
-// 获取 Pod 内存使用量（从 metrics 数据）
-const getPodMemory = (pod: any) => {
-  const podName = pod.metadata?.name
-  const metrics = podMetricsData.value[podName]
-
-  if (metrics && metrics.memory > 0) {
-    return metrics.memoryStr
-  }
-
-  // 如果没有 metrics，显示 requests 值
-  const memoryRequests = pod.spec?.containers?.reduce((sum: number, c: any) => {
-    const mem = c.resources?.requests?.memory
-    if (mem) {
-      if (mem.endsWith('Mi')) {
-        return sum + parseInt(mem)
-      }
-      if (mem.endsWith('Gi')) {
-        return sum + parseInt(mem) * 1024
-      }
-    }
-    return sum
-  }, 0) || 0
-
-  if (memoryRequests > 0) {
-    if (memoryRequests >= 1024) {
-      return `${(memoryRequests / 1024).toFixed(1)} Gi (req)`
-    }
-    return `${memoryRequests} Mi (req)`
-  }
-  return '-'
+const getPodMetricStatus = (pod: any) => podMetricsData.value[`${pod.metadata?.namespace}/${pod.metadata?.name}`]?.metricsStatus
+const getPodMetricTooltip = (pod: any) => {
+  const status = getPodMetricStatus(pod)
+  return `${sampleStatusLabel(status)} · 采样于 ${formatDateTime(status?.sampledAt)}${status?.message ? ` · ${status.message}` : ''} · 指标范围：Metrics API 返回的全部容器合计`
 }
 
 // 处理 Pod 操作
@@ -3410,32 +5427,236 @@ const handlePodAction = (command: any, pod: any) => {
   const namespace = pod.metadata?.namespace
 
   if (action === 'terminal') {
-    handleOpenTerminal(podName, container, namespace)
+    handleOpenTerminal(podName, container, namespace, pod, true)
   } else if (action === 'logs') {
     handleOpenLogs(podName, container, namespace)
+  } else if (action === 'queryLogs') {
+    openContainerLogQuery(pod, container)
+  } else if (action === 'monitor') {
+    openPodMonitor(pod)
   }
 }
 
+const selectTerminalContainerRow = (row: TerminalContainerOption) => {
+  selectedContainerName.value = row.name
+}
+
 // 打开终端
-const handleOpenTerminal = async (podName: string, containerName: string, namespace: string) => {
+const handleOpenTerminal = async (podName: string, containerName: string, namespace: string, podDetail?: any, rememberManualSelection = false, initialCommand = '') => {
+  if (!requirePermission(canPodAction('exec', { name: podName, namespace }))) return
+  if (podDetail) {
+    await openTerminalForPod(podDetail, containerName, rememberManualSelection, initialCommand)
+    return
+  }
+
+  let pod: any = null
+  try {
+    pod = await fetchPodDetail(podName, namespace)
+  } catch (error: any) {
+    // 兼容历史路径：如果详情接口失败，仍按显式容器尝试连接。
+  }
+
+  if (pod) {
+    await openTerminalForPod(pod, containerName, rememberManualSelection, initialCommand)
+    return
+  }
+
+  await startTerminalSession(podName, containerName, namespace, null, false, initialCommand)
+}
+
+const startTerminalSession = async (podName: string, containerName: string, namespace: string, podDetail?: any, rememberManualSelection = false, initialCommand = '') => {
+  if (!requirePermission(canPodAction('exec', { name: podName, namespace }))) return
+  if (!containerName) {
+    ElMessage.warning('请选择要进入的容器')
+    return
+  }
+  const wasOpen = terminalDialogVisible.value
+  loadPreferredTerminalShell()
+  if (podDetail) {
+    terminalPodDetail.value = podDetail
+    terminalContainerOptions.value = buildTerminalContainerOptions(podDetail).map(option => ({
+      ...option,
+      recommended: option.name === containerName || option.recommended
+    }))
+    if (rememberManualSelection) {
+      rememberTerminalContainer(podDetail, containerName)
+    }
+  }
   terminalData.value = {
     pod: podName,
     container: containerName,
     namespace
   }
+  terminalInitialCommand.value = initialCommand
+  selectedContainerName.value = containerName
   terminalConnected.value = false
+  terminalStatus.value = 'connecting'
   terminalDialogVisible.value = true
   // 不在这里初始化终端，而是在对话框完全打开后通过 @opened 事件初始化
+  if (wasOpen) {
+    const preservedInitialCommand = terminalInitialCommand.value
+    disposeTerminalConnection(false)
+    terminalInitialCommand.value = preservedInitialCommand
+    await nextTick()
+    await initTerminal()
+  }
 }
 
 // 对话框完全打开后的回调
 const handleDialogOpened = async () => {
   await nextTick()
+  if (terminal) {
+    fitTerminalToContainer()
+    terminal.focus?.()
+    return
+  }
   await initTerminal()
+}
+
+const fitTerminalToContainer = () => {
+  if (!terminalDialogVisible.value || !terminalFitAddon) return
+  try {
+    terminalFitAddon.fit()
+    sendTerminalResize()
+  } catch {
+    // xterm 在弹窗动画或隐藏状态下可能无法计算尺寸，忽略本次 fit。
+  }
+}
+
+const sendTerminalResize = () => {
+  if (!terminal || !terminalWebSocket || terminalWebSocket.readyState !== WebSocket.OPEN) return
+  const cols = Number(terminal.cols || 0)
+  const rows = Number(terminal.rows || 0)
+  if (!cols || !rows) return
+  terminalWebSocket.send(JSON.stringify({
+    type: 'resize',
+    cols,
+    rows
+  }))
+}
+
+const sendTerminalInput = (data: string) => {
+  if (terminalWebSocket && terminalWebSocket.readyState === WebSocket.OPEN) {
+    terminalWebSocket.send(data)
+  }
+}
+
+const getTerminalInputRisk = (data: string) => {
+  const normalized = data.replace(/\r/g, '\n')
+  const lines = normalized.split('\n').filter(line => line.trim())
+  const dangerousPatterns = [
+    { label: '删除根目录或大范围文件', pattern: /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|-rf|-fr)\s+(\/|\*)/i },
+    { label: '格式化磁盘', pattern: /\bmkfs(\.\w+)?\b/i },
+    { label: '直接写磁盘', pattern: /\bdd\s+.*\bof=\/dev\//i },
+    { label: '重启或关闭系统', pattern: /\b(reboot|shutdown|poweroff|halt)\b/i },
+    { label: '删除 Kubernetes 资源', pattern: /\bkubectl\s+delete\b/i },
+    { label: '卸载 Helm Release', pattern: /\bhelm\s+uninstall\b/i },
+    { label: '清空防火墙规则', pattern: /\biptables\s+-F\b/i },
+    { label: '递归放开根目录权限', pattern: /\bchmod\s+-R\s+777\s+\//i }
+  ]
+  const dangerous = dangerousPatterns.find(item => item.pattern.test(normalized))
+  return {
+    multiLine: lines.length > 1,
+    largePaste: data.length > 2000,
+    dangerousLabel: dangerous?.label || ''
+  }
+}
+
+const handleTerminalInput = async (data: string) => {
+  if (!data) return
+  const risk = getTerminalInputRisk(data)
+  if (!risk.multiLine && !risk.largePaste && !risk.dangerousLabel) {
+    sendTerminalInput(data)
+    return
+  }
+
+  if (terminalInputConfirming) {
+    terminal?.writeln('\r\n\x1b[33m已有待确认输入，请先处理确认弹窗。\x1b[0m')
+    return
+  }
+
+  terminalInputConfirming = true
+  const riskText = [
+    risk.multiLine ? '多行粘贴' : '',
+    risk.largePaste ? '大段粘贴' : '',
+    risk.dangerousLabel ? `疑似高危命令：${risk.dangerousLabel}` : ''
+  ].filter(Boolean).join('，')
+
+  try {
+    await ElMessageBox.confirm(
+      `检测到 ${riskText}。确认发送到当前容器终端吗？`,
+      '终端输入确认',
+      {
+        confirmButtonText: '确认发送',
+        cancelButtonText: '取消',
+        type: risk.dangerousLabel ? 'error' : 'warning'
+      }
+    )
+    sendTerminalInput(data)
+  } catch {
+    terminal?.writeln('\r\n\x1b[33m已取消本次终端输入。\x1b[0m')
+  } finally {
+    terminalInputConfirming = false
+  }
+}
+
+const disposeTerminalConnection = (resetStatus = true) => {
+  terminalConnectionId += 1
+  if (terminalDataDisposable) {
+    terminalDataDisposable.dispose()
+    terminalDataDisposable = null
+  }
+  if (terminalResizeDisposable) {
+    terminalResizeDisposable.dispose()
+    terminalResizeDisposable = null
+  }
+  if (terminalWebSocket) {
+    terminalWebSocket.onopen = null
+    terminalWebSocket.onmessage = null
+    terminalWebSocket.onerror = null
+    terminalWebSocket.onclose = null
+    if (terminalWebSocket.readyState === WebSocket.OPEN || terminalWebSocket.readyState === WebSocket.CONNECTING) {
+      terminalWebSocket.close()
+    }
+    terminalWebSocket = null
+  }
+  if (terminal) {
+    terminal.dispose()
+    terminal = null
+  }
+  terminalFitAddon = null
+  terminalConnected.value = false
+  terminalBusy.value = false
+  terminalInputConfirming = false
+  terminalInitialCommand.value = ''
+  if (resetStatus) {
+    terminalStatus.value = 'disconnected'
+  }
+}
+
+const updateTerminalStatusFromError = (message: string) => {
+  const normalized = message.toLowerCase()
+  if (normalized.includes('forbidden') || normalized.includes('unauthorized') || normalized.includes('permission')) {
+    terminalStatus.value = 'forbidden'
+  } else if (normalized.includes('shell') && (normalized.includes('not found') || normalized.includes('no supported shell') || normalized.includes('不可用'))) {
+    terminalStatus.value = 'shell_not_found'
+  } else if (normalized.includes('container') && (normalized.includes('not found') || normalized.includes('不存在'))) {
+    terminalStatus.value = 'container_not_found'
+  } else if (normalized.includes('pod') && (normalized.includes('deleted') || normalized.includes('已删除'))) {
+    terminalStatus.value = 'pod_deleted'
+  } else if (normalized.includes('pod') && (normalized.includes('not found') || normalized.includes('不存在') || normalized.includes('not running') || normalized.includes('不可 exec') || normalized.includes('不可用'))) {
+    terminalStatus.value = 'pod_not_running'
+  } else {
+    terminalStatus.value = 'failed'
+  }
 }
 
 // 初始化终端
 const initTerminal = async () => {
+  terminalBusy.value = true
+  if (terminalStatus.value !== 'reconnecting') {
+    terminalStatus.value = 'connecting'
+  }
 
   // 等待 DOM 元素准备好，最多重试 10 次
   let retries = 0
@@ -3445,9 +5666,10 @@ const initTerminal = async () => {
   }
 
   if (!terminalWrapper.value) {
+    terminalBusy.value = false
+    terminalStatus.value = 'failed'
     return
   }
-
 
   // 清空容器
   terminalWrapper.value.innerHTML = ''
@@ -3455,40 +5677,50 @@ const initTerminal = async () => {
   // 创建终端实例
   terminal = new Terminal({
     cursorBlink: true,
-    fontSize: 14,
-    fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+    fontSize: 15,
+    fontFamily: '"JetBrains Mono", Menlo, Monaco, "Courier New", monospace',
+    lineHeight: 1.35,
     theme: {
-      background: '#1e1e1e',
-      foreground: '#d4d4d4',
-      cursor: '#d4d4d4',
-      black: '#000000',
-      red: '#cd3131',
-      green: '#0dbc79',
-      yellow: '#e5e510',
-      blue: '#2472c8',
-      magenta: '#bc3fbc',
-      cyan: '#11a8cd',
-      white: '#e5e5e5',
-      brightBlack: '#666666',
-      brightRed: '#f14c4c',
-      brightGreen: '#23d18b',
-      brightYellow: '#f5f543',
-      brightBlue: '#3b8eea',
-      brightMagenta: '#d670d6',
-      brightCyan: '#29b8db',
+      background: '#ffffff',
+      foreground: '#111827',
+      cursor: '#111827',
+      selectionBackground: '#dbeafe',
+      black: '#111827',
+      red: '#dc2626',
+      green: '#16a34a',
+      yellow: '#ca8a04',
+      blue: '#2563eb',
+      magenta: '#9333ea',
+      cyan: '#0891b2',
+      white: '#f8fafc',
+      brightBlack: '#64748b',
+      brightRed: '#ef4444',
+      brightGreen: '#22c55e',
+      brightYellow: '#f59e0b',
+      brightBlue: '#3b82f6',
+      brightMagenta: '#a855f7',
+      brightCyan: '#06b6d4',
       brightWhite: '#ffffff'
     }
   })
 
   // 加载插件
-  const fitAddon = new FitAddon()
+  terminalFitAddon = new FitAddon()
   const webLinksAddon = new WebLinksAddon()
-  terminal.loadAddon(fitAddon)
+  terminal.loadAddon(terminalFitAddon)
   terminal.loadAddon(webLinksAddon)
 
   // 打开终端
   terminal.open(terminalWrapper.value)
-  fitAddon.fit()
+  fitTerminalToContainer()
+  terminal.focus?.()
+  terminalResizeDisposable = terminal.onResize(() => {
+    sendTerminalResize()
+  })
+  setTimeout(() => {
+    fitTerminalToContainer()
+    terminal?.focus?.()
+  }, 120)
 
   // 欢迎信息
   terminal.writeln('\x1b[1;32m正在连接到容器...\x1b[0m')
@@ -3503,30 +5735,56 @@ const initTerminal = async () => {
   // 开发环境直接连接9876端口，生产环境使用当前端口
   const isDev = import.meta.env.DEV
   const port = isDev ? '9876' : (window.location.port || (window.location.protocol === 'https:' ? '443' : '9876'))
-  const wsUrl = `${protocol}//${host}:${port}/api/v1/plugins/kubernetes/shell/pods?` +
-    `clusterId=${clusterId}&` +
-    `namespace=${terminalData.value.namespace}&` +
-    `podName=${terminalData.value.pod}&` +
-    `container=${terminalData.value.container}&` +
-    `token=${token}`
-
+  const params = {
+    clusterId: String(clusterId || ''),
+    namespace: terminalData.value.namespace,
+    podName: terminalData.value.pod,
+    container: terminalData.value.container,
+    shell: terminalShell.value,
+    cols: String(terminal?.cols || 120),
+    rows: String(terminal?.rows || 30)
+  }
 
   try {
     // 建立WebSocket连接
-    terminalWebSocket = new WebSocket(wsUrl)
+    const connectionId = ++terminalConnectionId
+    const connection = buildPodTerminalConnection(`${protocol}//${host}:${port}/api/v1/plugins/kubernetes/shell/pods`, params, token || '')
+    terminalWebSocket = new WebSocket(connection.url, connection.protocols)
 
     terminalWebSocket.onopen = () => {
+      if (connectionId !== terminalConnectionId) return
+      terminalBusy.value = false
       terminalConnected.value = true
+      terminalStatus.value = 'connected'
       terminal.clear()
-      terminal.writeln('\x1b[1;32m✓ 已连接到容器 ' + terminalData.value.container + '\x1b[0m')
+      terminal.writeln('\x1b[1;32m✓ 已连接到容器 ' + terminalData.value.container + ' / shell ' + terminalShell.value + '\x1b[0m')
       terminal.writeln('')
+      fitTerminalToContainer()
+      sendTerminalResize()
+      if (terminalInitialCommand.value) {
+        terminalWebSocket?.send(terminalInitialCommand.value)
+        terminalInitialCommand.value = ''
+      }
+      terminal.focus?.()
     }
 
     terminalWebSocket.onmessage = (event) => {
+      if (connectionId !== terminalConnectionId) return
+      if (typeof event.data === 'string' && event.data.trim()) {
+        const data = event.data
+        if (/forbidden|unauthorized|permission|权限不足|container.*not found|pod.*not found|不存在|not running|not supported shell|no supported shell|shell .*not found|不可 exec|不可用/i.test(data)) {
+          updateTerminalStatusFromError(data)
+          terminalBusy.value = false
+        }
+      }
       terminal.write(event.data)
     }
 
-    terminalWebSocket.onerror = (error) => {
+    terminalWebSocket.onerror = () => {
+      if (connectionId !== terminalConnectionId) return
+      terminalBusy.value = false
+      terminalConnected.value = false
+      terminalStatus.value = 'failed'
       terminal.writeln('\x1b[1;31m✗ 连接错误\x1b[0m')
       terminal.writeln('请检查:')
       terminal.writeln('1. 集群连接是否正常')
@@ -3535,7 +5793,12 @@ const initTerminal = async () => {
     }
 
     terminalWebSocket.onclose = (event) => {
+      if (connectionId !== terminalConnectionId) return
+      terminalBusy.value = false
       terminalConnected.value = false
+      if (terminalStatus.value === 'connecting' || terminalStatus.value === 'reconnecting' || terminalStatus.value === 'connected') {
+        terminalStatus.value = event.code === 1008 ? 'forbidden' : 'disconnected'
+      }
       // 安全检查：terminal 可能已经被销毁
       if (terminal) {
         try {
@@ -3546,39 +5809,142 @@ const initTerminal = async () => {
     }
 
     // 处理用户输入
-    terminal.onData((data: string) => {
-      if (terminalWebSocket && terminalWebSocket.readyState === WebSocket.OPEN) {
-        terminalWebSocket.send(data)
-      }
-    })
-
-    // 处理窗口大小变化
-    terminal.onResize(({ cols, rows }) => {
-      if (terminalWebSocket && terminalWebSocket.readyState === WebSocket.OPEN) {
-        terminalWebSocket.send(JSON.stringify({ type: 'resize', cols, rows }))
-      }
+    terminalDataDisposable = terminal.onData((data: string) => {
+      void handleTerminalInput(data)
     })
 
   } catch (error: any) {
-    terminal.writeln('\x1b[1;31m✗ 连接失败: ' + error.message + '\x1b[0m')
+    terminalBusy.value = false
+    terminalConnected.value = false
+    terminalStatus.value = 'failed'
+    terminal?.writeln('\x1b[1;31m✗ 连接失败: ' + error.message + '\x1b[0m')
   }
 }
 
 // 关闭终端
 const handleCloseTerminal = () => {
-  if (terminalWebSocket) {
-    terminalWebSocket.close()
-    terminalWebSocket = null
+  disposeTerminalConnection()
+  terminalFullscreen.value = false
+}
+
+const handleReconnectTerminal = async () => {
+  if (!terminalDialogVisible.value || terminalBusy.value) return
+  terminalStatus.value = 'reconnecting'
+  terminalBusy.value = true
+  disposeTerminalConnection(false)
+  await nextTick()
+  await initTerminal()
+}
+
+const handleClearTerminal = () => {
+  terminal?.clear?.()
+}
+
+const handleSwitchTerminalContainer = async (containerName: string) => {
+  if (!containerName || containerName === terminalData.value.container || terminalBusy.value) return
+  const option = terminalContainerOptions.value.find(item => item.name === containerName)
+  if (!option) {
+    ElMessage.error('目标容器不存在')
+    return
   }
-  if (terminal) {
-    terminal.dispose()
-    terminal = null
+
+  try {
+    await ElMessageBox.confirm(
+      `切换到容器 ${containerName} 会断开当前终端并重新连接，是否继续？`,
+      '切换容器',
+      {
+        confirmButtonText: '切换',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+  } catch {
+    return
   }
-  terminalConnected.value = false
+
+  if (terminalPodDetail.value) {
+    rememberTerminalContainer(terminalPodDetail.value, containerName)
+    terminalContainerOptions.value = terminalContainerOptions.value.map(item => ({
+      ...item,
+      recommended: item.name === containerName
+    }))
+  }
+  terminalData.value = {
+    ...terminalData.value,
+    container: containerName
+  }
+  selectedContainerName.value = containerName
+  terminalStatus.value = 'reconnecting'
+  terminalBusy.value = true
+  disposeTerminalConnection(false)
+  await nextTick()
+  await initTerminal()
+}
+
+const handleSwitchTerminalShell = async (shell: unknown) => {
+  const nextShell = normalizeTerminalShell(shell)
+  if (nextShell === terminalShell.value || terminalBusy.value) return
+
+  const previousShell = terminalShell.value
+  terminalShell.value = nextShell
+  rememberTerminalShell(nextShell)
+
+  if (!terminalDialogVisible.value) return
+
+  try {
+    await ElMessageBox.confirm(
+      `切换到 Shell ${nextShell} 会断开当前终端并重新连接，是否继续？`,
+      '切换 Shell',
+      {
+        confirmButtonText: '切换',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+  } catch {
+    terminalShell.value = previousShell
+    rememberTerminalShell(previousShell)
+    return
+  }
+
+  terminalStatus.value = 'reconnecting'
+  terminalBusy.value = true
+  disposeTerminalConnection(false)
+  await nextTick()
+  await initTerminal()
+}
+
+const handleToggleTerminalFullscreen = async () => {
+  terminalFullscreen.value = !terminalFullscreen.value
+  await nextTick()
+  setTimeout(() => {
+    fitTerminalToContainer()
+    terminal?.focus?.()
+  }, 80)
+}
+
+const handleOpenTerminalNewWindow = () => {
+  if (!terminalData.value.namespace || !terminalData.value.pod || !terminalData.value.container) return
+  const query: Record<string, string> = {
+    clusterId: String(selectedClusterId.value || ''),
+    namespace: terminalData.value.namespace,
+    tab: 'pods',
+    terminal: 'pod',
+    terminalNamespace: terminalData.value.namespace,
+    terminalPod: terminalData.value.pod,
+    terminalContainer: terminalData.value.container,
+    terminalShell: terminalShell.value
+  }
+  const href = router.resolve({
+    path: '/kubernetes/workloads',
+    query
+  }).href
+  window.open(href, '_blank', 'noopener,noreferrer')
 }
 
 // 打开日志
 const handleOpenLogs = async (podName: string, containerName: string, namespace: string) => {
+  if (!requirePermission(canPodAction('logs', { name: podName, namespace }))) return
   logsData.value = {
     pod: podName,
     container: containerName,
@@ -3610,6 +5976,7 @@ const stopLogsAutoRefresh = () => {
 
 // 打开文件浏览器
 const handleOpenFileBrowser = (podName: string, containerName: string, namespace: string) => {
+  if (!requirePermission(canPodAction('exec', { name: podName, namespace }))) return
   if (!selectedClusterId.value) {
     ElMessage.error('请先选择集群')
     return
@@ -3620,8 +5987,29 @@ const handleOpenFileBrowser = (podName: string, containerName: string, namespace
   fileBrowserVisible.value = true
 }
 
+const quoteShellPath = (path: string) => {
+  const normalized = path || '/'
+  return `'${normalized.replace(/'/g, `'\\''`)}'`
+}
+
+const handleOpenTerminalFromFileBrowser = async (payload: { path: string; podName: string; namespace: string; containerName: string }) => {
+  const targetPath = payload.path || '/'
+  const initialCommand = `cd ${quoteShellPath(targetPath)}\n`
+  await handleOpenTerminal(
+    payload.podName,
+    payload.containerName,
+    payload.namespace,
+    undefined,
+    true,
+    initialCommand
+  )
+}
+
 // 加载日志
 const handleLoadLogs = async () => {
+  if (!canPodAction('logs', { name: logsData.value.pod, namespace: logsData.value.namespace })) {
+    stopLogsAutoRefresh(); logsContent.value = ''; logsDialogVisible.value = false; return
+  }
   logsLoading.value = true
   try {
     const token = localStorage.getItem('token')
@@ -3696,6 +6084,12 @@ watch(logsDialogVisible, (newVal) => {
   }
 })
 
+watch(fileTargetSelectVisible, (visible) => {
+  if (!visible) {
+    fileTargetCapabilitySeq += 1
+  }
+})
+
 // 监听编辑对话框打开和命名空间变化，加载存储资源
 watch(
   () => [editDialogVisible.value, editWorkloadData.value?.namespace],
@@ -3707,6 +6101,46 @@ watch(
     }
   },
   { deep: true }
+)
+
+watch(
+  () => [route.query.clusterId, route.query.namespace, route.query.tab, route.query.name, route.query.uid, route.query.open],
+  async () => {
+    if (!clusterList.value.length) return
+
+    let shouldReloadNamespaces = false
+    let shouldReloadWorkloads = false
+
+    const routeClusterId = getRouteClusterId()
+    if (routeClusterId && routeClusterId !== selectedClusterId.value && clusterList.value.some(c => c.id === routeClusterId)) {
+      selectedClusterId.value = routeClusterId
+      shouldReloadNamespaces = true
+      shouldReloadWorkloads = true
+    }
+
+    const namespace = getRouteNamespace()
+    if (namespace !== selectedNamespace.value) {
+      selectedNamespace.value = namespace
+      shouldReloadWorkloads = true
+    }
+
+    const workloadType = getRouteWorkloadType()
+    if (workloadType && workloadType !== selectedType.value) {
+      selectedType.value = workloadType
+      shouldReloadWorkloads = true
+    }
+
+    if (shouldReloadNamespaces) {
+      await loadNamespaces()
+    }
+
+    if (shouldReloadWorkloads) {
+      currentPage.value = 1
+      await loadWorkloads()
+    }
+    searchName.value = getQueryString(route.query.name)
+    await maybeOpenResourceDetailFromRoute()
+  }
 )
 
 // 获取注解提示内容
@@ -3723,95 +6157,10 @@ const getAnnotationsText = (annotations: Record<string, string>) => {
   return text
 }
 
-// 显示 YAML 编辑器
-const handleShowYAML = async () => {
-  if (!selectedWorkload.value) return
-
-  yamlSaving.value = true
-  try {
-    const token = localStorage.getItem('token')
-    const clusterId = selectedClusterId.value
-    const name = selectedWorkload.value.name
-    const namespace = selectedWorkload.value.namespace
-    const type = selectedWorkload.value.type
-
-    const response = await axios.get(
-      `/api/v1/plugins/kubernetes/resources/workloads/${namespace}/${name}/yaml`,
-      {
-        params: { clusterId, type },
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-
-    // 后端返回的是 JSON 对象，需要转换为 YAML 字符串
-    const jsonData = response.data.data?.items
-    if (jsonData) {
-      yamlContent.value = yaml.dump(jsonData, {
-        indent: 2,
-        lineWidth: -1,
-        noRefs: true
-      })
-    } else {
-      yamlContent.value = ''
-    }
-
-    yamlDialogVisible.value = true
-  } catch (error: any) {
-    ElMessage.error(`获取 YAML 失败: ${error.response?.data?.message || error.message}`)
-  } finally {
-    yamlSaving.value = false
-  }
-}
-
-// 保存 YAML
-const handleSaveYAML = async () => {
-  if (!selectedWorkload.value) return
-
-  yamlSaving.value = true
-  try {
-    const token = localStorage.getItem('token')
-    const clusterId = selectedClusterId.value
-    const name = selectedWorkload.value.name
-    const namespace = selectedWorkload.value.namespace
-    const type = selectedWorkload.value.type
-
-    await axios.put(
-      `/api/v1/plugins/kubernetes/resources/workloads/${namespace}/${name}/yaml`,
-      {
-        clusterId,
-        type,
-        yaml: yamlContent.value
-      },
-      {
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-    ElMessage.success('保存成功')
-    yamlDialogVisible.value = false
-    await loadWorkloads()
-  } catch (error) {
-    ElMessage.error('保存 YAML 失败')
-  } finally {
-    yamlSaving.value = false
-  }
-}
-
-// YAML编辑器输入处理
-const handleYamlInput = () => {
-  // 输入时自动调整滚动
-}
-
-// YAML编辑器滚动处理（同步行号滚动）
-const handleYamlScroll = (e: Event) => {
-  const target = e.target as HTMLTextAreaElement
-  const lineNumbers = document.querySelector('.yaml-line-numbers') as HTMLElement
-  if (lineNumbers) {
-    lineNumbers.scrollTop = target.scrollTop
-  }
-}
-
 // 重启工作负载
 const handleRestart = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('update', selectedWorkload.value))) return
   if (!selectedWorkload.value) return
 
   try {
@@ -3826,6 +6175,7 @@ const handleRestart = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canWorkload('update', selectedWorkload.value))) return
     const token = localStorage.getItem('token')
     await axios.post(
       `/api/v1/plugins/kubernetes/resources/workloads/${selectedWorkload.value.namespace}/${selectedWorkload.value.name}/restart`,
@@ -3849,6 +6199,8 @@ const handleRestart = async () => {
 
 // 扩缩容工作负载
 const handleScale = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('update', selectedWorkload.value))) return
   if (!selectedWorkload.value) return
 
   try {
@@ -3869,6 +6221,7 @@ const handleScale = async () => {
       return
     }
 
+    if (!contextStillCurrent() || !requirePermission(canWorkload('update', selectedWorkload.value))) return
     const token = localStorage.getItem('token')
     await axios.post(
       `/api/v1/plugins/kubernetes/resources/workloads/${selectedWorkload.value.namespace}/${selectedWorkload.value.name}/scale`,
@@ -3893,6 +6246,8 @@ const handleScale = async () => {
 
 // 显示编辑对话框
 const handleShowEditDialog = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('patch', selectedWorkload.value))) return
   if (!selectedWorkload.value) return
 
   editSaving.value = true
@@ -3911,6 +6266,7 @@ const handleShowEditDialog = async () => {
       }
     )
 
+    if (!contextStillCurrent()) return
     // 获取返回的 JSON 数据
     const workloadData = response.data.data?.items
     if (workloadData) {
@@ -3920,7 +6276,6 @@ const handleShowEditDialog = async () => {
       const templateSpec = isCronJob
         ? workloadData.spec?.jobTemplate?.spec?.template?.spec
         : workloadData.spec?.template?.spec
-
 
       // 转换 nodeSelector 为 matchRules 格式
       const nodeSelector = templateSpec?.nodeSelector || {}
@@ -3942,7 +6297,6 @@ const handleShowEditDialog = async () => {
         }
       })
 
-
       // 解析 DNS 配置 - 只有当后端有配置时才设置
       let parsedDnsConfig = undefined
       if (templateSpec?.dnsConfig) {
@@ -3959,7 +6313,6 @@ const handleShowEditDialog = async () => {
       // 转换数据格式以适应组件
       const calculatedSchedulingType = templateSpec?.nodeName ? 'specified' :
                                         (Object.keys(nodeSelector).length > 0 ? 'match' : 'any')
-
 
       editWorkloadData.value = {
         name: workloadData.metadata?.name || name,
@@ -4520,7 +6873,6 @@ const convertToKubernetesYaml = (data: any, cluster: string, namespace: string):
   }
   // Deployment/StatefulSet/DaemonSet 使用 Always
 
-
   const podSpec: any = {
     containers,
     restartPolicy,
@@ -4594,7 +6946,6 @@ const convertToKubernetesYaml = (data: any, cluster: string, namespace: string):
   delete podSpec.nodeName
   delete podSpec.nodeSelector
 
-
   if (data.schedulingType === 'specified' && data.specifiedNode) {
     // 指定节点 - 明确设置 nodeName
     podSpec.nodeName = data.specifiedNode
@@ -4635,7 +6986,6 @@ const convertToKubernetesYaml = (data: any, cluster: string, namespace: string):
     },
     spec: podSpec
   }
-
 
   // 构建 metadata
   const metadata: any = {
@@ -5065,7 +7415,6 @@ const buildAffinityFromRules = (rules: any[]): any => {
     delete affinity.podAntiAffinity
   }
 
-
   if (Object.keys(affinity).length === 0) return undefined
   return affinity
 }
@@ -5102,7 +7451,6 @@ const buildNodeSelectorTerm = (rule: any): any => {
   if (Object.keys(matchLabels).length > 0) {
     term.matchLabels = matchLabels
   }
-
 
   return term
 }
@@ -5151,12 +7499,12 @@ const buildPodAffinityTerm = (rule: any): any => {
     topologyKey: rule.topologyKey || 'kubernetes.io/hostname'
   }
 
-
   return podAffinityTerm
 }
 
 // 保存编辑
 const handleSaveEdit = async () => {
+  if (!requirePermission(canWorkload(isCreateMode.value ? 'create' : 'patch', editWorkloadData.value))) return
   if (!editWorkloadData.value) return
 
   // 创建模式下不需要selectedWorkload
@@ -5405,6 +7753,7 @@ const loadConfigMaps = async () => {
 
 // 加载 Secret 列表
 const loadSecrets = async () => {
+  if (!allowsResource('list', '', 'secrets', editWorkloadData.value?.namespace)) { secrets.value = []; return }
   if (!selectedClusterId.value || !editWorkloadData.value?.namespace) return
 
   try {
@@ -5427,6 +7776,8 @@ const loadPVCs = async () => {
 
 // 删除工作负载
 const handleDelete = async () => {
+  const contextStillCurrent = captureResourceContext()
+  if (!requirePermission(canWorkload('delete', selectedWorkload.value))) return
   if (!selectedWorkload.value) return
 
   try {
@@ -5441,6 +7792,7 @@ const handleDelete = async () => {
       }
     )
 
+    if (!contextStillCurrent() || !requirePermission(canWorkload('delete', selectedWorkload.value))) return
     const token = localStorage.getItem('token')
     await axios.delete(
       `/api/v1/plugins/kubernetes/resources/workloads/${selectedWorkload.value.namespace}/${selectedWorkload.value.name}`,
@@ -5462,22 +7814,58 @@ const handleDelete = async () => {
   }
 }
 
+const handleTerminalWindowResize = () => {
+  window.setTimeout(() => {
+    fitTerminalToContainer()
+  }, 0)
+}
+
+function closeAccessSensitiveViews() {
+  terminalDialogVisible.value = false
+  disposeTerminalConnection()
+  logsDialogVisible.value = false
+  logsContent.value = ''
+  stopLogsAutoRefresh()
+  fileBrowserVisible.value = false
+  fileTargetSelectVisible.value = false
+  workloadPodSelectVisible.value = false
+  containerSelectVisible.value = false
+  debugSessionVisible.value = false
+  resourceMonitorDrawerVisible.value = false
+  detailDialogVisible.value = false
+  editDialogVisible.value = false
+  createWorkloadDialogVisible.value = false
+  yamlDialogVisible.value = false
+}
+watch([selectedClusterId, selectedNamespace], () => {
+  closeAccessSensitiveViews()
+  workloadList.value = []
+  selectedWorkloads.value = []
+  updateWorkloadTypeCounts([])
+}, { flush: 'sync' })
+watch(workloadAccess, (value) => {
+  if (accessLoading.value) return
+  if (!value) { closeAccessSensitiveViews(); workloadList.value = []; selectedWorkloads.value = []; updateWorkloadTypeCounts([]); return }
+  workloadList.value = workloadList.value.filter(row => canWorkload('get', row) || canWorkload('list', row))
+  selectedWorkloads.value = selectedWorkloads.value.filter(row => canWorkload('get', row) || canWorkload('list', row))
+  if (terminalDialogVisible.value && !canPodAction('exec', { name: terminalData.value.pod, namespace: terminalData.value.namespace })) { terminalDialogVisible.value = false; disposeTerminalConnection() }
+  if (logsDialogVisible.value && !canPodAction('logs', { name: logsData.value.pod, namespace: logsData.value.namespace })) { logsDialogVisible.value = false; logsContent.value = ''; stopLogsAutoRefresh() }
+  if (fileBrowserVisible.value && !canPodAction('exec', { name: selectedFileBrowserPod.value, namespace: selectedFileBrowserNamespace.value })) fileBrowserVisible.value = false
+  if (editDialogVisible.value && !canWorkload(isCreateMode.value ? 'create' : 'patch', editWorkloadData.value)) editDialogVisible.value = false
+  if (debugSessionVisible.value && !canPodAction('debug', debugSessionTarget.value)) debugSessionVisible.value = false
+})
+
 // 组件卸载时清理资源
 onUnmounted(() => {
-  if (terminalWebSocket) {
-    terminalWebSocket.close()
-    terminalWebSocket = null
-  }
-  if (terminal) {
-    terminal.dispose()
-    terminal = null
-  }
+  disposeTerminalConnection()
+  window.removeEventListener('resize', handleTerminalWindowResize)
   // 停止日志自动刷新
   stopLogsAutoRefresh()
 })
 
 onMounted(() => {
   loadClusters()
+  window.addEventListener('resize', handleTerminalWindowResize)
 })
 </script>
 
@@ -5485,59 +7873,6 @@ onMounted(() => {
 .workloads-container {
   padding: 0;
   background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: #000;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
 }
 
 .cluster-select {
@@ -5598,91 +7933,12 @@ onMounted(() => {
   min-width: 200px;
 }
 
-/* 工作负载类型标签栏 */
-.workload-types-bar {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 12px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  flex-wrap: wrap;
-}
-
-.type-tab {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #1a1a1a;
-  color: #fff;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.3s ease;
-  user-select: none;
-  border: 2px solid #1a1a1a;
-}
-
-.type-tab:hover {
-  background: #333;
-  border-color: #333;
-  transform: translateY(-1px);
-}
-
-.type-tab.active {
-  background: #d4af37;
-  color: #1a1a1a;
-  border-color: #d4af37;
-  box-shadow: 0 4px 12px rgba(212, 175, 55, 0.4);
-  font-weight: 600;
-}
-
-.type-tab.active .type-icon {
-  color: #1a1a1a;
-}
-
-.type-icon {
-  font-size: 18px;
-  color: #fff;
-}
-
-.type-tab.active .type-icon {
-  color: #1a1a1a;
-}
-
-.type-label {
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.type-count {
-  font-size: 12px;
-  opacity: 0.8;
-  margin-left: 2px;
-}
-
-/* 操作栏 */
-.action-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 12px;
-  padding: 12px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.search-section {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  flex: 1;
-}
+.type-icon { font-size: 18px; }
+.type-count { font-size: 12px; opacity: .8; margin-left: 2px; }
 
 .search-input {
   width: 280px;
+  max-width: 100%;
 }
 
 .namespace-select {
@@ -5698,6 +7954,52 @@ onMounted(() => {
 .action-buttons {
   display: flex;
   gap: 12px;
+}
+
+.namespace-context-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+  padding: 10px 16px;
+  background: #f8fbff;
+  border: 1px solid #d9ecff;
+  border-radius: 8px;
+}
+
+.namespace-context-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.context-muted {
+  color: #7a8699;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.context-value {
+  color: #172033;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.namespace-context-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.context-action {
+  font-size: 13px;
+  padding: 0 4px;
 }
 
 /* 批量操作栏 */
@@ -7761,22 +10063,398 @@ onMounted(() => {
   border-color: #e6a23c;
 }
 
+/* 容器选择对话框 */
+:deep(.container-select-dialog .el-dialog__body),
+.container-select-dialog :deep(.el-dialog__body) {
+  padding: 0 20px 18px;
+}
+
+.container-select-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.container-select-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 1px solid #dbe3ef;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #344054;
+  font-size: 12px;
+  font-family: "JetBrains Mono", Menlo, Monaco, "Courier New", monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.container-select-table {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+:deep(.workload-terminal-pod-dialog .el-dialog__body),
+.workload-terminal-pod-dialog :deep(.el-dialog__body) {
+  padding: 0 20px 18px;
+}
+
+.workload-terminal-pod-tip {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #667085;
+  font-size: 12px;
+}
+
+.terminal-pod-table {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+:deep(.file-target-dialog .el-dialog__body),
+.file-target-dialog :deep(.el-dialog__body) {
+  padding: 0 20px 18px;
+}
+
+.file-target-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.file-target-tip {
+  padding: 9px 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #667085;
+  font-size: 12px;
+}
+
+.file-target-pod-table {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.file-target-section-title {
+  margin-top: 2px;
+  color: #111827;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.file-browser-capability-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.file-browser-capability-cell :deep(.el-tag) {
+  max-width: 132px;
+}
+
+.file-browser-capability-cell :deep(.el-tag__content) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.capability-reason-icon {
+  color: #909399;
+  cursor: help;
+}
+
+.file-target-capability-summary {
+  padding: 8px 10px;
+  border: 1px solid #f3d19e;
+  border-radius: 6px;
+  background: #fdf6ec;
+  color: #7a4b12;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.terminal-pod-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.terminal-pod-name {
+  color: #111827;
+  font-weight: 600;
+}
+
+.terminal-pod-name-cell small {
+  color: #667085;
+}
+
+.container-option-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.container-state-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.25;
+}
+
+.container-state-reason {
+  color: #f59e0b;
+  font-size: 11px;
+}
+
 /* 终端对话框样式 */
+:deep(.terminal-shell-dialog.el-dialog),
+.terminal-shell-dialog :deep(.el-dialog) {
+  max-height: calc(100vh - 72px);
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+:deep(.terminal-shell-dialog.is-terminal-fullscreen.el-dialog),
+.terminal-shell-dialog.is-terminal-fullscreen :deep(.el-dialog) {
+  margin-top: 12px !important;
+  max-height: calc(100vh - 24px);
+}
+
+:deep(.terminal-shell-dialog .el-dialog__header),
+.terminal-shell-dialog :deep(.el-dialog__header) {
+  padding: 14px 20px;
+}
+
+:deep(.terminal-shell-dialog .el-dialog__body),
+.terminal-shell-dialog :deep(.el-dialog__body) {
+  padding: 0 20px 20px;
+  background: #ffffff !important;
+  overflow: hidden;
+}
+
+.terminal-dialog-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  padding-right: 40px;
+}
+
+.terminal-title-block {
+  min-width: 0;
+}
+
+.terminal-title {
+  color: #111827;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.terminal-subtitle {
+  margin-top: 3px;
+  color: #667085;
+  font-size: 12px;
+  font-family: "JetBrains Mono", Menlo, Monaco, "Courier New", monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.terminal-status-pill,
+.terminal-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid #d7dde8;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #344054;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.terminal-status-pill {
+  gap: 6px;
+}
+
+.terminal-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+}
+
+.terminal-status-pill.is-connected {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.terminal-status-pill.is-connected .terminal-status-dot {
+  background: #22c55e;
+}
+
+.terminal-status-pill.is-connecting,
+.terminal-status-pill.is-reconnecting {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.terminal-status-pill.is-connecting .terminal-status-dot,
+.terminal-status-pill.is-reconnecting .terminal-status-dot {
+  background: #f59e0b;
+}
+
+.terminal-status-pill.is-disconnected {
+  border-color: #e5e7eb;
+  background: #f9fafb;
+  color: #4b5563;
+}
+
+.terminal-status-pill.is-disconnected .terminal-status-dot {
+  background: #9ca3af;
+}
+
+.terminal-status-pill.is-failed,
+.terminal-status-pill.is-forbidden,
+.terminal-status-pill.is-container_not_found,
+.terminal-status-pill.is-pod_not_running,
+.terminal-status-pill.is-pod_deleted,
+.terminal-status-pill.is-shell_not_found {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.terminal-status-pill.is-failed .terminal-status-dot,
+.terminal-status-pill.is-forbidden .terminal-status-dot,
+.terminal-status-pill.is-container_not_found .terminal-status-dot,
+.terminal-status-pill.is-pod_not_running .terminal-status-dot,
+.terminal-status-pill.is-pod_deleted .terminal-status-dot,
+.terminal-status-pill.is-shell_not_found .terminal-status-dot {
+  background: #ef4444;
+}
+
+.terminal-meta-pill.is-audit {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.terminal-meta-pill.is-disabled {
+  color: #667085;
+  background: #f3f4f6;
+}
+
+.terminal-select-button {
+  height: 28px;
+  font-weight: 600;
+}
+
+.terminal-container-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 160px;
+  line-height: 1.25;
+}
+
+.terminal-container-option small {
+  color: #667085;
+}
+
+.terminal-shell-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 190px;
+  line-height: 1.25;
+}
+
+.terminal-shell-option small {
+  color: #667085;
+}
+
+.terminal-shell-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.terminal-info-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #475467;
+  font-size: 12px;
+  font-family: "JetBrains Mono", Menlo, Monaco, "Courier New", monospace;
+}
+
 .terminal-container {
   position: relative;
   width: 100%;
-  height: 600px;
-}
-
-.terminal-wrapper {
-  width: 100%;
-  height: 100%;
-  background: #1e1e1e;
+  height: min(760px, calc(88vh - 128px));
+  min-height: 560px;
+  background: #ffffff !important;
+  border: 1px solid #cfd8e3;
   border-radius: 8px;
   overflow: hidden;
 }
 
-.terminal-loading-overlay {
+.is-terminal-fullscreen .terminal-container {
+  height: calc(100vh - 150px);
+  min-height: 620px;
+}
+
+.terminal-shell-container .terminal-wrapper {
+  width: 100%;
+  height: 100%;
+  background: #ffffff !important;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.terminal-shell-container .terminal-wrapper :deep(.xterm) {
+  padding: 14px;
+}
+
+.terminal-shell-container .terminal-wrapper :deep(.xterm-viewport),
+.terminal-shell-container .terminal-wrapper :deep(.xterm-screen) {
+  background: #ffffff !important;
+}
+
+.terminal-shell-container .terminal-loading-overlay {
   position: absolute;
   top: 0;
   left: 0;
@@ -7786,11 +10464,11 @@ onMounted(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: #1e1e1e;
+  background: rgba(255, 255, 255, 0.92) !important;
   border-radius: 8px;
   z-index: 10;
-  color: #409eff;
-  font-size: 16px;
+  color: #2563eb;
+  font-size: 14px;
   gap: 12px;
 }
 
@@ -8017,17 +10695,6 @@ onMounted(() => {
 }
 
 @media (max-width: 768px) {
-  .page-header {
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .header-actions {
-    width: 100%;
-    flex-direction: column;
-  }
-
-  .cluster-select,
   .filter-select {
     width: 100%;
   }
@@ -8579,6 +11246,429 @@ onMounted(() => {
   padding: 20px;
   color: #909399;
   font-size: 14px;
+}
+
+.selected-count {
+  background: #ffffff !important;
+  color: #111827 !important;
+  border-color: #111827 !important;
+  box-shadow: none !important;
+}
+
+.selected-count::before {
+  background: #111827 !important;
+  box-shadow: none !important;
+}
+
+.modern-table :deep(.el-checkbox__inner) {
+  border-color: #111827 !important;
+  box-shadow: none !important;
+}
+
+.modern-table :deep(.el-checkbox__input.is-checked .el-checkbox__inner),
+.modern-table :deep(.el-checkbox__input.is-indeterminate .el-checkbox__inner) {
+  background: #111827 !important;
+  border-color: #111827 !important;
+}
+
+.search-icon,
+.header-icon-blue,
+.workload-type-icon-gold,
+.golden-text,
+.label-icon,
+.age-icon,
+.action-btn:not(.danger),
+.action-dropdown-menu :deep(.el-dropdown-menu__item .el-icon),
+.action-dropdown-menu :deep(.el-dropdown-menu__item:hover),
+.action-dropdown-menu :deep(.el-dropdown-menu__item:hover .el-icon),
+.placeholder :deep(.el-icon),
+.menu-item:hover {
+  color: #111827 !important;
+}
+
+.workload-icon-wrapper,
+.workload-type-icon-box,
+.paused-icon-wrapper {
+  background: #f5f7fa !important;
+  color: #111827 !important;
+  border: 1px solid #dcdfe6 !important;
+  box-shadow: none !important;
+}
+
+.workload-icon {
+  color: #111827 !important;
+}
+
+.label-count {
+  background: #f5f7fa !important;
+  color: #111827 !important;
+  border-color: #dcdfe6 !important;
+}
+
+.label-cell:hover .label-icon,
+.label-cell:hover .label-count {
+  color: #111827 !important;
+  background: #eef0f3 !important;
+  border-color: #dcdfe6 !important;
+}
+
+.pod-count {
+  color: #111827 !important;
+}
+
+.label-dialog :deep(.el-dialog__header),
+.yaml-dialog :deep(.el-dialog__header),
+.workload-edit-dialog :deep(.el-dialog__header) {
+  background: #ffffff !important;
+  color: #111827 !important;
+  border-bottom: 1px solid #e4e7ed !important;
+}
+
+.label-dialog :deep(.el-dialog__title),
+.yaml-dialog :deep(.el-dialog__title),
+.workload-edit-dialog :deep(.el-dialog__title),
+.workload-edit-dialog :deep(.el-dialog__headerbtn .el-dialog__close) {
+  color: #111827 !important;
+}
+
+.label-key-wrapper,
+.edit-main :deep(.el-tag) {
+  background: #f5f7fa !important;
+  color: #111827 !important;
+  border-color: #dcdfe6 !important;
+  box-shadow: none !important;
+}
+
+.label-key-wrapper:hover {
+  background: #eef0f3 !important;
+  border-color: #111827 !important;
+  box-shadow: none !important;
+}
+
+.logs-wrapper,
+.yaml-editor-wrapper,
+.yaml-textarea {
+  background: #ffffff !important;
+  color: #111827 !important;
+  border-color: #dcdfe6 !important;
+}
+
+.logs-content {
+  color: #111827 !important;
+}
+
+.yaml-line-numbers {
+  background: #f5f7fa !important;
+  color: #606266 !important;
+  border-right-color: #e4e7ed !important;
+}
+
+.edit-sidebar::-webkit-scrollbar-thumb,
+.edit-main :deep(.el-tabs__content)::-webkit-scrollbar-thumb {
+  background: #c0c4cc !important;
+}
+
+.edit-main :deep(.el-tabs__item:hover),
+.edit-main :deep(.el-tabs__item.is-active),
+.edit-main :deep(.el-select-dropdown__item:hover),
+.edit-main :deep(.el-select-dropdown__item.is-selected),
+.edit-main :deep(.el-input-number__decrease),
+.edit-main :deep(.el-input-number__increase) {
+  color: #111827 !important;
+}
+
+.edit-main :deep(.el-tabs__active-bar) {
+  background: #111827 !important;
+}
+
+.panel-header {
+  background: #f5f7fa !important;
+  border-bottom-color: #dcdfe6 !important;
+}
+
+.panel-title {
+  color: #111827 !important;
+}
+
+.edit-main :deep(.el-button--primary),
+.edit-sidebar :deep(.el-button--primary) {
+  background: #000000 !important;
+  border-color: #000000 !important;
+  color: #ffffff !important;
+  box-shadow: none !important;
+}
+
+.edit-main :deep(.el-button--primary:hover),
+.edit-sidebar :deep(.el-button--primary:hover) {
+  background: #333333 !important;
+  border-color: #333333 !important;
+  box-shadow: none !important;
+}
+
+.edit-main :deep(.el-input__wrapper:hover),
+.edit-main :deep(.el-textarea__inner:hover),
+.edit-main :deep(.el-select .el-input__wrapper:hover),
+.edit-main :deep(.el-input__wrapper.is-focus),
+.edit-main :deep(.el-textarea__inner:focus),
+.edit-main :deep(.el-select .el-input__wrapper.is-focus) {
+  border-color: #111827 !important;
+  box-shadow: 0 0 0 2px rgba(17, 24, 39, 0.08) !important;
+}
+
+.edit-main :deep(.el-checkbox__input.is-checked .el-checkbox__inner),
+.edit-main :deep(.el-switch.is-checked .el-switch__core) {
+  background: #111827 !important;
+  border-color: #111827 !important;
+}
+
+.detail-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+
+.resource-monitor-dialog :deep(.el-dialog__body) {
+  padding: 0;
+}
+
+.resource-monitor-body {
+  scroll-padding-top: 60px;
+  font-variant-numeric: tabular-nums;
+  max-height: calc(94vh - 155px);
+  padding: 0 8px 16px;
+  overflow: auto;
+}
+
+.resource-monitor-dialog.is-fullscreen .resource-monitor-body { max-height: calc(100dvh - 155px); }
+.resource-monitor-body :deep(.monitor-metric-label) { color: var(--el-text-color-regular); }
+.monitor-window-actions { display: flex; gap: 8px; margin-left: auto; }
+.monitor-controls-row { padding-top: 14px; }
+.monitor-view-tabs { position: sticky; top: 0; z-index: 2; background: var(--el-bg-color); }
+.monitor-view-tabs :deep(.el-tabs__header) { margin: 0 0 10px; }
+.monitor-view-tabs :deep(.el-tabs__content) { display: none; }
+.monitor-scope-note { font-size: 12px; color: var(--el-text-color-secondary); margin-bottom: 8px; }
+.monitor-scope-note summary { cursor: pointer; }
+.monitor-pod-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+@media (max-width: 768px) {
+  .resource-monitor-body { max-height: calc(94dvh - 210px); padding: 0 0 12px; }
+  .resource-monitor-dialog.is-fullscreen .resource-monitor-body { max-height: calc(100dvh - 210px); }
+  .monitor-section-title-row { flex-wrap: wrap; }
+  .monitor-dialog-header { align-items: flex-start; }
+  .monitor-heading { width: 100%; }
+  .monitor-heading span { white-space: normal !important; overflow-wrap: anywhere; }
+}
+
+.monitor-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.monitor-metric {
+  min-height: 112px;
+  padding: 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.monitor-metric-label,
+.monitor-metric-sub,
+.monitor-section-subtitle {
+  color: #909399;
+  font-size: 12px;
+}
+
+.monitor-metric-value {
+  margin: 6px 0;
+  color: #111827;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 28px;
+}
+
+.monitor-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #ebeef5;
+}
+
+.monitor-section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.monitor-section-title {
+  color: #111827;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.monitor-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.monitor-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: -2px 0 8px;
+  color: #606266;
+  font-size: 12px;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.legend-item i {
+  display: inline-block;
+  width: 18px;
+  height: 3px;
+  border-radius: 999px;
+}
+
+.legend-cpu i {
+  background: #111827;
+}
+
+.legend-memory i {
+  background: #409eff;
+}
+
+.legend-ready i {
+  background: #67c23a;
+}
+
+.legend-desired i {
+  background: #e6a23c;
+}
+
+.monitor-history-chart {
+  height: 380px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+}
+
+.monitor-table {
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+}
+
+.monitor-dialog-header {
+  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-right: 28px;
+}
+
+.monitor-sample-warning { display: block; color: #a65e00; font-size: 11px; }
+.monitor-heading { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.monitor-heading small { color: #606266; font-size: 12px; font-weight: normal; }
+
+.monitor-dialog-header span {
+  min-width: 0;
+  overflow: hidden;
+  color: #111827;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.condition-list,
+.distribution-list,
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.condition-row,
+.distribution-row,
+.event-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.condition-row span {
+  display: block;
+  margin-top: 2px;
+  color: #909399;
+  font-size: 12px;
+}
+
+.event-row {
+  justify-content: flex-start;
+}
+
+.event-content {
+  min-width: 0;
+}
+
+.event-content p {
+  margin: 4px 0;
+  color: #606266;
+  line-height: 1.45;
+}
+
+.event-content span {
+  color: #909399;
+  font-size: 12px;
+}
+
+.compact-actions {
+  justify-content: center;
+  gap: 4px;
+  padding-right: 0;
+}
+
+.compact-actions .action-btn {
+  padding: 4px;
+}
+
+.danger-menu-text {
+  color: #f56c6c;
+}
+
+:global(.workload-action-popper) {
+  min-width: 112px;
+}
+
+@media (max-width: 768px) {
+  .monitor-overview-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-section-title-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 1180px) {
+  .monitor-overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 </style>

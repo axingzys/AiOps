@@ -26,6 +26,7 @@ type DatabaseCapacityPointVO struct {
 }
 
 type DatabaseCapacityObjectVO struct {
+	DatabaseName   string `json:"databaseName"`
 	ObjectType     string `json:"objectType"`
 	SchemaName     string `json:"schemaName"`
 	TableName      string `json:"tableName"`
@@ -39,6 +40,7 @@ type DatabaseCapacityObjectVO struct {
 }
 
 type DatabaseCapacityTrendVO struct {
+	DatabaseName    string                      `json:"databaseName"`
 	InstanceID      uint                        `json:"instanceId"`
 	InstanceName    string                      `json:"instanceName"`
 	DBType          string                      `json:"dbType"`
@@ -58,9 +60,11 @@ type DatabaseCapacityTrendVO struct {
 }
 
 type DatabaseCapacityCollectVO struct {
+	DatabaseName   string `json:"databaseName"`
 	InstanceID     uint   `json:"instanceId"`
 	InstanceName   string `json:"instanceName"`
 	SnapshotsCount int    `json:"snapshotsCount"`
+	StatisticsNote string `json:"statisticsNote,omitempty"`
 	SchemaCount    int    `json:"schemaCount"`
 	TableCount     int    `json:"tableCount"`
 	TotalSizeBytes int64  `json:"totalSizeBytes"`
@@ -70,6 +74,10 @@ type DatabaseCapacityCollectVO struct {
 }
 
 func (uc *UseCase) CollectCapacitySnapshot(ctx context.Context, instanceID uint) (*DatabaseCapacityCollectVO, error) {
+	return uc.collectCapacitySnapshot(ctx, instanceID, false)
+}
+
+func (uc *UseCase) collectCapacitySnapshot(ctx context.Context, instanceID uint, manual bool) (*DatabaseCapacityCollectVO, error) {
 	if uc.capacitySnapshotRepo == nil {
 		return nil, fmt.Errorf("容量快照仓库未配置")
 	}
@@ -77,10 +85,28 @@ func (uc *UseCase) CollectCapacitySnapshot(ctx context.Context, instanceID uint)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	viaAgent, err := uc.agentCapacityEnabled(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
+	if viaAgent {
+		job, err := uc.queueAgentCapacity(ctx, instance, manual)
+		if err != nil {
+			return nil, err
+		}
+		if manual {
+			return uc.waitAgentCapacity(ctx, instance.ID, job)
+		}
+		return &DatabaseCapacityCollectVO{InstanceID: instance.ID, InstanceName: instance.Name, Message: "已交给 Agent 采集容量快照"}, nil
+	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return uc.collectRedisCapacitySnapshot(ctx, instance)
 	}
-	schemas, tables, err := uc.collectSQLCapacityObjects(ctx, instance)
+	schemas, tables, statisticsNote, err := uc.collectSQLCapacityObjects(ctx, instance)
 	if err != nil {
 		return nil, err
 	}
@@ -91,9 +117,14 @@ func (uc *UseCase) CollectCapacitySnapshot(ctx context.Context, instanceID uint)
 		return nil, fmt.Errorf("写入容量快照失败: %w", err)
 	}
 
+	return capacityCollectResult(instance, snapshots, schemas, tables, collectedAt, statisticsNote), nil
+}
+
+func capacityCollectResult(instance *DatabaseInstance, snapshots []*DatabaseCapacitySnapshot, schemas []*DatabaseSchema, tables []*DatabaseTable, collectedAt time.Time, statisticsNote string) *DatabaseCapacityCollectVO {
 	instanceSnapshot := findInstanceCapacitySnapshot(snapshots)
 	return &DatabaseCapacityCollectVO{
 		InstanceID:     instance.ID,
+		DatabaseName:   instance.ConnectionDatabase,
 		InstanceName:   instance.Name,
 		SnapshotsCount: len(snapshots),
 		SchemaCount:    len(schemas),
@@ -102,7 +133,8 @@ func (uc *UseCase) CollectCapacitySnapshot(ctx context.Context, instanceID uint)
 		TotalSizeText:  humanizeBytes(instanceSnapshot.TotalSizeBytes),
 		CollectedAt:    collectedAt.Format("2006-01-02 15:04:05"),
 		Message:        "容量快照采集完成",
-	}, nil
+		StatisticsNote: statisticsNote,
+	}
 }
 
 func (uc *UseCase) CollectCapacitySnapshotForUser(ctx context.Context, instanceID uint, operator QueryOperator) (*DatabaseCapacityCollectVO, error) {
@@ -110,9 +142,13 @@ func (uc *UseCase) CollectCapacitySnapshotForUser(ctx context.Context, instanceI
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	audit := uc.startCapacityAudit(ctx, instance, "COLLECT CAPACITY SNAPSHOT", operator)
 	start := time.Now()
-	result, err := uc.CollectCapacitySnapshot(ctx, instanceID)
+	result, err := uc.collectCapacitySnapshot(ctx, instanceID, true)
 	duration := time.Since(start).Milliseconds()
 	if err != nil {
 		uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusFailed, 0, duration, err.Error())
@@ -122,26 +158,27 @@ func (uc *UseCase) CollectCapacitySnapshotForUser(ctx context.Context, instanceI
 	return result, nil
 }
 
-func (uc *UseCase) collectSQLCapacityObjects(ctx context.Context, instance *DatabaseInstance) ([]*DatabaseSchema, []*DatabaseTable, error) {
+func (uc *UseCase) collectSQLCapacityObjects(ctx context.Context, instance *DatabaseInstance) ([]*DatabaseSchema, []*DatabaseTable, string, error) {
 	if uc.credentialResolver == nil {
-		return nil, nil, fmt.Errorf("连接凭据解析器未配置")
+		return nil, nil, "", fmt.Errorf("连接凭据解析器未配置")
 	}
 	credential, err := uc.credentialResolver(ctx, instance.CredentialID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("凭据不存在")
+		return nil, nil, "", fmt.Errorf("凭据不存在")
 	}
 
+	var release func()
 	var db *sql.DB
 	var collectSchemas func(context.Context, *sql.DB) ([]*DatabaseSchema, error)
 	var collectTables func(context.Context, *sql.DB) ([]*DatabaseTable, error)
+	var mysqlCapacity bool
 
 	switch normalizeDBType(instance.DBType) {
 	case DBTypeMySQL, DBTypeMariaDB, DBTypeTiDB, DBTypeOceanBase:
 		db, err = openMySQLDB(instance, credential)
-		collectSchemas = collectMySQLSchemas
-		collectTables = collectMySQLTables
+		mysqlCapacity = true
 	case DBTypePostgreSQL, DBTypeOpenGauss, DBTypeKingbase:
-		db, err = openPostgreSQLDB(instance, credential)
+		db, release, err = acquirePostgreSQLDB(ctx, instance, credential)
 		collectSchemas = collectPostgreSQLSchemas
 		collectTables = collectPostgreSQLTables
 	case DBTypeSQLServer:
@@ -157,25 +194,32 @@ func (uc *UseCase) collectSQLCapacityObjects(ctx context.Context, instance *Data
 		collectSchemas = collectOracleSchemas
 		collectTables = collectOracleTables
 	default:
-		return nil, nil, fmt.Errorf("%s 容量采集将在后续批次接入", DBTypeText(instance.DBType))
+		return nil, nil, "", fmt.Errorf("%s 容量采集将在后续批次接入", DBTypeText(instance.DBType))
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	defer db.Close()
+	if release != nil {
+		defer release()
+	} else {
+		defer db.Close()
+	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := db.PingContext(queryCtx); err != nil {
-		return nil, nil, fmt.Errorf("连接数据库失败: %w", err)
+		return nil, nil, "", fmt.Errorf("连接数据库失败: %w", err)
+	}
+	if mysqlCapacity {
+		return collectFreshMySQLCapacity(queryCtx, db, instance.ID)
 	}
 	schemas, err := collectSchemas(queryCtx, db)
 	if err != nil {
-		return nil, nil, fmt.Errorf("实时读取 Schema 容量失败: %w", err)
+		return nil, nil, "", fmt.Errorf("实时读取 Schema 容量失败: %w", err)
 	}
 	tables, err := collectTables(queryCtx, db)
 	if err != nil {
-		return nil, nil, fmt.Errorf("实时读取表容量失败: %w", err)
+		return nil, nil, "", fmt.Errorf("实时读取表容量失败: %w", err)
 	}
 	now := time.Now()
 	for _, schema := range schemas {
@@ -190,13 +234,22 @@ func (uc *UseCase) collectSQLCapacityObjects(ctx context.Context, instance *Data
 			table.LastSyncAt = &now
 		}
 	}
-	return schemas, tables, nil
+	return schemas, tables, "容量与行数来自数据库引擎估算", nil
 }
 
 func (uc *UseCase) CollectCapacitySnapshots(ctx context.Context) (int, error) {
+	return uc.collectCapacitySnapshotsSince(ctx, 6*time.Hour)
+}
+func (uc *UseCase) collectCapacitySnapshotsSince(ctx context.Context, interval time.Duration) (int, error) {
 	if uc.instanceRepo == nil {
 		return 0, fmt.Errorf("实例仓库未配置")
 	}
+	// One renewable control-database lease coordinates schedulers on all replicas.
+	ctx, release, err := uc.acquireMetadataLease(ctx, 0, "", "容量采样")
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	items, err := uc.instanceRepo.ListEnabled(ctx)
 	if err != nil {
 		return 0, err
@@ -204,21 +257,72 @@ func (uc *UseCase) CollectCapacitySnapshots(ctx context.Context) (int, error) {
 	collected := 0
 	var firstErr error
 	for _, item := range items {
+		if ctx.Err() != nil {
+			return collected, ctx.Err()
+		}
 		if item == nil {
 			continue
 		}
-		if _, err := uc.CollectCapacitySnapshot(ctx, item.ID); err != nil {
+		viaAgent, err := uc.agentCapacityEnabled(ctx, item)
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		collected++
+		if viaAgent {
+			continue
+		}
+		names := []string{""}
+		if item.DBType == DBTypePostgreSQL && item.ShowAllDatabases {
+			catalog, err := uc.ListDatabases(ctx, item.ID, true)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			names = nil
+			for _, db := range catalog {
+				if !db.IsTemplate && db.AllowsConnections && db.HasConnectPrivilege {
+					names = append(names, db.DatabaseName)
+				}
+			}
+		}
+		for _, name := range names {
+			target, err := uc.ResolveDatabaseTarget(ctx, item.ID, name)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			scoped := WithDatabaseTarget(ctx, target)
+			if uc.capacitySnapshotRepo != nil {
+				last, err := uc.capacitySnapshotRepo.LatestInstance(scoped, item.ID)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				if last != nil && time.Since(last.CollectedAt) < interval {
+					continue
+				}
+			}
+			if _, err := uc.CollectCapacitySnapshot(scoped, item.ID); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("实例 %d 数据库 %q: %w", item.ID, name, err)
+				}
+				continue
+			}
+			collected++
+		}
 	}
 	return collected, firstErr
 }
 
-func (uc *UseCase) GetCapacityTrend(ctx context.Context, instanceID uint, req *DatabaseCapacityTrendRequest, operator QueryOperator) (*DatabaseCapacityTrendVO, error) {
+func (uc *UseCase) GetCapacityTrend(ctx context.Context, instanceID uint, req *DatabaseCapacityTrendRequest) (*DatabaseCapacityTrendVO, error) {
 	if uc.capacitySnapshotRepo == nil {
 		return nil, fmt.Errorf("容量快照仓库未配置")
 	}
@@ -226,23 +330,21 @@ func (uc *UseCase) GetCapacityTrend(ctx context.Context, instanceID uint, req *D
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	normalizedRange, since := normalizeCapacityRange(req)
 	topLimit := normalizeTopLimit(req)
 
-	audit := uc.startCapacityAudit(ctx, instance, "VIEW CAPACITY TREND "+normalizedRange, operator)
-	start := time.Now()
 	points, err := uc.capacitySnapshotRepo.ListInstanceTrend(ctx, instance.ID, since)
-	duration := time.Since(start).Milliseconds()
 	if err != nil {
-		uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusFailed, 0, duration, err.Error())
 		return nil, err
 	}
 
 	topSchemas, _ := uc.capacitySnapshotRepo.LatestTopObjects(ctx, instance.ID, DatabaseCapacityObjectSchema, topLimit)
 	topTables, _ := uc.capacitySnapshotRepo.LatestTopObjects(ctx, instance.ID, DatabaseCapacityObjectTable, topLimit)
-	result := buildCapacityTrendVO(instance, normalizedRange, points, topSchemas, topTables)
-	uc.finishQueryAudit(ctx, audit, DatabaseQueryStatusSuccess, len(result.Points), duration, "")
-	return result, nil
+	return buildCapacityTrendVO(instance, normalizedRange, points, topSchemas, topTables), nil
 }
 
 func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchema, tables []*DatabaseTable, collectedAt time.Time) []*DatabaseCapacitySnapshot {
@@ -257,10 +359,11 @@ func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchem
 		schemaFallbackSize[name] = schema.SizeBytes
 		schemaFallbackTableCount[name] = schema.TableCount
 		schemaStats[name] = &DatabaseCapacitySnapshot{
-			InstanceID:  instance.ID,
-			ObjectType:  DatabaseCapacityObjectSchema,
-			SchemaName:  name,
-			CollectedAt: collectedAt,
+			InstanceID:   instance.ID,
+			DatabaseName: instance.ConnectionDatabase,
+			ObjectType:   DatabaseCapacityObjectSchema,
+			SchemaName:   name,
+			CollectedAt:  collectedAt,
 		}
 	}
 
@@ -280,10 +383,11 @@ func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchem
 		stat := schemaStats[schemaName]
 		if stat == nil {
 			stat = &DatabaseCapacitySnapshot{
-				InstanceID:  instance.ID,
-				ObjectType:  DatabaseCapacityObjectSchema,
-				SchemaName:  schemaName,
-				CollectedAt: collectedAt,
+				InstanceID:   instance.ID,
+				DatabaseName: instance.ConnectionDatabase,
+				ObjectType:   DatabaseCapacityObjectSchema,
+				SchemaName:   schemaName,
+				CollectedAt:  collectedAt,
 			}
 			schemaStats[schemaName] = stat
 		}
@@ -295,6 +399,7 @@ func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchem
 
 		snapshots = append(snapshots, &DatabaseCapacitySnapshot{
 			InstanceID:     instance.ID,
+			DatabaseName:   instance.ConnectionDatabase,
 			ObjectType:     DatabaseCapacityObjectTable,
 			SchemaName:     schemaName,
 			Table:          strings.TrimSpace(table.Name),
@@ -336,6 +441,7 @@ func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchem
 	}
 	instanceSnapshot := &DatabaseCapacitySnapshot{
 		InstanceID:     instance.ID,
+		DatabaseName:   instance.ConnectionDatabase,
 		ObjectType:     DatabaseCapacityObjectInstance,
 		SchemaCount:    len(schemas),
 		TableCount:     len(tables),
@@ -345,18 +451,50 @@ func buildCapacitySnapshots(instance *DatabaseInstance, schemas []*DatabaseSchem
 		TotalSizeBytes: totalSize,
 		CollectedAt:    collectedAt,
 	}
-	return append([]*DatabaseCapacitySnapshot{instanceSnapshot}, snapshots...)
+	// Aggregate every table before retaining the bounded detail set. The stored
+	// instance/schema totals must never become the sum of only the Top tables.
+	instanceSnapshot.DatabaseName = instance.ConnectionDatabase
+	for _, snapshot := range snapshots {
+		snapshot.DatabaseName = instance.ConnectionDatabase
+	}
+	return compactCapacityDetails(append([]*DatabaseCapacitySnapshot{instanceSnapshot}, snapshots...), 100)
+}
+
+func compactCapacityDetails(items []*DatabaseCapacitySnapshot, limit int) []*DatabaseCapacitySnapshot {
+	var tables []*DatabaseCapacitySnapshot
+	result := make([]*DatabaseCapacitySnapshot, 0, len(items))
+	for _, item := range items {
+		if item.ObjectType == DatabaseCapacityObjectTable {
+			tables = append(tables, item)
+		} else {
+			result = append(result, item)
+		}
+	}
+	sort.SliceStable(tables, func(i, j int) bool {
+		if tables[i].TotalSizeBytes != tables[j].TotalSizeBytes {
+			return tables[i].TotalSizeBytes > tables[j].TotalSizeBytes
+		}
+		if tables[i].SchemaName != tables[j].SchemaName {
+			return tables[i].SchemaName < tables[j].SchemaName
+		}
+		return tables[i].Table < tables[j].Table
+	})
+	if len(tables) > limit {
+		tables = tables[:limit]
+	}
+	return append(result, tables...)
 }
 
 func buildCapacityTrendVO(instance *DatabaseInstance, capacityRange string, points []*DatabaseCapacitySnapshot, topSchemas, topTables []*DatabaseCapacitySnapshot) *DatabaseCapacityTrendVO {
 	vo := &DatabaseCapacityTrendVO{
 		InstanceID:   instance.ID,
+		DatabaseName: instance.ConnectionDatabase,
 		InstanceName: instance.Name,
 		DBType:       instance.DBType,
 		DBTypeText:   DBTypeText(instance.DBType),
 		Range:        capacityRange,
 		RangeText:    capacityRangeText(capacityRange),
-		CollectedAt:  time.Now().Format("2006-01-02 15:04:05"),
+		CollectedAt:  "",
 		Points:       make([]*DatabaseCapacityPointVO, 0, len(points)),
 		TopSchemas:   capacityObjectsToVO(topSchemas),
 		TopTables:    capacityObjectsToVO(topTables),
@@ -377,6 +515,7 @@ func buildCapacityTrendVO(instance *DatabaseInstance, capacityRange string, poin
 	}
 	first := vo.Points[0]
 	last := vo.Points[len(vo.Points)-1]
+	vo.CollectedAt = last.CollectedAt
 	vo.LatestSizeBytes = last.TotalSizeBytes
 	vo.LatestSizeText = humanizeBytes(last.TotalSizeBytes)
 	vo.GrowthBytes = last.TotalSizeBytes - first.TotalSizeBytes
@@ -409,6 +548,7 @@ func capacityObjectsToVO(items []*DatabaseCapacitySnapshot) []*DatabaseCapacityO
 		list = append(list, &DatabaseCapacityObjectVO{
 			ObjectType:     item.ObjectType,
 			SchemaName:     item.SchemaName,
+			DatabaseName:   item.DatabaseName,
 			TableName:      item.Table,
 			TableCount:     item.TableCount,
 			RowCount:       item.RowCount,
@@ -487,6 +627,7 @@ func (uc *UseCase) startCapacityAudit(ctx context.Context, item *DatabaseInstanc
 	}
 	audit := &DatabaseQueryAudit{
 		InstanceID:     item.ID,
+		DatabaseName:   item.ConnectionDatabase,
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
 		AuditAction:    DatabaseAuditActionCapacityView,

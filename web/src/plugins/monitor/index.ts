@@ -1,11 +1,14 @@
 import type { Plugin, PluginMenuConfig, PluginRouteConfig } from '../types'
 import { pluginManager } from '../manager'
+import { usePermissionStore } from '@/stores/permission'
+import './monitorWorkspace.css'
 import DomainMonitor from './components/DomainMonitor.vue'
 import HostMonitor from './components/HostMonitor.vue'
 import AlertChannels from './components/AlertChannels.vue'
 import AlertReceivers from './components/AlertReceivers.vue'
 import HostAlertRules from './components/HostAlertRules.vue'
 import AlertLogs from './components/AlertLogs.vue'
+import FileBackupMonitor from './components/FileBackupMonitor.vue'
 
 /**
  * 监控中心插件
@@ -48,18 +51,34 @@ class MonitorPlugin implements Plugin {
         parentPath: '',
       },
       {
-        name: '主机监控',
-        path: '/monitor/hosts',
-        icon: 'Monitor',
+        name: '监控大盘',
+        path: '/monitor/overview',
+        icon: 'DataBoard',
+        sort: 0,
+        hidden: false,
+        parentPath: parentPath,
+      },
+      {
+        name: '智能研判',
+        path: '/monitor/aiops',
+        icon: 'MagicStick',
         sort: 1,
         hidden: false,
         parentPath: parentPath,
       },
       {
-        name: '域名监控',
-        path: '/monitor/domain',
+        name: '主机监控',
+        path: '/monitor/hosts',
         icon: 'Monitor',
         sort: 2,
+        hidden: false,
+        parentPath: parentPath,
+      },
+      {
+        name: '可用性监控',
+        path: '/monitor/domain',
+        icon: 'Monitor',
+        sort: 3,
         hidden: false,
         parentPath: parentPath,
       },
@@ -67,7 +86,7 @@ class MonitorPlugin implements Plugin {
         name: '告警通道',
         path: '/monitor/alert-channels',
         icon: 'Bell',
-        sort: 3,
+        sort: 4,
         hidden: false,
         parentPath: parentPath,
       },
@@ -75,7 +94,7 @@ class MonitorPlugin implements Plugin {
         name: '告警接收人',
         path: '/monitor/alert-receivers',
         icon: 'User',
-        sort: 4,
+        sort: 5,
         hidden: false,
         parentPath: parentPath,
       },
@@ -83,15 +102,24 @@ class MonitorPlugin implements Plugin {
         name: '主机告警',
         path: '/monitor/host-alert-rules',
         icon: 'Bell',
-        sort: 5,
+        sort: 6,
         hidden: false,
         parentPath: parentPath,
       },
       {
+        name: '文件备份监控',
+        path: '/monitor/file-backups',
+        icon: 'Files',
+        sort: 7,
+        hidden: false,
+        parentPath: parentPath,
+      },
+      { name: '日志监控', path: '/monitor/application-logs', icon: 'Document', sort: 8, hidden: false, parentPath },
+      {
         name: '告警日志',
         path: '/monitor/alert-logs',
         icon: 'Document',
-        sort: 6,
+        sort: 9,
         hidden: false,
         parentPath: parentPath,
       },
@@ -106,9 +134,43 @@ class MonitorPlugin implements Plugin {
       {
         path: '/monitor',
         name: 'Monitor',
-        component: () => import('./components/HostMonitor.vue'),
-        redirect: '/monitor/hosts',
+        component: () => import('./components/MonitorOverview.vue'),
+        redirect: () => {
+          const permissions = usePermissionStore()
+          const candidates = [
+            '/monitor/overview',
+            '/monitor/aiops',
+            '/monitor/hosts',
+            '/monitor/domain',
+            '/monitor/databases',
+            '/monitor/network-devices',
+            '/monitor/host-alert-rules',
+            '/monitor/file-backups',
+            '/monitor/application-logs',
+            '/monitor/alert-channels',
+            '/monitor/alert-receivers',
+            '/monitor/alert-logs',
+          ]
+          for (const candidate of candidates) {
+            if (permissions.allowsNavigation(candidate) || permissions.has('platform:administer')) {
+              return candidate
+            }
+          }
+          return '/monitor/overview'
+        },
         meta: { title: '监控中心' },
+      },
+      {
+        path: '/monitor/overview',
+        name: 'MonitorOverview',
+        component: () => import('./components/MonitorOverview.vue'),
+        meta: { title: '监控大盘' },
+      },
+      {
+        path: '/monitor/aiops',
+        name: 'MonitorAIOpsWorkbench',
+        component: () => import('./components/AIOpsWorkbench.vue'),
+        meta: { title: '智能研判' },
       },
       {
         path: '/monitor/hosts',
@@ -119,8 +181,8 @@ class MonitorPlugin implements Plugin {
       {
         path: '/monitor/domain',
         name: 'DomainMonitor',
-        component: () => import('./components/DomainMonitor.vue'),
-        meta: { title: '域名监控' },
+        component: () => import('./components/AvailabilityMonitor.vue'),
+        meta: { title: '可用性监控' },
       },
       {
         path: '/monitor/alert-channels',
@@ -140,6 +202,13 @@ class MonitorPlugin implements Plugin {
         component: () => import('./components/HostAlertRules.vue'),
         meta: { title: '主机告警' },
       },
+      {
+        path: '/monitor/file-backups',
+        name: 'FileBackupMonitor',
+        component: () => import('./components/FileBackupMonitor.vue'),
+        meta: { title: '文件备份监控' },
+      },
+      { path: '/monitor/application-logs', name: 'ApplicationLogMonitor', component: () => import('./components/ApplicationLogMonitor.vue'), meta: { title: '日志监控' } },
       {
         path: '/monitor/alert-logs',
         name: 'AlertLogs',

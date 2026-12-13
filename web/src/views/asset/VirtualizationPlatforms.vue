@@ -1,16 +1,8 @@
 <template>
-  <div class="virtualization-page">
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><DataBoard /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">虚拟化平台管理</h2>
-          <p class="page-subtitle">统一纳管 ESXi / PVE 平台，展示拓扑并完成虚机纳管</p>
-        </div>
-      </div>
-      <div class="header-actions">
+  <div>
+    <AssetPageHeader title="虚拟化平台管理" description="管理 ESXi / PVE 平台、拓扑和虚拟机">
+      <template #icon><el-icon><DataBoard /></el-icon></template>
+      <template #actions>
         <el-select v-model="virtualizationSettings.conflictPolicy" class="policy-select">
           <el-option label="严格策略（高风险拦截）" value="strict" />
           <el-option label="宽松策略（仅提示）" value="warn" />
@@ -25,22 +17,19 @@
           />
         </div>
         <el-button class="reset-btn" :loading="settingsSubmitting" @click="saveVirtualizationSettings">保存策略</el-button>
-        <el-button class="black-button" @click="openPlatformDialog()">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          新增平台
-        </el-button>
-      </div>
-    </div>
+        <el-button class="asset-primary-action" :icon="Plus" @click="openPlatformDialog()">新增平台</el-button>
+      </template>
+    </AssetPageHeader>
 
-    <el-tabs v-model="activeTab" class="main-tabs">
+    <el-tabs v-model="activeTab" class="asset-tab-panel asset-tabs">
       <el-tab-pane label="平台管理" name="platforms">
-        <div class="search-bar">
-          <div class="search-inputs">
+        <div class="asset-filter-bar">
+          <div class="asset-filter-fields">
             <el-input
               v-model="platformQuery.keyword"
               placeholder="搜索平台名称、地址、类型..."
               clearable
-              class="search-input"
+              class="asset-filter-search"
               @keyup.enter="loadPlatforms"
               @clear="loadPlatforms"
             >
@@ -49,7 +38,7 @@
               </template>
             </el-input>
           </div>
-          <div class="search-actions">
+          <div class="asset-filter-actions">
             <el-button class="reset-btn" @click="resetPlatformQuery">
               <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
               重置
@@ -57,13 +46,11 @@
           </div>
         </div>
 
-        <div class="table-wrapper">
+        <div class="asset-table-panel">
           <el-table
             :data="platformList"
             v-loading="platformLoading"
-            stripe
-            class="modern-table"
-            :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+            class="asset-list-table"
           >
             <el-table-column label="平台名称" min-width="160" prop="name" />
             <el-table-column label="类型" width="140" align="center">
@@ -125,7 +112,7 @@
             </el-table-column>
           </el-table>
 
-          <div class="pagination-container">
+          <div class="asset-table-footer">
             <el-pagination
               v-model:current-page="platformQuery.page"
               v-model:page-size="platformQuery.pageSize"
@@ -162,6 +149,7 @@
           @change-trend-metrics="handleTrendMetricChange"
           @open-guests="openGuestsFromTopology"
           @load-sync-jobs="loadTopologySyncJobs"
+          @bind-asset-host="openHostAssetBindingDialog"
         />
       </el-tab-pane>
 
@@ -208,13 +196,13 @@
           show-icon
         />
 
-        <div class="search-bar">
-          <div class="search-inputs">
+        <div class="asset-filter-bar">
+          <div class="asset-filter-fields">
             <el-input
               v-model="guestQuery.keyword"
               placeholder="搜索虚机名称、IP、外部ID..."
               clearable
-              class="search-input"
+              class="asset-filter-search"
               @keyup.enter="loadGuests"
               @clear="loadGuests"
             >
@@ -222,19 +210,19 @@
                 <el-icon><Search /></el-icon>
               </template>
             </el-input>
-            <el-select v-model="guestQuery.bound" placeholder="纳管状态" class="search-input">
+            <el-select v-model="guestQuery.bound" placeholder="纳管状态" class="asset-filter-select">
               <el-option label="全部" value="all" />
               <el-option label="已纳管" value="bound" />
               <el-option label="未纳管" value="unbound" />
             </el-select>
-            <el-select v-model="guestQuery.powerState" clearable placeholder="电源状态" class="search-input">
+            <el-select v-model="guestQuery.powerState" clearable placeholder="电源状态" class="asset-filter-select">
               <el-option label="开机" value="powered_on" />
               <el-option label="关机" value="powered_off" />
               <el-option label="挂起" value="suspended" />
               <el-option label="未知" value="unknown" />
             </el-select>
           </div>
-          <div class="search-actions">
+          <div class="asset-filter-actions">
             <el-button class="reset-btn" @click="resetGuestQuery">
               <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
               重置
@@ -246,13 +234,11 @@
           <el-empty description="请先选择一个平台，再查看该平台下的虚机列表" :image-size="84" />
         </div>
 
-        <div v-else class="table-wrapper">
+        <div v-else class="asset-table-panel">
           <el-table
             :data="guestList"
             v-loading="guestLoading"
-            stripe
-            class="modern-table"
-            :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+            class="asset-list-table"
           >
             <el-table-column label="虚机名称" min-width="180" prop="name" />
             <el-table-column label="外部ID" min-width="180" prop="externalId" />
@@ -364,7 +350,7 @@
             </el-table-column>
           </el-table>
 
-          <div class="pagination-container">
+          <div class="asset-table-footer">
             <el-pagination
               v-model:current-page="guestQuery.page"
               v-model:page-size="guestQuery.pageSize"
@@ -379,9 +365,9 @@
       </el-tab-pane>
 
       <el-tab-pane label="操作审计" name="audit">
-        <div class="search-bar">
-          <div class="search-inputs">
-            <el-select v-model="actionLogQuery.platformId" clearable placeholder="选择平台" class="search-input">
+        <div class="asset-filter-bar">
+          <div class="asset-filter-fields">
+            <el-select v-model="actionLogQuery.platformId" clearable placeholder="选择平台" class="asset-filter-select">
               <el-option
                 v-for="item in platformOptions"
                 :key="item.id"
@@ -389,7 +375,7 @@
                 :value="item.id"
               />
             </el-select>
-            <el-select v-model="actionLogQuery.action" clearable placeholder="操作类型" class="search-input">
+            <el-select v-model="actionLogQuery.action" clearable placeholder="操作类型" class="asset-filter-select">
               <el-option
                 v-for="item in actionLogActionOptions"
                 :key="item.value"
@@ -397,7 +383,7 @@
                 :value="item.value"
               />
             </el-select>
-            <el-select v-model="actionLogQuery.status" clearable placeholder="执行状态" class="search-input">
+            <el-select v-model="actionLogQuery.status" clearable placeholder="执行状态" class="asset-filter-select">
               <el-option
                 v-for="item in actionLogStatusOptions"
                 :key="item.value"
@@ -409,7 +395,7 @@
               v-model="actionLogQuery.keyword"
               placeholder="搜索目标、操作人、原因、结果..."
               clearable
-              class="search-input audit-search-input"
+              class="asset-filter-search"
               @keyup.enter="handleActionLogSearch"
               @clear="handleActionLogSearch"
             >
@@ -418,25 +404,23 @@
               </template>
             </el-input>
           </div>
-          <div class="search-actions">
+          <div class="asset-filter-actions">
             <el-button class="reset-btn" @click="resetActionLogQuery">
               <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
               重置
             </el-button>
-            <el-button class="black-button" :loading="actionLogLoading" @click="loadActionLogs">
+            <el-button class="asset-primary-action" :loading="actionLogLoading" @click="loadActionLogs">
               <el-icon style="margin-right: 4px;"><Refresh /></el-icon>
               刷新日志
             </el-button>
           </div>
         </div>
 
-        <div class="table-wrapper">
+        <div class="asset-table-panel">
           <el-table
             :data="actionLogList"
             v-loading="actionLogLoading"
-            stripe
-            class="modern-table"
-            :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+            class="asset-list-table"
           >
             <el-table-column label="开始时间" min-width="170" align="center">
               <template #default="{ row }">
@@ -491,7 +475,7 @@
             </el-table-column>
           </el-table>
 
-          <div class="pagination-container">
+          <div class="asset-table-footer">
             <el-pagination
               v-model:current-page="actionLogQuery.page"
               v-model:page-size="actionLogQuery.pageSize"
@@ -575,6 +559,46 @@
           </template>
         </el-table-column>
       </el-table>
+    </el-dialog>
+
+    <el-dialog v-model="hostAssetBindingDialogVisible" title="关联物理资产主机" width="560px">
+      <el-alert
+        title="关联后，该资产主机会获得“虚拟化宿主节点”的物理机识别证据；若已人工锁定为虚拟机，系统只标记冲突。"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <el-form :model="hostAssetBindingForm" label-width="110px" class="host-binding-form">
+        <el-form-item label="宿主节点">
+          <el-input :model-value="currentVirtualizationHost?.name || '-'" disabled />
+        </el-form-item>
+        <el-form-item label="管理 IP">
+          <el-input :model-value="currentVirtualizationHost?.managementIp || '-'" disabled />
+        </el-form-item>
+        <el-form-item label="资产主机" required>
+          <el-select v-model="hostAssetBindingForm.assetHostId" filterable clearable placeholder="选择对应的物理主机" style="width: 100%">
+            <el-option
+              v-for="item in hostOptions"
+              :key="item.id"
+              :label="`${item.name} (${item.ip}) · ${item.machineTypeText || '待识别'}`"
+              :value="item.id"
+            />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button
+          v-if="currentVirtualizationHost?.assetHostId"
+          type="danger"
+          plain
+          :loading="hostAssetBindingSubmitting"
+          @click="submitHostAssetBinding(true)"
+        >
+          解除关联
+        </el-button>
+        <el-button @click="hostAssetBindingDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="hostAssetBindingSubmitting" @click="submitHostAssetBinding(false)">保存关联</el-button>
+      </template>
     </el-dialog>
 
     <el-dialog v-model="onboardDialogVisible" title="纳管虚机" width="560px">
@@ -887,6 +911,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import AssetPageHeader from './components/AssetPageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Connection,
@@ -923,7 +948,8 @@ import {
   unbindVirtualizationGuest,
   updateVirtualizationSettings,
   updateVirtualizationPlatform,
-  getVirtualizationTopology
+  getVirtualizationTopology,
+  bindVirtualizationHostAsset
 } from '@/api/virtualization'
 import { getHostList } from '@/api/host'
 import VirtualizationTopologyExplorer from './components/VirtualizationTopologyExplorer.vue'
@@ -1058,6 +1084,12 @@ const guestQuery = reactive({
 })
 
 const hostOptions = ref<any[]>([])
+const hostAssetBindingDialogVisible = ref(false)
+const hostAssetBindingSubmitting = ref(false)
+const currentVirtualizationHost = ref<any>(null)
+const hostAssetBindingForm = reactive({
+  assetHostId: undefined as number | undefined
+})
 const onboardDialogVisible = ref(false)
 const onboardingGuest = ref(false)
 const currentGuest = ref<any>(null)
@@ -1475,6 +1507,48 @@ const loadHostOptions = async () => {
     keyword: ''
   })
   hostOptions.value = res.list || []
+}
+
+const openHostAssetBindingDialog = async (host: any) => {
+  currentVirtualizationHost.value = host
+  hostAssetBindingForm.assetHostId = host?.assetHostId || undefined
+  hostAssetBindingDialogVisible.value = true
+  if (hostOptions.value.length === 0) {
+    await loadHostOptions()
+  }
+}
+
+const submitHostAssetBinding = async (unbind = false) => {
+  if (!currentVirtualizationHost.value?.id) return
+  if (!unbind && !hostAssetBindingForm.assetHostId) {
+    ElMessage.warning('请选择对应的资产主机')
+    return
+  }
+  if (unbind) {
+    try {
+      await ElMessageBox.confirm('解除后不会修改资产主机已有分类，只移除拓扑关联。', '解除资产关联', {
+        type: 'warning',
+        confirmButtonText: '解除',
+        cancelButtonText: '取消'
+      })
+    } catch (error) {
+      return
+    }
+  }
+  hostAssetBindingSubmitting.value = true
+  try {
+    await bindVirtualizationHostAsset(
+      currentVirtualizationHost.value.id,
+      unbind ? 0 : Number(hostAssetBindingForm.assetHostId)
+    )
+    ElMessage.success(unbind ? '资产关联已解除' : '宿主节点已关联物理资产主机')
+    hostAssetBindingDialogVisible.value = false
+    await loadTopology()
+  } catch (error: any) {
+    ElMessage.error(error.message || '保存资产关联失败')
+  } finally {
+    hostAssetBindingSubmitting.value = false
+  }
 }
 
 const openOnboardDialog = async (row: any) => {
@@ -1971,24 +2045,8 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.virtualization-page {
-  padding: 20px;
-  background: #f6f8fb;
-  min-height: 100%;
-}
-
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 18px;
-  gap: 16px;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.host-binding-form {
+  margin-top: 20px;
 }
 
 .policy-select {
@@ -2008,98 +2066,13 @@ onMounted(async () => {
   font-weight: 600;
 }
 
-.page-title-group {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.page-title-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #111827, #374151);
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 20px;
-  box-shadow: 0 8px 18px rgba(17, 24, 39, 0.25);
-}
-
-.page-title {
-  margin: 0;
-  font-size: 24px;
-  font-weight: 700;
-  color: #111827;
-}
-
-.page-subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-}
-
-.black-button {
-  background: #111827;
-  color: #fff;
-  border: 1px solid #111827;
-}
-
-.black-button:hover {
-  background: #1f2937;
-  border-color: #1f2937;
-  color: #fff;
-}
-
-.main-tabs {
-  background: #fff;
-  border-radius: 14px;
-  padding: 14px 18px;
-  box-shadow: 0 10px 30px rgba(17, 24, 39, 0.06);
-}
-
-.search-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 14px;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.search-input {
-  width: 230px;
-}
-
-.audit-search-input {
-  width: 300px;
-}
-
 .reset-btn {
   background: #f3f4f6;
   border-color: #e5e7eb;
 }
 
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-}
-
 .modern-table {
   width: 100%;
-}
-
-.pagination-container {
-  margin-top: 14px;
-  display: flex;
-  justify-content: flex-end;
-  padding-bottom: 4px;
 }
 
 .topology-panel {
@@ -2847,10 +2820,6 @@ onMounted(async () => {
 }
 
 @media (max-width: 900px) {
-  .virtualization-page {
-    padding: 12px;
-  }
-
   .topology-workspace {
     grid-template-columns: 1fr;
   }
@@ -2873,10 +2842,6 @@ onMounted(async () => {
     flex-direction: column;
   }
 
-  .search-input {
-    width: 100%;
-  }
-
   .guest-platform-header {
     flex-direction: column;
   }
@@ -2885,8 +2850,5 @@ onMounted(async () => {
     grid-template-columns: 1fr;
   }
 
-  .audit-search-input {
-    width: 100%;
-  }
 }
 </style>

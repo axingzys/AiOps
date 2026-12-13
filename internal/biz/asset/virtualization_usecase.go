@@ -45,6 +45,7 @@ type VirtualizationUseCase struct {
 	actionLogRepo     VirtualizationActionLogRepo
 	policyRepo        VirtualizationPolicyRepo
 	assetHostRepo     HostRepo
+	identityRepo      HostMachineIdentityRepo
 	syncLocksMu       sync.Mutex
 	platformSyncLocks map[uint]*sync.Mutex
 }
@@ -574,19 +575,30 @@ func (uc *VirtualizationUseCase) GetTopology(ctx context.Context, platformID uin
 
 		for _, host := range hosts {
 			node := &VirtualizationTopologyHostNode{
-				ID:              host.ID,
-				Name:            host.Name,
-				ClusterID:       host.ClusterID,
-				ExternalID:      host.ExternalID,
-				ManagementIP:    host.ManagementIP,
-				CPUModel:        host.CPUModel,
-				CPUCores:        host.CPUCores,
-				MemoryTotalMB:   host.MemoryTotalMB,
-				MemoryUsedMB:    host.MemoryUsedMB,
-				Status:          host.Status,
-				GuestCount:      host.GuestCount,
-				LastCollectedAt: formatTime(host.LastCollectedAt),
-				Guests:          guestMap[host.ID],
+				ID:                     host.ID,
+				Name:                   host.Name,
+				ClusterID:              host.ClusterID,
+				ExternalID:             host.ExternalID,
+				ManagementIP:           host.ManagementIP,
+				AssetHostID:            host.AssetHostID,
+				AssetBindingType:       host.AssetBindingType,
+				AssetBindingConfidence: host.AssetBindingConfidence,
+				CPUModel:               host.CPUModel,
+				CPUCores:               host.CPUCores,
+				MemoryTotalMB:          host.MemoryTotalMB,
+				MemoryUsedMB:           host.MemoryUsedMB,
+				Status:                 host.Status,
+				GuestCount:             host.GuestCount,
+				LastCollectedAt:        formatTime(host.LastCollectedAt),
+				Guests:                 guestMap[host.ID],
+			}
+			if host.AssetHostID > 0 && uc.assetHostRepo != nil {
+				if assetHost, assetErr := uc.assetHostRepo.GetByID(ctx, host.AssetHostID); assetErr == nil && assetHost != nil {
+					node.AssetHostName = assetHost.Name
+					node.AssetHostIP = assetHost.IP
+					node.AssetMachineType = NormalizeHostMachineType(assetHost.MachineType)
+					node.AssetIdentityConflict = assetHost.MachineTypeConflict
+				}
 			}
 			if len(node.Guests) > 0 {
 				node.GuestCount = len(node.Guests)
@@ -619,6 +631,105 @@ func (uc *VirtualizationUseCase) GetTopology(ctx context.Context, platformID uin
 	}
 
 	return result, nil
+}
+
+func (uc *VirtualizationUseCase) BindVirtualizationHost(ctx context.Context, virtualizationHostID uint, req *VirtualizationHostBindingRequest, operatorID uint) (*VirtualizationHostAssetBindingVO, error) {
+	if req == nil {
+		return nil, fmt.Errorf("请求不能为空")
+	}
+	if uc.assetHostRepo == nil {
+		return nil, fmt.Errorf("资产主机仓库未配置")
+	}
+	virtualizationHost, err := uc.hostRepo.GetByID(ctx, virtualizationHostID)
+	if err != nil || virtualizationHost == nil {
+		return nil, fmt.Errorf("虚拟化宿主机不存在")
+	}
+	now := time.Now()
+	if req.AssetHostID == 0 {
+		if err := uc.updateVirtualizationHostAssetBinding(ctx, virtualizationHost, 0, "", 0, nil); err != nil {
+			return nil, err
+		}
+		return &VirtualizationHostAssetBindingVO{
+			VirtualizationHostID:   virtualizationHost.ID,
+			VirtualizationHostName: virtualizationHost.Name,
+		}, nil
+	}
+
+	assetHost, err := uc.assetHostRepo.GetByID(ctx, req.AssetHostID)
+	if err != nil || assetHost == nil {
+		return nil, fmt.Errorf("资产主机不存在")
+	}
+	if err := uc.updateVirtualizationHostAssetBinding(ctx, virtualizationHost, assetHost.ID, "manual", 100, &now); err != nil {
+		return nil, err
+	}
+	virtualizationHost.AssetHostID = assetHost.ID
+	virtualizationHost.AssetBindingType = "manual"
+	virtualizationHost.AssetBindingConfidence = 100
+	virtualizationHost.AssetBoundAt = &now
+	if err := uc.observeVirtualizationHostIdentity(ctx, virtualizationHost, assetHost, operatorID, now); err != nil {
+		return nil, err
+	}
+	return &VirtualizationHostAssetBindingVO{
+		VirtualizationHostID:   virtualizationHost.ID,
+		VirtualizationHostName: virtualizationHost.Name,
+		AssetHostID:            assetHost.ID,
+		AssetHostName:          assetHost.Name,
+		AssetHostIP:            assetHost.IP,
+		BindingType:            "manual",
+		Confidence:             100,
+		BoundAt:                formatTime(&now),
+	}, nil
+}
+
+func (uc *VirtualizationUseCase) observeVirtualizationHostIdentity(ctx context.Context, virtualizationHost *VirtualizationHost, assetHost *Host, operatorID uint, observedAt time.Time) error {
+	if virtualizationHost == nil || assetHost == nil {
+		return nil
+	}
+	provider := ""
+	if platform, err := uc.platformRepo.GetByID(ctx, virtualizationHost.PlatformID); err == nil && platform != nil {
+		provider = platform.Provider
+	}
+	observation := HostMachineIdentityObservation{
+		MachineType:          HostMachineTypePhysical,
+		Source:               HostMachineTypeSourceVirtualization,
+		Confidence:           98,
+		VirtualizationVendor: provider,
+		Evidence: map[string]any{
+			"role":                 "hypervisor_host",
+			"virtualizationHostId": virtualizationHost.ID,
+			"externalId":           virtualizationHost.ExternalID,
+			"managementIp":         virtualizationHost.ManagementIP,
+			"platformId":           virtualizationHost.PlatformID,
+		},
+		ObservedAt: observedAt,
+	}
+	if virtualizationHost.AssetBindingType == "manual" {
+		observation.Confidence = 100
+	}
+	decision := ApplyHostMachineIdentityObservation(assetHost, observation)
+	assetHost.HostRole = HostRoleHypervisor
+	assetHost.HypervisorType = NormalizeHypervisorType(provider)
+	assetHost.ParentHostID = 0
+	if err := uc.assetHostRepo.Update(ctx, assetHost); err != nil {
+		return fmt.Errorf("更新宿主资产机器形态失败: %w", err)
+	}
+	if uc.identityRepo != nil {
+		if err := uc.identityRepo.CreateEvent(ctx, NewHostMachineIdentityEvent(assetHost.ID, observation, decision, operatorID)); err != nil {
+			return fmt.Errorf("记录宿主机识别证据失败: %w", err)
+		}
+	}
+	return nil
+}
+
+func (uc *VirtualizationUseCase) virtualizationProviderForGuest(ctx context.Context, guest *VirtualizationGuest) string {
+	if guest == nil || guest.PlatformID == 0 {
+		return ""
+	}
+	platform, err := uc.platformRepo.GetByID(ctx, guest.PlatformID)
+	if err != nil || platform == nil {
+		return ""
+	}
+	return platform.Provider
 }
 
 func (uc *VirtualizationUseCase) ListGuests(ctx context.Context, req *VirtualizationGuestListRequest) ([]*VirtualizationGuestVO, int64, error) {
@@ -745,7 +856,11 @@ func (uc *VirtualizationUseCase) PrecheckGuestBinding(ctx context.Context, guest
 	}
 
 	if guestName := strings.TrimSpace(guest.Name); guestName != "" {
-		hosts, _, listErr := uc.assetHostRepo.List(ctx, 1, 200, guestName, nil, nil, nil)
+		hosts, _, listErr := uc.assetHostRepo.List(ctx, HostListQuery{
+			Page:     1,
+			PageSize: 200,
+			Keyword:  guestName,
+		})
 		if listErr == nil {
 			matchCount := 0
 			for _, host := range hosts {
@@ -890,6 +1005,37 @@ func (uc *VirtualizationUseCase) BindGuest(ctx context.Context, guestID uint, re
 	uc.hydrateGuestMetadataFromHost(guest, selectedHost)
 	if err := uc.guestRepo.UpsertBatch(ctx, []*VirtualizationGuest{guest}); err != nil {
 		return nil, err
+	}
+
+	// An active guest binding is authoritative VM evidence. A conflicting
+	// manual lock is preserved and surfaced instead of being overwritten.
+	observation := HostMachineIdentityObservation{
+		MachineType:          HostMachineTypeVirtual,
+		Source:               HostMachineTypeSourceVirtualization,
+		Confidence:           100,
+		VirtualizationVendor: uc.virtualizationProviderForGuest(ctx, guest),
+		Evidence: map[string]any{
+			"role":       "guest",
+			"guestId":    guest.ID,
+			"externalId": guest.ExternalID,
+			"guestName":  guest.Name,
+			"platformId": guest.PlatformID,
+		},
+		ObservedAt: now,
+	}
+	decision := ApplyHostMachineIdentityObservation(selectedHost, observation)
+	if guest.HostID > 0 && uc.hostRepo != nil {
+		if vHost, vhErr := uc.hostRepo.GetByID(ctx, guest.HostID); vhErr == nil && vHost != nil && vHost.AssetHostID > 0 && vHost.AssetHostID != selectedHost.ID {
+			selectedHost.ParentHostID = vHost.AssetHostID
+		}
+	}
+	if err := uc.assetHostRepo.Update(ctx, selectedHost); err != nil {
+		return nil, fmt.Errorf("更新资产主机资源形态失败: %w", err)
+	}
+	if uc.identityRepo != nil {
+		if err := uc.identityRepo.CreateEvent(ctx, NewHostMachineIdentityEvent(selectedHost.ID, observation, decision, operatorID)); err != nil {
+			return nil, fmt.Errorf("记录虚机识别证据失败: %w", err)
+		}
 	}
 
 	return uc.toBindingVO(binding), nil
@@ -1411,6 +1557,9 @@ func (uc *VirtualizationUseCase) applySyncSnapshot(ctx context.Context, platform
 	if err != nil {
 		return 0, fmt.Errorf("读取宿主机数据失败: %w", err)
 	}
+	if err := uc.autoBindVirtualizationHosts(ctx, hostRows, now); err != nil {
+		return 0, fmt.Errorf("自动关联宿主资产失败: %w", err)
+	}
 	hostByExternal := make(map[string]*VirtualizationHost, len(hostRows))
 	for _, item := range hostRows {
 		hostByExternal[item.ExternalID] = item
@@ -1480,6 +1629,86 @@ func (uc *VirtualizationUseCase) applySyncSnapshot(ctx context.Context, platform
 	}
 
 	return len(clusterModels) + len(hostModels) + len(guestModels), nil
+}
+
+func (uc *VirtualizationUseCase) autoBindVirtualizationHosts(ctx context.Context, virtualizationHosts []*VirtualizationHost, observedAt time.Time) error {
+	for _, virtualizationHost := range virtualizationHosts {
+		if virtualizationHost == nil || (virtualizationHost.AssetHostID > 0 && strings.EqualFold(virtualizationHost.AssetBindingType, "manual")) {
+			continue
+		}
+		assetHost, confidence := uc.findAssetHostForVirtualizationHost(ctx, virtualizationHost)
+		if assetHost == nil {
+			continue
+		}
+		bindingChanged := virtualizationHost.AssetHostID != assetHost.ID || virtualizationHost.AssetBindingType != "auto"
+		if bindingChanged {
+			if err := uc.updateVirtualizationHostAssetBinding(ctx, virtualizationHost, assetHost.ID, "auto", confidence, &observedAt); err != nil {
+				return err
+			}
+			virtualizationHost.AssetHostID = assetHost.ID
+			virtualizationHost.AssetBindingType = "auto"
+			virtualizationHost.AssetBindingConfidence = confidence
+			virtualizationHost.AssetBoundAt = &observedAt
+			if err := uc.observeVirtualizationHostIdentity(ctx, virtualizationHost, assetHost, 0, observedAt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+type virtualizationHostAssetBindingRepo interface {
+	UpdateAssetBinding(ctx context.Context, id, assetHostID uint, bindingType string, confidence int, boundAt *time.Time) error
+}
+
+func (uc *VirtualizationUseCase) updateVirtualizationHostAssetBinding(ctx context.Context, host *VirtualizationHost, assetHostID uint, bindingType string, confidence int, boundAt *time.Time) error {
+	if host == nil {
+		return fmt.Errorf("虚拟化宿主机不存在")
+	}
+	if repo, ok := uc.hostRepo.(virtualizationHostAssetBindingRepo); ok {
+		return repo.UpdateAssetBinding(ctx, host.ID, assetHostID, bindingType, confidence, boundAt)
+	}
+	// Lightweight test/in-memory repositories can persist the same state via
+	// their existing upsert contract.
+	host.AssetHostID = assetHostID
+	host.AssetBindingType = bindingType
+	host.AssetBindingConfidence = confidence
+	host.AssetBoundAt = boundAt
+	return uc.hostRepo.UpsertBatch(ctx, []*VirtualizationHost{host})
+}
+
+func (uc *VirtualizationUseCase) findAssetHostForVirtualizationHost(ctx context.Context, virtualizationHost *VirtualizationHost) (*Host, int) {
+	if virtualizationHost == nil || uc.assetHostRepo == nil {
+		return nil, 0
+	}
+	managementIP := strings.TrimSpace(virtualizationHost.ManagementIP)
+	if managementIP != "" {
+		if host, err := uc.assetHostRepo.GetByIP(ctx, managementIP); err == nil && host != nil {
+			return host, 99
+		}
+	}
+
+	for _, keyword := range []string{strings.TrimSpace(virtualizationHost.Name), managementIP} {
+		if keyword == "" {
+			continue
+		}
+		items, _, err := uc.assetHostRepo.List(ctx, HostListQuery{Page: 1, PageSize: 50, Keyword: keyword})
+		if err != nil {
+			continue
+		}
+		for _, host := range items {
+			if host == nil {
+				continue
+			}
+			if managementIP != "" && (strings.EqualFold(host.IP, managementIP) || strings.EqualFold(host.PrimaryPrivateIP, managementIP) || strings.EqualFold(host.PrimaryPublicIP, managementIP)) {
+				return host, 98
+			}
+			if strings.EqualFold(strings.TrimSpace(host.Name), strings.TrimSpace(virtualizationHost.Name)) || strings.EqualFold(strings.TrimSpace(host.Hostname), strings.TrimSpace(virtualizationHost.Name)) {
+				return host, 90
+			}
+		}
+	}
+	return nil, 0
 }
 
 func defaultVirtualizationPort(provider string) int {

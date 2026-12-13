@@ -1,18 +1,10 @@
 <template>
   <div class="groups-container">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Collection /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">业务分组</h2>
-          <p class="page-subtitle">管理主机业务分组，支持多级层级结构</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button class="black-button" @click="handleAdd">
+    <AssetPageHeader title="资产分组管理" description="维护主机归属的分组层级">
+      <template #icon><el-icon><Collection /></el-icon></template>
+      <template #actions>
+        <el-button v-if="canManageGroups" class="asset-primary-action" @click="handleAdd">
           <el-icon style="margin-right: 6px;"><Plus /></el-icon>
           新增分组
         </el-button>
@@ -20,20 +12,20 @@
           <el-icon style="margin-right: 6px;"><Sort /></el-icon>
           {{ isExpandAll ? '折叠全部' : '展开全部' }}
         </el-button>
-      </div>
-    </div>
+      </template>
+    </AssetPageHeader>
 
     <!-- 搜索栏 -->
-    <div class="search-bar">
-      <div class="search-inputs">
+    <div class="asset-filter-bar">
+      <div class="asset-filter-fields">
         <el-input
           v-model="searchForm.name"
           placeholder="搜索分组名称..."
           clearable
-          class="search-input"
+          class="asset-filter-search"
         >
           <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
+            <el-icon class="asset-filter-icon"><Search /></el-icon>
           </template>
         </el-input>
 
@@ -41,15 +33,15 @@
           v-model="searchForm.status"
           placeholder="分组状态"
           clearable
-          class="search-input"
+          class="asset-filter-select"
         >
           <el-option label="正常" :value="1" />
           <el-option label="停用" :value="0" />
         </el-select>
       </div>
 
-      <div class="search-actions">
-        <el-button class="reset-btn" @click="handleReset">
+      <div class="asset-filter-actions">
+        <el-button @click="handleReset">
           <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
           重置
         </el-button>
@@ -57,7 +49,7 @@
     </div>
 
     <!-- 表格容器 -->
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         ref="tableRef"
         :data="filteredGroupTree"
@@ -66,10 +58,11 @@
         :tree-props="{ children: 'children', hasChildren: 'hasChildren' }"
         :default-expand-all="isExpandAll"
         :indent="30"
-        class="modern-table group-tree-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table group-tree-table"
+        :scrollbar-tabindex="0"
+        empty-text="暂无匹配的资产分组"
       >
-        <el-table-column label="分组名称" prop="name" min-width="300">
+        <el-table-column label="分组名称" prop="name" min-width="240" show-overflow-tooltip>
           <template #default="{ row }">
             <span style="display: inline-flex; align-items: center;">
               <el-icon v-if="!row.parentId || row.parentId === 0" style="color: #67c23a; margin-right: 8px;"><Collection /></el-icon>
@@ -88,17 +81,14 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="描述" prop="description" min-width="300" show-overflow-tooltip />
+        <el-table-column label="描述" prop="description" min-width="180" show-overflow-tooltip />
 
-        <el-table-column label="主机数量" width="120" align="center">
-          <template #default="{ row }">
-            <el-tag type="primary">{{ row.hostCount || 0 }}</el-tag>
-          </template>
-        </el-table-column>
+        <el-table-column label="本组主机" prop="directHostCount" width="110" align="center" />
+        <el-table-column label="含子组" prop="hostCount" width="110" align="center" />
 
         <el-table-column label="状态" width="100" align="center">
           <template #default="{ row }">
-            <el-tag :type="row.status === 1 ? 'success' : 'danger'" effect="dark">
+            <el-tag :type="row.status === 1 ? 'success' : 'info'" size="small" effect="light">
               {{ row.status === 1 ? '正常' : '停用' }}
             </el-tag>
           </template>
@@ -106,16 +96,16 @@
 
         <el-table-column label="创建时间" prop="createTime" min-width="180" />
 
-        <el-table-column label="操作" width="200" fixed="right" align="center">
+        <el-table-column v-if="canManageGroups" label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <div class="action-buttons">
               <el-tooltip content="编辑" placement="top">
-                <el-button link class="action-btn action-edit" @click="handleEdit(row)">
+                <el-button link class="action-btn action-edit" aria-label="编辑" @click="handleEdit(row)">
                   <el-icon><Edit /></el-icon>
                 </el-button>
               </el-tooltip>
               <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn action-delete" @click="handleDelete(row)">
+                <el-button link class="action-btn action-delete" aria-label="删除" @click="handleDelete(row)">
                   <el-icon><Delete /></el-icon>
                 </el-button>
               </el-tooltip>
@@ -183,6 +173,7 @@
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from './components/AssetPageHeader.vue'
 import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import { ElMessage, ElMessageBox, ElTable } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
@@ -198,7 +189,7 @@ import {
   Key
 } from '@element-plus/icons-vue'
 import {
-  getGroupTree,
+  getGroupNavigation,
   getParentOptions,
   createGroup,
   updateGroup,
@@ -208,6 +199,7 @@ import {
 // 加载状态
 const loading = ref(false)
 const submitting = ref(false)
+const canManageGroups = ref(false)
 
 // 对话框状态
 const dialogVisible = ref(false)
@@ -355,9 +347,9 @@ const toggleExpandAllRows = (expand: boolean) => {
 const loadGroupTree = async () => {
   loading.value = true
   try {
-    const data = await getGroupTree()
-    // 后端已经返回树形结构，直接使用
-    groupTree.value = data || []
+    const navigation = await getGroupNavigation()
+    groupTree.value = navigation.groups
+    canManageGroups.value = navigation.canManageGroups
   } catch (error) {
     ElMessage.error('获取分组列表失败')
   } finally {
@@ -490,156 +482,13 @@ const handleDialogClose = () => {
   resetForm()
 }
 
-onMounted(() => {
-  loadGroupTree()
-  loadParentOptions()
+onMounted(async () => {
+  await loadGroupTree()
+  if (canManageGroups.value) await loadParentOptions()
 })
 </script>
 
 <style scoped>
-.groups-container {
-  padding: 0;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 搜索栏 */
-.search-bar {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 12px;
-  flex: 1;
-}
-
-.search-input {
-  width: 280px;
-}
-
-.search-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.reset-btn {
-  background: #f5f7fa;
-  border-color: #dcdfe6;
-  color: #606266;
-}
-
-.reset-btn:hover {
-  background: #e6e8eb;
-  border-color: #c0c4cc;
-}
-
-.search-bar :deep(.el-input__wrapper) {
-  border-radius: 8px;
-  border: 1px solid #dcdfe6;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
-  transition: all 0.3s ease;
-  background-color: #fff;
-}
-
-.search-bar :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-}
-
-.search-bar :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
-}
-
-.search-icon {
-  color: #d4af37;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.modern-table :deep(.el-table__body-wrapper) {
-  border-radius: 0 0 12px 12px;
-}
-
-.modern-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.modern-table :deep(.el-table__row:hover) {
-  background-color: #f8fafc !important;
-}
-
 /* 树形表格特定样式 */
 .group-tree-table :deep(.el-table__expand-icon) {
   color: #606266 !important;

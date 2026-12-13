@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "opshub-supply-chain-tools/v1",
+  "target": "linux-amd64",
+  "tools": [
+    {
+      "name": "helm",
+      "version": "3.19.5",
+      "url": "https://get.helm.sh/helm-v3.19.5-linux-amd64.tar.gz",
+      "sha256": "a0a5e8c592ed3f376ac110715eff214730c7422f9a44d96cf98117d2b8b0e6c0",
+      "executableSha256": "73f2015c8527caa649e902c0c8c2acca702b21aaad9161b23ea4dc1d24ce3a66"
+    },
+    {
+      "name": "trivy",
+      "version": "0.72.0",
+      "url": "https://github.com/aquasecurity/trivy/releases/download/v0.72.0/trivy_0.72.0_Linux-64bit.tar.gz",
+      "sha256": "bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea",
+      "executableSha256": "0e69edd134a3c338baa1a6806920773615d682b18cbc6a0cba2a3b658ef9b63e"
+    },
+    {
+      "name": "cosign",
+      "version": "3.1.2",
+      "url": "https://github.com/sigstore/cosign/releases/download/v3.1.2/cosign-linux-amd64",
+      "sha256": "f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf",
+      "executableSha256": "f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf"
+    },
+    {
+      "name": "syft",
+      "version": "1.51.1",
+      "url": "https://github.com/anchore/syft/releases/download/v1.51.1/syft_1.51.1_linux_amd64.tar.gz",
+      "sha256": "8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542e3afb9fc3",
+      "executableSha256": "abca2def61de9952fa06d3977bb1e064818facb9badfce502b450d3d6846a91f"
+    },
+    {
+      "name": "kind",
+      "version": "0.33.0",
+      "url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64",
+      "sha256": "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d",
+      "executableSha256": "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+    },
+    {
+      "name": "kubectl",
+      "version": "1.35.8",
+      "url": "https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl",
+      "sha256": "874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf",
+      "executableSha256": "874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf"
+    }
+  ]
+}

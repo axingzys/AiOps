@@ -30,6 +30,12 @@ body {
   font-size: 1rem;
 }
 
+/* 终端工作区由内部列表和 xterm 滚动，离开此路由后恢复常规页面滚动。 */
+html.viewport-workspace,
+html.viewport-workspace body {
+  overflow: hidden;
+}
+
 /* 修复 Element Plus Dialog 打开时页面抖动 */
 body.el-popup-parent--hidden {
   padding-right: 0 !important;

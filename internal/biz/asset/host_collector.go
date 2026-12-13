@@ -26,7 +26,7 @@ type agentHostCollector struct {
 }
 
 func (uc *HostUseCase) effectiveManagementMode(host *Host) string {
-	return NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID)
+	return host.CollectionMode()
 }
 
 func (uc *HostUseCase) effectiveManagementPort(host *Host) int {
@@ -49,7 +49,7 @@ func (uc *HostUseCase) selectCollector(host *Host) HostCollector {
 }
 
 func (uc *HostUseCase) resolveSSHHost(host *Host) (*Host, uint, error) {
-	credentialID := uc.effectiveManagementCredentialID(host)
+	credentialID := host.SSHCredentialID()
 	if credentialID == 0 {
 		return nil, 0, fmt.Errorf("主机未配置 SSH 凭证")
 	}
@@ -58,10 +58,7 @@ func (uc *HostUseCase) resolveSSHHost(host *Host) (*Host, uint, error) {
 	}
 
 	target := *host
-	target.Port = uc.effectiveManagementPort(host)
-	if target.Port == 0 {
-		target.Port = 22
-	}
+	target.Port = NormalizeManagementPort(ManagementModeSSH, host.ManagementPort, host.Port)
 
 	return &target, credentialID, nil
 }
@@ -80,8 +77,11 @@ func (c *sshHostCollector) Test(ctx context.Context, host *Host) error {
 	if err != nil {
 		return fmt.Errorf("获取凭证失败: %w", err)
 	}
+	if normalizeCredentialProtocol(credential.Protocol) != ManagementModeSSH {
+		return fmt.Errorf("当前采集方式需要 SSH 凭据")
+	}
 
-	sshClient, err := c.useCase.createSSHClient(target, credential)
+	sshClient, err := c.useCase.createSSHClientContext(ctx, target, credential)
 	if err != nil {
 		return fmt.Errorf("创建SSH连接失败: %w", err)
 	}
@@ -104,8 +104,11 @@ func (c *sshHostCollector) Collect(ctx context.Context, host *Host) (*collector.
 	if err != nil {
 		return nil, fmt.Errorf("获取凭证失败: %w", err)
 	}
+	if normalizeCredentialProtocol(credential.Protocol) != ManagementModeSSH {
+		return nil, fmt.Errorf("当前采集方式需要 SSH 凭据")
+	}
 
-	sshClient, err := c.useCase.createSSHClient(target, credential)
+	sshClient, err := c.useCase.createSSHClientContext(ctx, target, credential)
 	if err != nil {
 		return nil, fmt.Errorf("创建SSH连接失败: %w", err)
 	}

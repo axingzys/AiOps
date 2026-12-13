@@ -21,22 +21,22 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
 
 // AsciinemaRecorder 终端会话录制器
 type AsciinemaRecorder struct {
-	mu             sync.Mutex
-	file           *os.File
-	startTime      time.Time
-	recordingPath  string
-	lastTime       float64
-	cols           int
-	rows           int
+	mu            sync.Mutex
+	file          *os.File
+	startTime     time.Time
+	recordingPath string
+	lastTime      float64
+	cols          int
+	rows          int
 }
 
 // AsciinemaHeader asciinema 格式头部
@@ -55,19 +55,17 @@ type AsciinemaEvent []interface{}
 // NewAsciinemaRecorder 创建录制器
 func NewAsciinemaRecorder(recordingDir string, cols, rows int) (*AsciinemaRecorder, error) {
 	// 确保录制目录存在
-	if err := os.MkdirAll(recordingDir, 0755); err != nil {
+	if err := os.MkdirAll(recordingDir, 0700); err != nil {
 		return nil, fmt.Errorf("创建录制目录失败: %w", err)
 	}
 
-	// 生成文件名
-	filename := filepath.Join(recordingDir,
-		fmt.Sprintf("%s.cast", time.Now().Format("20060102-150405")))
-
-	file, err := os.Create(filename)
+	// CreateTemp gives concurrent sessions separate files with mode 0600.
+	file, err := os.CreateTemp(recordingDir, time.Now().Format("20060102-150405")+"-*.cast")
 	if err != nil {
 		return nil, fmt.Errorf("创建录制文件失败: %w", err)
 	}
 
+	filename := file.Name()
 	now := float64(time.Now().UnixNano()) / 1e9
 	recorder := &AsciinemaRecorder{
 		file:          file,
@@ -157,7 +155,7 @@ func (r *AsciinemaRecorder) Close() error {
 	defer r.mu.Unlock()
 
 	if r.file != nil {
-		return r.file.Close()
+		return errors.Join(r.file.Sync(), r.file.Close())
 	}
 	return nil
 }

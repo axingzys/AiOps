@@ -133,6 +133,44 @@ func TestSelectAgentBinlogsForArchiveCanIncludeCurrent(t *testing.T) {
 	}
 }
 
+func TestAgentAutoFlushBinaryLogsDecision(t *testing.T) {
+	now := time.Date(2026, 7, 17, 15, 0, 0, 0, time.Local)
+	raw := `{"autoFlushBinaryLogs":{"enabled":true,"lagThresholdSeconds":120,"cooldownSeconds":300,"minActiveBytes":100}}`
+	cfg := normalizeAgentAutoFlushBinaryLogsConfig(parseAgentLogArchiveStreamConfig(raw).AutoFlushBinaryLogs, 300)
+	stream := databaseArchiverStream{
+		ID:               9,
+		RPOTargetSeconds: 300,
+		LastArchiveName:  "binlog.000010",
+		LastEventTime:    "2026-07-17 14:55:00",
+	}
+	current := agentMySQLBinaryLog{Name: "binlog.000011", Size: 1024}
+	if !shouldAgentAutoFlushBinaryLogs(cfg, stream, current, now, time.Time{}) {
+		t.Fatalf("expected auto flush to trigger after lag threshold")
+	}
+	if shouldAgentAutoFlushBinaryLogs(cfg, stream, current, now, now.Add(-time.Minute)) {
+		t.Fatalf("cooldown should suppress auto flush")
+	}
+	current.Size = 10
+	if shouldAgentAutoFlushBinaryLogs(cfg, stream, current, now, time.Time{}) {
+		t.Fatalf("min active bytes should suppress auto flush")
+	}
+	cfg.Enabled = false
+	current.Size = 1024
+	if shouldAgentAutoFlushBinaryLogs(cfg, stream, current, now, time.Time{}) {
+		t.Fatalf("disabled auto flush should not trigger")
+	}
+}
+
+func TestAgentAutoFlushBinaryLogsDefaultsToRPO(t *testing.T) {
+	cfg := normalizeAgentAutoFlushBinaryLogsConfig(agentAutoFlushBinaryLogsConfig{Enabled: true}, 90)
+	if cfg.LagThresholdSeconds != 90 {
+		t.Fatalf("expected RPO threshold, got %d", cfg.LagThresholdSeconds)
+	}
+	if cfg.CooldownSeconds != defaultDatabaseArchiverFlushCooldown {
+		t.Fatalf("unexpected cooldown: %d", cfg.CooldownSeconds)
+	}
+}
+
 func TestParseAgentMySQLBinlogEventTime(t *testing.T) {
 	value := parseAgentMySQLBinlogEventTime("#260429  1:23:45 server id 1  end_log_pos 123 CRC32")
 	if value == nil {

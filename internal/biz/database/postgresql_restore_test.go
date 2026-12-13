@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidatePostgreSQLLSNWALCoverageDetectsMissingSegment(t *testing.T) {
@@ -77,6 +78,131 @@ func TestBuildBarmanRestoreScriptIsConstrained(t *testing.T) {
 	}
 }
 
+func TestBuildBarmanRestoreScriptUsesRecoverCommand(t *testing.T) {
+	script, err := buildBarmanRestoreScript(barmanRestoreScriptInput{
+		RestoreJobID:     12,
+		RestorePlanID:    7,
+		RunnerHostID:     3,
+		WorkRoot:         "/var/lib/opshub/database-runner",
+		BarmanServerName: "pg-main",
+		BackupID:         "20260429T010203",
+		TargetType:       "time",
+		TargetValue:      "2026-04-29 10:00:00",
+		TargetTimelineID: "1",
+		TargetAction:     "pause",
+		GetWAL:           true,
+	})
+	if err != nil {
+		t.Fatalf("build script: %v", err)
+	}
+	if !strings.Contains(script, `set -- recover "$SERVER" "$BACKUP_ID" "$DEST_DIR"`) {
+		t.Fatalf("Barman 2.x restore command must use recover:\n%s", script)
+	}
+	if strings.Contains(script, `set -- restore "$SERVER" "$BACKUP_ID" "$DEST_DIR"`) {
+		t.Fatalf("Barman 2.x does not support restore subcommand:\n%s", script)
+	}
+}
+
+func TestPostgreSQLBarmanRestoreTargetValueUsesUTCOffset(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.FixedZone("CST", 8*60*60)
+	defer func() { time.Local = oldLocal }()
+
+	value, err := postgreSQLBarmanRestoreTargetValue("time", "2026-04-29 10:00:00")
+	if err != nil {
+		t.Fatalf("target value: %v", err)
+	}
+	if value != "2026-04-29 02:00:00+00:00" {
+		t.Fatalf("target value=%q, want UTC value with offset", value)
+	}
+
+	value, err = postgreSQLBarmanRestoreTargetValue("lsn", "0/3000000")
+	if err != nil {
+		t.Fatalf("lsn target value: %v", err)
+	}
+	if value != "0/3000000" {
+		t.Fatalf("lsn target value=%q", value)
+	}
+}
+
+func TestPostgreSQLRestoreTargetValuePreservesFractionalSeconds(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.FixedZone("CST", 8*60*60)
+	defer func() { time.Local = oldLocal }()
+
+	target, err := normalizePostgreSQLRestoreTarget("time", "2026-04-29 10:00:00.250", "")
+	if err != nil {
+		t.Fatalf("normalize target: %v", err)
+	}
+	if target.Value != "2026-04-29 10:00:00.25" {
+		t.Fatalf("target value=%q, want fractional seconds preserved", target.Value)
+	}
+
+	value, err := postgreSQLBarmanRestoreTargetValue("time", "2026-04-29 10:00:00.250")
+	if err != nil {
+		t.Fatalf("barman target value: %v", err)
+	}
+	if value != "2026-04-29 02:00:00.25+00:00" {
+		t.Fatalf("barman target value=%q, want fractional UTC value with offset", value)
+	}
+}
+
+func TestBuildBarmanRestoreScriptUsesBarmanTargetValue(t *testing.T) {
+	script, err := buildBarmanRestoreScript(barmanRestoreScriptInput{
+		RestoreJobID:      12,
+		RestorePlanID:     7,
+		RunnerHostID:      3,
+		WorkRoot:          "/var/lib/opshub/database-runner",
+		BarmanServerName:  "pg-main",
+		BackupID:          "20260429T010203",
+		TargetType:        "time",
+		TargetValue:       "2026-04-29 10:00:00",
+		BarmanTargetValue: "2026-04-29 02:00:00+00:00",
+	})
+	if err != nil {
+		t.Fatalf("build script: %v", err)
+	}
+	if !strings.Contains(script, `BARMAN_TARGET_VALUE='2026-04-29 02:00:00+00:00'`) {
+		t.Fatalf("script should carry barman target value with timezone:\n%s", script)
+	}
+	if !strings.Contains(script, `--target-time "$BARMAN_TARGET_VALUE"`) {
+		t.Fatalf("script should pass BARMAN_TARGET_VALUE to barman:\n%s", script)
+	}
+	if !strings.Contains(script, `printf 'OPSHUB_TARGET_VALUE=%s\n' "$TARGET_VALUE"`) {
+		t.Fatalf("script should keep the original target value in runner metadata:\n%s", script)
+	}
+}
+
+func TestBuildBarmanRestoreScriptLetsBarmanCreateDestination(t *testing.T) {
+	script, err := buildBarmanRestoreScript(barmanRestoreScriptInput{
+		RestoreJobID:     12,
+		RestorePlanID:    7,
+		RunnerHostID:     3,
+		WorkRoot:         "/var/lib/opshub/database-runner",
+		BarmanServerName: "pg-main",
+		BackupID:         "20260429T010203",
+		TargetType:       "time",
+		TargetValue:      "2026-04-29 10:00:00",
+	})
+	if err != nil {
+		t.Fatalf("build script: %v", err)
+	}
+	if strings.Contains(script, `mkdir -p "$DEST_DIR"`) {
+		t.Fatalf("barman recover must create the destination directory itself:\n%s", script)
+	}
+	if !strings.Contains(script, `DEST_PARENT="$(dirname "$DEST_DIR")"`) || !strings.Contains(script, `mkdir -p "$DEST_PARENT"`) {
+		t.Fatalf("script should create only the destination parent directory:\n%s", script)
+	}
+	if !strings.Contains(script, `chown barman:barman "$DEST_PARENT"`) {
+		t.Fatalf("script should allow the barman user to create the destination directory:\n%s", script)
+	}
+	if !strings.Contains(script, `RESTORE_ROOT="$(dirname "$WORK_DIR")"`) ||
+		!strings.Contains(script, `chgrp barman "$WORK_ROOT" "$RESTORE_ROOT" "$DEST_PARENT"`) ||
+		!strings.Contains(script, `chmod g+x "$WORK_ROOT" "$RESTORE_ROOT"`) {
+		t.Fatalf("script should allow the barman user to traverse the restore path:\n%s", script)
+	}
+}
+
 func TestBuildBarmanRestoreScriptCanStartIsolatedPostgreSQLAndValidate(t *testing.T) {
 	expectedRows := 1
 	expectedScalar := "1"
@@ -108,7 +234,13 @@ func TestBuildBarmanRestoreScriptCanStartIsolatedPostgreSQLAndValidate(t *testin
 	for _, want := range []string{
 		`START_INSTANCE=1`,
 		`"$DOCKER_BIN" run -d --name "$CONTAINER_NAME"`,
-		`-p "127.0.0.1:$LISTEN_PORT:5432"`,
+		`-p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT"`,
+		`-v "$DEST_DIR:$RESTORE_DATADIR_MOUNT"`,
+		`step "stage_barman_wal" "running"`,
+		`run_barman list-files "$SERVER" "$BACKUP_ID" --target wal`,
+		`Current WAL segment:`,
+		`run_barman get-wal -P "$SERVER" "$wal_name" > "$WAL_STAGE/$wal_name"`,
+		`restore_command = 'cp ''/var/lib/postgresql/data/barman_wal/%f'' ''%p'''`,
 		`run_pg_validation 1 'SELECT 1' '1' '1' '0' '' '1' '1'`,
 		`OPSHUB_VALIDATION_STATUS=passed`,
 	} {
@@ -296,7 +428,8 @@ func TestBuildPgBaseBackupRestoreScriptStartsPITRContainerAndValidates(t *testin
 		`recovery_target_lsn = '%s'`,
 		`recovery_target_timeline = '%s'`,
 		`"$DOCKER_BIN" run -d --name "$CONTAINER_NAME"`,
-		`-p "127.0.0.1:$LISTEN_PORT:5432"`,
+		`-p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT"`,
+		`-v "$PGDATA_DIR:$RESTORE_DATADIR_MOUNT"`,
 		`pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '$TARGET_VALUE') >= 0`,
 		`run_pg_validation 1 'SELECT 1' '1' '1' '0' '' '1' '1'`,
 	} {

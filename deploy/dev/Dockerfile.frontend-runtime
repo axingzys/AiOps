@@ -1,0 +1,15 @@
+ARG SEED_IMAGE
+FROM ${SEED_IMAGE} AS seed
+USER root
+RUN rm -rf /usr/share/nginx/html && mkdir -p /usr/share/nginx/html && \
+    rm -f /etc/nginx/conf.d/default.conf && \
+    printf 'frontend-v1\n' > /etc/opshub-runtime-kind
+
+FROM scratch
+COPY --from=seed / /
+LABEL org.opshub.runtime.kind=frontend-v1
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /
+ENTRYPOINT ["/docker-entrypoint.sh"]
+STOPSIGNAL SIGQUIT
+CMD ["nginx", "-g", "daemon off;"]

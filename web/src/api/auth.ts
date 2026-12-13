@@ -21,6 +21,7 @@ export interface LoginResponse {
   requireMfa?: boolean
   mfaToken?: string
   requireSetup?: boolean
+  mfaSetupToken?: string
 }
 
 // 登录

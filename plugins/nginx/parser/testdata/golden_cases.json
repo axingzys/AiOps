@@ -1,0 +1,207 @@
+[
+  {
+    "name": "combined_empty_request_bad_request",
+    "format": "combined",
+    "line": "80.82.77.33 - - [18/May/2026:11:55:49 +0800] \"\" 400 0 \"-\" \"-\" \"-\"",
+    "want": {
+      "remoteAddr": "80.82.77.33",
+      "status": 400,
+      "bodyBytesSent": 0,
+      "method": "",
+      "uri": ""
+    }
+  },
+  {
+    "name": "combined_dash_and_upstream_multi_value",
+    "format": "combined",
+    "line": "127.0.0.1 - - [18/May/2026:12:00:00 +0800] \"GET /api/users HTTP/1.1\" 200 - \"-\" \"curl/8.0\" - 0.012, 0.034 example.com",
+    "want": {
+      "remoteAddr": "127.0.0.1",
+      "status": 200,
+      "bodyBytesSent": 0,
+      "method": "GET",
+      "uri": "/api/users",
+      "httpUserAgent": "curl/8.0",
+      "requestTime": 0,
+      "upstreamTime": 0.034,
+      "host": "example.com"
+    }
+  },
+  {
+    "name": "combined_escaped_quoted_fields",
+    "format": "combined",
+    "line": "127.0.0.1 - - [18/May/2026:12:00:00 +0800] \"GET / HTTP/1.1\" 200 123 \"https://example.com/a\\x22b\" \"Mozilla/5.0 \\\"Test\\\"\" 0.012 - example.com",
+    "want": {
+      "remoteAddr": "127.0.0.1",
+      "status": 200,
+      "bodyBytesSent": 123,
+      "method": "GET",
+      "uri": "/",
+      "httpReferer": "https://example.com/a\"b",
+      "httpUserAgent": "Mozilla/5.0 \"Test\"",
+      "requestTime": 0.012,
+      "upstreamTime": 0,
+      "host": "example.com"
+    }
+  },
+  {
+    "name": "combined_ipv6_remote_addr",
+    "format": "combined",
+    "line": "2001:db8::1 - - [18/May/2026:12:01:00 +0800] \"GET /docs HTTP/1.1\" 200 321 \"-\" \"Mozilla/5.0\"",
+    "want": {
+      "remoteAddr": "2001:db8::1",
+      "status": 200,
+      "bodyBytesSent": 321,
+      "method": "GET",
+      "uri": "/docs",
+      "httpUserAgent": "Mozilla/5.0"
+    }
+  },
+  {
+    "name": "combined_remote_addr_with_port",
+    "format": "combined",
+    "line": "1.2.3.4:56789 - - [18/May/2026:12:02:00 +0800] \"GET / HTTP/1.1\" 200 123 \"-\" \"Mozilla/5.0\"",
+    "want": {
+      "remoteAddr": "1.2.3.4:56789",
+      "status": 200,
+      "bodyBytesSent": 123,
+      "method": "GET",
+      "uri": "/",
+      "httpUserAgent": "Mozilla/5.0"
+    }
+  },
+  {
+    "name": "combined_http2_preface_bad_request",
+    "format": "combined",
+    "line": "10.0.0.1 - - [18/May/2026:12:03:00 +0800] \"PRI * HTTP/2.0\" 400 0 \"-\" \"-\"",
+    "want": {
+      "remoteAddr": "10.0.0.1",
+      "status": 400,
+      "bodyBytesSent": 0,
+      "method": "PRI",
+      "uri": "*"
+    }
+  },
+  {
+    "name": "combined_connect_tunnel_probe",
+    "format": "combined",
+    "line": "10.0.0.2 - - [18/May/2026:12:04:00 +0800] \"CONNECT example.com:443 HTTP/1.1\" 400 0 \"-\" \"curl/8.0\"",
+    "want": {
+      "remoteAddr": "10.0.0.2",
+      "status": 400,
+      "bodyBytesSent": 0,
+      "method": "CONNECT",
+      "uri": "example.com:443",
+      "httpUserAgent": "curl/8.0"
+    }
+  },
+  {
+    "name": "combined_absolute_uri_proxy_scan",
+    "format": "combined",
+    "line": "10.0.0.3 - - [18/May/2026:12:05:00 +0800] \"GET http://example.com/.env HTTP/1.1\" 404 12 \"-\" \"scanner\"",
+    "want": {
+      "remoteAddr": "10.0.0.3",
+      "status": 404,
+      "bodyBytesSent": 12,
+      "method": "GET",
+      "uri": "http://example.com/.env",
+      "httpUserAgent": "scanner"
+    }
+  },
+  {
+    "name": "combined_upstream_colon_multi_value",
+    "format": "combined",
+    "line": "127.0.0.1 - - [18/May/2026:12:06:00 +0800] \"GET /api/orders HTTP/1.1\" 502 64 \"-\" \"curl/8.0\" 0.100 0.010 : 0.030 example.com",
+    "want": {
+      "remoteAddr": "127.0.0.1",
+      "status": 502,
+      "bodyBytesSent": 64,
+      "method": "GET",
+      "uri": "/api/orders",
+      "httpUserAgent": "curl/8.0",
+      "requestTime": 0.1,
+      "upstreamTime": 0.03,
+      "host": "example.com"
+    }
+  },
+  {
+    "name": "json_string_numbers",
+    "format": "json",
+    "line": "{\"time_local\":\"18/May/2026:12:00:00 +0800\",\"remote_addr\":\"127.0.0.1\",\"request\":\"GET / HTTP/1.1\",\"status\":\"200\",\"body_bytes_sent\":\"123\",\"request_time\":\"0.123\",\"upstream_response_time\":\"0.012,0.034\",\"http_user_agent\":\"Mozilla/5.0\"}",
+    "want": {
+      "remoteAddr": "127.0.0.1",
+      "status": 200,
+      "bodyBytesSent": 123,
+      "method": "GET",
+      "uri": "/",
+      "httpUserAgent": "Mozilla/5.0",
+      "requestTime": 0.123,
+      "upstreamTime": 0.034
+    }
+  },
+  {
+    "name": "json_escape_json_recommended_format",
+    "format": "json",
+    "line": "{\"time\":\"2026-05-18T12:10:00+08:00\",\"remote_addr\":\"10.0.0.5\",\"http_x_forwarded_for\":\"203.0.113.10, 10.0.0.5\",\"http_cf_connecting_ip\":\"203.0.113.10\",\"host\":\"app.example.com\",\"request\":\"GET /docs?q=nginx%20parser HTTP/1.1\",\"status\":200,\"body_bytes_sent\":321,\"request_time\":0.045,\"upstream_response_time\":\"0.010 : 0.020\",\"http_referer\":\"https://example.com/start\",\"http_user_agent\":\"Mozilla/5.0\",\"http_cookie\":\"sid=sess-abc; theme=dark\"}",
+    "want": {
+      "remoteAddr": "10.0.0.5",
+      "status": 200,
+      "bodyBytesSent": 321,
+      "method": "GET",
+      "uri": "/docs?q=nginx%20parser",
+      "httpReferer": "https://example.com/start",
+      "httpUserAgent": "Mozilla/5.0",
+      "requestTime": 0.045,
+      "upstreamTime": 0.02,
+      "host": "app.example.com",
+      "xForwardedFor": "203.0.113.10, 10.0.0.5",
+      "cfConnectingIp": "203.0.113.10",
+      "visitorKeyValue": "sess-abc"
+    }
+  },
+  {
+    "name": "json_method_uri_without_request",
+    "format": "json",
+    "line": "{\"time\":\"2026-05-18T12:11:00+08:00\",\"client_ip\":\"198.51.100.8\",\"method\":\"POST\",\"uri\":\"/api/orders\",\"server_protocol\":\"HTTP/2.0\",\"status_code\":201,\"bytes_sent\":\"-\",\"request_time\":\"-\",\"upstream_time\":\"-\",\"user_agent\":\"curl/8.0\",\"x_real_ip\":\"198.51.100.8\",\"cookie_visitor_id\":\"visitor-42\"}",
+    "want": {
+      "remoteAddr": "198.51.100.8",
+      "status": 201,
+      "bodyBytesSent": 0,
+      "method": "POST",
+      "uri": "/api/orders",
+      "httpUserAgent": "curl/8.0",
+      "requestTime": 0,
+      "upstreamTime": 0,
+      "visitorKeyValue": "visitor-42"
+    }
+  },
+  {
+    "name": "custom_empty_request_bad_request",
+    "format": "custom",
+    "formatText": "log_format main '$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\"';",
+    "line": "80.82.77.33 - - [18/May/2026:11:55:49 +0800] \"\" 400 0 \"-\" \"-\"",
+    "want": {
+      "remoteAddr": "80.82.77.33",
+      "status": 400,
+      "bodyBytesSent": 0,
+      "method": "",
+      "uri": ""
+    }
+  },
+  {
+    "name": "json_aliyun_ingress_like_fields",
+    "format": "json",
+    "line": "{\"time\":\"2026-05-18T12:12:00+08:00\",\"remote_addr\":\"100.64.0.10\",\"host\":\"shop.example.com\",\"request_method\":\"GET\",\"request_uri\":\"/checkout?token=abc\",\"server_protocol\":\"HTTP/2.0\",\"status\":\"499\",\"body_bytes_sent\":\"-\",\"request_time\":\"0.080\",\"upstream_response_time\":\"0.020, 0.050\",\"http_user_agent\":\"AliyunSLBHealthCheck\",\"ingress\":\"shop-ingress\",\"service\":\"shop-web\",\"pod\":\"nginx-ingress-controller-abc\"}",
+    "want": {
+      "remoteAddr": "100.64.0.10",
+      "status": 499,
+      "bodyBytesSent": 0,
+      "method": "GET",
+      "uri": "/checkout?token=abc",
+      "httpUserAgent": "AliyunSLBHealthCheck",
+      "requestTime": 0.08,
+      "upstreamTime": 0.05,
+      "host": "shop.example.com"
+    }
+  }
+]

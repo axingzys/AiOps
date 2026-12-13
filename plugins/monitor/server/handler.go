@@ -63,21 +63,7 @@ func NewHandler(db *gorm.DB) *Handler {
 // @Success 200 {array} model.DomainMonitor
 // @Router /monitor/domains [get]
 func (h *Handler) ListDomains(c *gin.Context) {
-	monitors, err := h.repo.GetAll()
-	if err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "获取域名列表失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    monitors,
-	})
+	h.legacyAvailabilityList(c)
 }
 
 // GetDomain 获取域名监控详情
@@ -89,29 +75,7 @@ func (h *Handler) ListDomains(c *gin.Context) {
 // @Success 200 {object} model.DomainMonitor
 // @Router /monitor/domains/{id} [get]
 func (h *Handler) GetDomain(c *gin.Context) {
-	var id uint
-	if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "无效的ID",
-		})
-		return
-	}
-
-	monitor, err := h.repo.GetByID(id)
-	if err != nil {
-		c.JSON(404, gin.H{
-			"code":    404,
-			"message": "域名监控不存在",
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    monitor,
-	})
+	h.legacyAvailabilityGet(c)
 }
 
 // CreateDomain 创建域名监控
@@ -123,72 +87,7 @@ func (h *Handler) GetDomain(c *gin.Context) {
 // @Success 200 {object} model.DomainMonitor
 // @Router /monitor/domains [post]
 func (h *Handler) CreateDomain(c *gin.Context) {
-	var req model.DomainMonitor
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "请求参数错误",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	// 检查域名是否已存在
-	existing, err := h.repo.GetByDomain(req.Domain)
-	if err == nil && existing != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "该域名已在监控中",
-		})
-		return
-	}
-
-	// 设置初始状态
-	req.Status = "unknown"
-	req.ResponseTime = 0
-	now := time.Now()
-	req.LastCheck = &now
-
-	// 创建监控记录
-	if err := h.repo.Create(&req); err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "创建域名监控失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	// 创建成功后立即执行一次域名检查
-	result, err := h.performCheck(&req)
-	if err != nil {
-		// 即使检查失败，记录也已创建，只是保持unknown状态
-		// 可以选择记录日志或直接忽略
-	} else {
-		// 保存检查历史
-		h.saveCheckHistory(&req, result)
-
-		// 更新检查结果
-		req.Status = result.Status
-		req.ResponseTime = result.ResponseTime
-		req.SSLValid = result.SSLValid
-		req.SSLExpiry = result.SSLExpiry
-		checkTime := time.Now()
-		req.LastCheck = &checkTime
-
-		// 计算下次检查时间
-		nextCheck := checkTime.Add(time.Duration(req.CheckInterval) * time.Second)
-		req.NextCheck = &nextCheck
-
-		// 保存更新后的状态
-		h.repo.Update(&req)
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "创建成功",
-		"data":    req,
-	})
+	h.legacyAvailabilityCreate(c)
 }
 
 // UpdateDomain 更新域名监控
@@ -201,70 +100,7 @@ func (h *Handler) CreateDomain(c *gin.Context) {
 // @Success 200 {object} model.DomainMonitor
 // @Router /monitor/domains/{id} [put]
 func (h *Handler) UpdateDomain(c *gin.Context) {
-	var id uint
-	if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "无效的ID",
-		})
-		return
-	}
-
-	// 获取现有记录
-	monitor, err := h.repo.GetByID(id)
-	if err != nil {
-		c.JSON(404, gin.H{
-			"code":    404,
-			"message": "域名监控不存在",
-		})
-		return
-	}
-
-	var req model.DomainMonitor
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "请求参数错误",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	// 更新字段
-	monitor.CheckInterval = req.CheckInterval
-	monitor.EnableSSL = req.EnableSSL
-	monitor.EnableAlert = req.EnableAlert
-	monitor.ResponseThreshold = req.ResponseThreshold
-	monitor.SSLExpiryDays = req.SSLExpiryDays
-
-	// 如果域名改变，检查新域名是否已存在
-	if req.Domain != monitor.Domain {
-		existing, err := h.repo.GetByDomain(req.Domain)
-		if err == nil && existing != nil && existing.ID != id {
-			c.JSON(400, gin.H{
-				"code":    400,
-				"message": "该域名已在监控中",
-			})
-			return
-		}
-		monitor.Domain = req.Domain
-	}
-
-	// 保存更新
-	if err := h.repo.Update(monitor); err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "更新域名监控失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "更新成功",
-		"data":    monitor,
-	})
+	h.legacyAvailabilityUpdate(c)
 }
 
 // DeleteDomain 删除域名监控
@@ -276,28 +112,7 @@ func (h *Handler) UpdateDomain(c *gin.Context) {
 // @Success 200 {string} string "success"
 // @Router /monitor/domains/{id} [delete]
 func (h *Handler) DeleteDomain(c *gin.Context) {
-	var id uint
-	if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "无效的ID",
-		})
-		return
-	}
-
-	if err := h.repo.Delete(id); err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "删除域名监控失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "删除成功",
-	})
+	h.legacyAvailabilityDelete(c)
 }
 
 // CheckDomain 立即检查域名
@@ -309,68 +124,7 @@ func (h *Handler) DeleteDomain(c *gin.Context) {
 // @Success 200 {object} model.DomainMonitor
 // @Router /monitor/domains/{id}/check [post]
 func (h *Handler) CheckDomain(c *gin.Context) {
-	var id uint
-	if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "无效的ID",
-		})
-		return
-	}
-
-	// 获取监控记录
-	monitor, err := h.repo.GetByID(id)
-	if err != nil {
-		c.JSON(404, gin.H{
-			"code":    404,
-			"message": "域名监控不存在",
-		})
-		return
-	}
-
-	// 执行域名检查
-	result, err := h.performCheck(monitor)
-	if err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "域名检查失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	// 保存检查历史
-	h.saveCheckHistory(monitor, result)
-
-	// 更新监控记录
-	monitor.Status = result.Status
-	monitor.ResponseTime = result.ResponseTime
-	monitor.SSLValid = result.SSLValid
-	monitor.SSLExpiry = result.SSLExpiry
-	now := time.Now()
-	monitor.LastCheck = &now
-
-	// 计算下次检查时间
-	nextCheck := now.Add(time.Duration(monitor.CheckInterval) * time.Second)
-	monitor.NextCheck = &nextCheck
-
-	if err := h.repo.Update(monitor); err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "更新域名监控失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	// 检查并发送告警
-	go h.checkAndSendAlert(monitor, result)
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "检查完成",
-		"data":    monitor,
-	})
+	h.legacyAvailabilityCheck(c)
 }
 
 // GetStats 获取统计数据
@@ -381,21 +135,7 @@ func (h *Handler) CheckDomain(c *gin.Context) {
 // @Success 200 {object} map[string]int64
 // @Router /monitor/domains/stats [get]
 func (h *Handler) GetStats(c *gin.Context) {
-	stats, err := h.repo.GetStats()
-	if err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "获取统计数据失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    stats,
-	})
+	h.legacyAvailabilityStats(c)
 }
 
 // CheckResult 检查结果
@@ -743,62 +483,7 @@ func (h *Handler) cleanupOldHistory(domainID uint) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/monitor/domains/{id}/history [get]
 func (h *Handler) GetCheckHistory(c *gin.Context) {
-	var id uint
-	if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil {
-		c.JSON(400, gin.H{
-			"code":    400,
-			"message": "无效的ID",
-		})
-		return
-	}
-
-	// 获取分页参数
-	page := 1
-	pageSize := 20
-	if p, err := fmt.Sscanf(c.DefaultQuery("page", "1"), "%d", &page); err != nil || p == 0 {
-		page = 1
-	}
-	if ps, err := fmt.Sscanf(c.DefaultQuery("pageSize", "20"), "%d", &pageSize); err != nil || ps == 0 {
-		pageSize = 20
-	}
-
-	// 限制每页最大数量
-	if pageSize > 100 {
-		pageSize = 100
-	}
-
-	// 查询检查历史
-	var histories []model.DomainCheckHistory
-	var total int64
-
-	// 统计总数
-	h.db.Model(&model.DomainCheckHistory{}).Where("domain_id = ?", id).Count(&total)
-
-	// 分页查询
-	offset := (page - 1) * pageSize
-	if err := h.db.Where("domain_id = ?", id).
-		Order("checked_at DESC").
-		Offset(offset).
-		Limit(pageSize).
-		Find(&histories).Error; err != nil {
-		c.JSON(500, gin.H{
-			"code":    500,
-			"message": "获取检查历史失败",
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	c.JSON(200, gin.H{
-		"code":    0,
-		"message": "success",
-		"data": gin.H{
-			"list":     histories,
-			"total":    total,
-			"page":     page,
-			"pageSize": pageSize,
-		},
-	})
+	h.legacyAvailabilityHistory(c)
 }
 
 // UploadCertificate 上传证书文件
@@ -973,20 +658,23 @@ func (h *Handler) ValidateCertificate(c *gin.Context) {
 
 // 辅助函数：读取上传的文件
 func readUploadedFile(fileHeader *multipart.FileHeader) (string, error) {
+	const maxCertUploadBytes = 10 * 1024 * 1024
+	if fileHeader.Size > maxCertUploadBytes {
+		return "", errors.New("文件大小超过 10MB")
+	}
+
 	file, err := fileHeader.Open()
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 
-	// 限制文件大小为 10MB
-	if fileHeader.Size > 10*1024*1024 {
-		return "", errors.New("文件大小超过 10MB")
-	}
-
-	content, err := io.ReadAll(file)
+	content, err := io.ReadAll(io.LimitReader(file, maxCertUploadBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(content) > maxCertUploadBytes {
+		return "", errors.New("文件大小超过 10MB")
 	}
 
 	return string(content), nil
@@ -1034,7 +722,8 @@ func parseCertificateInfo(certPEM string) (map[string]interface{}, error) {
 	}
 
 	daysRemaining := int(cert.NotAfter.Sub(time.Now()).Hours() / 24)
-	fingerprint := hex.EncodeToString(sha256.New().Sum(block.Bytes))
+	sum := sha256.Sum256(block.Bytes)
+	fingerprint := hex.EncodeToString(sum[:])
 
 	return map[string]interface{}{
 		"Subject":       cert.Subject.String(),

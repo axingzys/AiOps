@@ -12,8 +12,9 @@ func (uc *UseCase) ValidateWriteQuery(ctx context.Context, instanceID uint, req 
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 
-	item, err := uc.instanceRepo.GetByID(ctx, instanceID)
+	item, err := uc.getQueryTargetInstance(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
@@ -21,7 +22,7 @@ func (uc *UseCase) ValidateWriteQuery(ctx context.Context, instanceID uint, req 
 		return nil, fmt.Errorf("数据库实例已禁用")
 	}
 
-	policy, err := uc.resolveWritePolicy(ctx)
+	policy, err := uc.GetWritePolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -31,6 +32,7 @@ func (uc *UseCase) ValidateWriteQuery(ctx context.Context, instanceID uint, req 
 
 	return &DatabaseWriteValidateVO{
 		InstanceID:        item.ID,
+		DatabaseName:      item.ConnectionDatabase,
 		InstanceName:      item.Name,
 		DBType:            item.DBType,
 		DBTypeText:        DBTypeText(item.DBType),
@@ -46,7 +48,7 @@ func (uc *UseCase) ValidateWriteQuery(ctx context.Context, instanceID uint, req 
 	}, nil
 }
 
-func (uc *UseCase) resolveWritePolicy(ctx context.Context) (*DatabaseWritePolicy, error) {
+func (uc *UseCase) GetWritePolicy(ctx context.Context) (*DatabaseWritePolicy, error) {
 	policy := defaultDatabaseWritePolicy()
 	if uc.writePolicyResolver == nil {
 		return policy, nil

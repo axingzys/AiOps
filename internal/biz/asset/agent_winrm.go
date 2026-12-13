@@ -11,41 +11,15 @@ import (
 	"gorm.io/gorm"
 )
 
-func (uc *AgentUseCase) deployWindowsOne(ctx context.Context, host *Host, operatorID uint, baseURL string) (*AgentJobVO, error) {
-	mode := NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID)
-	if mode != ManagementModeAgent {
-		return nil, fmt.Errorf("Windows 主机需先切换为 Agent 管理方式")
-	}
-
-	now := time.Now()
-	job := &AssetAgentJob{
-		HostID:     host.ID,
-		JobType:    AgentJobTypeDeploy,
-		Status:     AgentJobStatusRunning,
-		Progress:   5,
-		Stage:      "building",
-		Message:    "准备生成安装脚本",
-		OperatorID: operatorID,
-		StartedAt:  &now,
-	}
-	if err := uc.jobRepo.Create(ctx, job); err != nil {
-		return nil, fmt.Errorf("创建部署任务失败: %w", err)
-	}
-
-	agentModel, created, err := uc.getOrCreateAgentModel(ctx, host)
+func (uc *AgentUseCase) deployWindowsOne(ctx context.Context, host *Host, job *AssetAgentJob, agentModel *AssetAgent, baseURL, healthURL string) (*AgentJobVO, error) {
+	targetHost, credential, err := uc.resolveWindowsDeployTarget(ctx, host)
 	if err != nil {
-		_ = uc.markJobFailed(ctx, job, "building", "初始化 Agent 记录失败", err)
-		return toAgentJobVO(job), err
+		return uc.failAgentDeployPreparation(ctx, job, agentModel, "校验 WinRM 信息失败", fmt.Errorf("主机 %s 的 WinRM 配置无法使用：%w", agentListHostIP(host), err))
 	}
-	agentModel.Status = AgentStatusDeploying
-	agentModel.InstallProgress = 5
-	agentModel.InstallStage = "building"
-	agentModel.LastError = ""
-	agentModel.DeployedBy = operatorID
-	agentModel.DeployedAt = &now
-	if err := uc.saveAgentModel(ctx, agentModel, created); err != nil {
-		_ = uc.markJobFailed(ctx, job, "building", "保存 Agent 记录失败", err)
-		return toAgentJobVO(job), err
+	if healthURL != "" {
+		if err := uc.checkWinRMAgentCallback(ctx, targetHost, credential, healthURL); err != nil {
+			return uc.failAgentDeployPreparation(ctx, job, agentModel, "", err)
+		}
 	}
 
 	bootstrap, err := uc.GenerateBootstrap(ctx, host.ID, baseURL)
@@ -53,15 +27,7 @@ func (uc *AgentUseCase) deployWindowsOne(ctx context.Context, host *Host, operat
 		_ = uc.markJobFailed(ctx, job, "building", "生成安装命令失败", err)
 		agentModel.Status = AgentStatusError
 		agentModel.LastError = err.Error()
-		_ = uc.agentRepo.Update(ctx, agentModel)
-		return toAgentJobVO(job), err
-	}
-
-	targetHost, credential, err := uc.resolveWindowsDeployTarget(ctx, host)
-	if err != nil {
-		_ = uc.markJobFailed(ctx, job, "building", "校验 WinRM 信息失败", err)
-		agentModel.Status = AgentStatusError
-		agentModel.LastError = err.Error()
+		agentModel.InstallStage = "building"
 		_ = uc.agentRepo.Update(ctx, agentModel)
 		return toAgentJobVO(job), err
 	}
@@ -78,7 +44,10 @@ func (uc *AgentUseCase) deployWindowsOne(ctx context.Context, host *Host, operat
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	stdout, stderr, exitCode, err := uc.runWinRMPS(cmdCtx, targetHost, credential, bootstrap.InstallCommand)
+	// WinRM already runs PowerShell. Execute the script in this session instead
+	// of spawning the interactive bootstrap command's second powershell.exe.
+	installScript := "Invoke-RestMethod -UseBasicParsing -Uri " + powerShellSingleQuote(bootstrap.InstallScriptURL) + " | Invoke-Expression"
+	stdout, stderr, exitCode, err := uc.runWinRMPS(cmdCtx, targetHost, credential, installScript)
 	if err != nil {
 		runErr := formatWinRMExecutionError(err, stdout, stderr, exitCode)
 		_ = uc.markJobFailed(ctx, job, "configuring", "远程安装脚本执行失败", runErr)
@@ -98,7 +67,7 @@ func (uc *AgentUseCase) deployWindowsOne(ctx context.Context, host *Host, operat
 		return toAgentJobVO(job), runErr
 	}
 
-	refreshedAgent, activated := uc.waitForAgentActivity(ctx, host.ID, now, 12*time.Second)
+	refreshedAgent, activated := uc.waitForAgentActivity(ctx, host.ID, *job.StartedAt, 12*time.Second)
 	if activated {
 		agentModel = refreshedAgent
 		agentModel.Status = AgentStatusRunning
@@ -402,10 +371,7 @@ func (uc *AgentUseCase) resolveWindowsDeployTarget(ctx context.Context, host *Ho
 		return nil, nil, fmt.Errorf("当前主机不是 Windows")
 	}
 
-	credentialID := host.ManagementCredentialID
-	if credentialID == 0 {
-		credentialID = host.CredentialID
-	}
+	port, credentialID := host.WinRMSettings()
 	if credentialID == 0 {
 		return nil, nil, fmt.Errorf("主机未配置 WinRM 凭证")
 	}
@@ -419,8 +385,8 @@ func (uc *AgentUseCase) resolveWindowsDeployTarget(ctx context.Context, host *Ho
 	}
 
 	target := *host
-	target.ManagementPort = host.ManagementPort
-	if target.ManagementPort <= 0 || target.ManagementPort == host.AgentPort || target.ManagementPort == uc.agentCfg.GetDefaultListenPort() {
+	target.ManagementPort = port
+	if host.WinRMPort == nil && port == uc.agentCfg.GetDefaultListenPort() {
 		target.ManagementPort = windowsWinRMPort
 	}
 
@@ -449,6 +415,8 @@ func (uc *AgentUseCase) createWinRMClient(host *Host, credential *Credential, au
 	endpoint := winrm.NewEndpoint(host.IP, port, useHTTPS, true, nil, nil, nil, 30*time.Second)
 
 	params := *winrm.DefaultParameters
+	// Encrypted NTLM shares one connection between stdin and output polling.
+	params.Timeout = "PT2S"
 	switch authMode {
 	case winRMAuthBasic:
 		params.TransportDecorator = func() winrm.Transporter {
@@ -468,7 +436,19 @@ func (uc *AgentUseCase) createWinRMClient(host *Host, credential *Credential, au
 }
 
 func (uc *AgentUseCase) runWinRMPS(ctx context.Context, host *Host, credential *Credential, command string) (string, string, int, error) {
-	authModes := []winRMAuthMode{winRMAuthNTLM, winRMAuthBasic}
+	return uc.runWinRMAgentCommand(ctx, host, credential, command, false)
+}
+
+// Inline scripts are limited to the non-secret upgrade and preflight commands.
+func (uc *AgentUseCase) runWinRMAgentCommand(ctx context.Context, host *Host, credential *Credential, script string, inline bool) (string, string, int, error) {
+	var encoded string
+	if inline {
+		encoded = winRMPowerShellCommand(script)
+		if len(encoded) > 7800 {
+			encoded = ""
+		}
+	}
+	authModes := winRMAuthModes(host.ManagementPort)
 	var firstErr error
 	var tried []string
 
@@ -478,7 +458,13 @@ func (uc *AgentUseCase) runWinRMPS(ctx context.Context, host *Host, credential *
 			return "", "", 0, err
 		}
 
-		stdout, stderr, exitCode, err := client.RunPSWithContext(ctx, command)
+		var stdout, stderr string
+		var exitCode int
+		if encoded != "" {
+			stdout, stderr, exitCode, err = client.RunCmdWithContext(ctx, encoded)
+		} else {
+			stdout, stderr, exitCode, err = runWinRMPowerShell(ctx, client, script)
+		}
 		if err == nil {
 			return stdout, stderr, exitCode, nil
 		}

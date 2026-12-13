@@ -19,16 +19,21 @@ OpsHub 的官方 Helm Chart，用于在 Kubernetes 上部署 OpsHub 运维管理
 git clone https://github.com/ydcloud-dy/opshub.git
 cd opshub
 
-# 使用默认配置安装
+# 先创建由外部密钥系统管理的凭据密钥环 Secret（推荐）
+kubectl create namespace opshub
+kubectl -n opshub create secret generic opshub-credential-keyring \
+  --from-file=credential-keyring.json=/secure/path/credential-keyring.json
+
+# 安装时显式引用 Secret
 helm install opshub ./charts/opshub \
   --namespace opshub \
-  --create-namespace
+  --set credentialEncryption.existingSecret=opshub-credential-keyring
 
 # 使用自定义配置安装
 helm install opshub ./charts/opshub \
   --namespace opshub \
-  --create-namespace \
-  -f my-values.yaml
+  -f my-values.yaml \
+  --set credentialEncryption.existingSecret=opshub-credential-keyring
 ```
 
 ### 方式二：指定参数安装
@@ -39,7 +44,8 @@ helm install opshub ./charts/opshub \
   --create-namespace \
   --set ingress.hosts[0].host=opshub.mycompany.com \
   --set mysql.auth.rootPassword=MySecurePassword \
-  --set server.jwtSecret=my-jwt-secret-key
+  --set server.jwtSecret=my-jwt-secret-key \
+  --set credentialEncryption.existingSecret=opshub-credential-keyring
 ```
 
 ## 卸载
@@ -80,6 +86,42 @@ kubectl delete namespace opshub
 | `frontend.image.tag` | 镜像标签 | `latest` |
 | `frontend.resources.requests.memory` | 内存请求 | `64Mi` |
 | `frontend.resources.requests.cpu` | CPU 请求 | `50m` |
+
+### 凭据加密密钥环
+
+| 参数 | 描述 | 默认值 |
+|------|------|--------|
+| `credentialEncryption.existingSecret` | 引用预先创建、由外部密钥系统管理的 Secret | `""` |
+| `credentialEncryption.secretKey` | Secret 内保存完整 keyring JSON 的键名 | `credential-keyring.json` |
+| `credentialEncryption.keyringJSON` | 受保护的离线渲染可显式传入完整 keyring JSON；不能与 `existingSecret` 同时配置 | `""` |
+
+必须且只能配置 `existingSecret` 或 `keyringJSON` 之一。Chart 不会读取集群状态，也不会在
+`helm template` / Argo CD / Flux 渲染期间随机生成密钥，因此相同输入会得到稳定输出；缺少密钥环时
+模板会直接失败。生产环境应备份凭据数据库与 keyring Secret，并将两者作为同一恢复单元管理。
+丢失 keyring 将导致历史凭据永久无法解密。
+
+推荐预先创建 Secret，再通过 `credentialEncryption.existingSecret` 引用：
+
+```bash
+sudo bash deploy/compose/ensure-credential-keyring.sh \
+  /secure/path/credential-keyring.json
+kubectl -n opshub create secret generic opshub-credential-keyring \
+  --from-file=credential-keyring.json=/secure/path/credential-keyring.json
+
+helm upgrade --install opshub ./charts/opshub \
+  --namespace opshub --create-namespace \
+  --set credentialEncryption.existingSecret=opshub-credential-keyring
+```
+
+确需离线生成包含 Secret 的清单时，用 `--set-file` 从受保护文件读取，避免把密钥放进命令行或
+普通 values 文件。渲染结果本身含有 Secret，必须按敏感文件保护且不得提交到 Git：
+
+```bash
+helm template opshub ./charts/opshub \
+  --namespace opshub \
+  --set-file credentialEncryption.keyringJSON=/secure/path/credential-keyring.json \
+  > /secure/path/opshub-rendered.yaml
+```
 
 ### MySQL 配置
 

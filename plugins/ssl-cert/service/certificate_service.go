@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
 	"github.com/ydcloud-dy/opshub/pkg/logger"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/deployer"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/model"
@@ -180,8 +181,13 @@ func (s *CertificateService) createCloudCertificate(ctx context.Context, req *Cr
 
 	// 获取云账号信息
 	var cloudAccount CloudAccount
-	if err := s.db.Table("cloud_accounts").Where("id = ?", req.CloudAccountID).First(&cloudAccount).Error; err != nil {
+	if err := s.db.Table("cloud_accounts").Where("id = ? AND deleted_at IS NULL", req.CloudAccountID).First(&cloudAccount).Error; err != nil {
 		return nil, fmt.Errorf("get cloud account failed: %w", err)
+	}
+	if secretKey, decErr := assetdata.ReadCompatibleResourceSecret(ctx, s.db, assetdata.CloudAccountSecretKeyScope, cloudAccount.ID, cloudAccount.SecretKey); decErr != nil {
+		return nil, fmt.Errorf("decrypt cloud account secret failed: %w", decErr)
+	} else {
+		cloudAccount.SecretKey = secretKey
 	}
 
 	// 验证云账号类型与证书类型匹配
@@ -342,8 +348,13 @@ func (s *CertificateService) SyncCloudCertificate(ctx context.Context, id uint) 
 	}
 
 	var cloudAccount CloudAccount
-	if err := s.db.Table("cloud_accounts").Where("id = ?", *cert.CloudAccountID).First(&cloudAccount).Error; err != nil {
+	if err := s.db.Table("cloud_accounts").Where("id = ? AND deleted_at IS NULL", *cert.CloudAccountID).First(&cloudAccount).Error; err != nil {
 		return fmt.Errorf("get cloud account failed: %w", err)
+	}
+	if secretKey, decErr := assetdata.ReadCompatibleResourceSecret(ctx, s.db, assetdata.CloudAccountSecretKeyScope, cloudAccount.ID, cloudAccount.SecretKey); decErr != nil {
+		return fmt.Errorf("decrypt cloud account secret failed: %w", decErr)
+	} else {
+		cloudAccount.SecretKey = secretKey
 	}
 
 	// 创建云证书Provider
@@ -435,6 +446,7 @@ func (s *CertificateService) ImportCertificate(ctx context.Context, req *ImportC
 		Domain:          req.Domain,
 		SANDomains:      acme.SANDomainsToJSON(req.SANDomains),
 		SourceType:      model.SourceTypeManual,
+		KeyAlgorithm:    certInfo.KeyAlgorithm,
 		Certificate:     req.Certificate,
 		PrivateKey:      req.PrivateKey,
 		CertChain:       req.CertChain,

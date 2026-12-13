@@ -20,22 +20,54 @@
 package asset
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/internal/biz/asset"
+	"github.com/ydcloud-dy/opshub/internal/biz/rbac"
+	rbacService "github.com/ydcloud-dy/opshub/internal/service/rbac"
 	"github.com/ydcloud-dy/opshub/pkg/response"
 )
 
 type AssetGroupService struct {
 	groupUseCase *asset.AssetGroupUseCase
+	hostUseCase  *asset.HostUseCase
+	permissions  *rbac.AssetPermissionUseCase
+	hostRepo     asset.HostRepo
+	canManage    func(context.Context, uint) (bool, error)
 }
 
-func NewAssetGroupService(groupUseCase *asset.AssetGroupUseCase) *AssetGroupService {
+func NewAssetGroupService(groupUseCase *asset.AssetGroupUseCase, permissions *rbac.AssetPermissionUseCase) *AssetGroupService {
 	return &AssetGroupService{
 		groupUseCase: groupUseCase,
+		permissions:  permissions,
 	}
+}
+
+func (s *AssetGroupService) SetHostRepo(hostRepo asset.HostRepo) {
+	s.hostRepo = hostRepo
+}
+
+func (s *AssetGroupService) SetHostUseCase(hostUseCase *asset.HostUseCase) {
+	s.hostUseCase = hostUseCase
+}
+
+func isBadAssetGroupError(err error) bool {
+	return errors.Is(err, asset.ErrInvalidAssetGroupParent) ||
+		errors.Is(err, asset.ErrAssetGroupCycle) ||
+		errors.Is(err, asset.ErrAssetGroupNameEmpty) ||
+		errors.Is(err, asset.ErrAssetGroupDuplicateName) ||
+		errors.Is(err, asset.ErrAssetGroupDuplicateCode) ||
+		errors.Is(err, asset.ErrAssetGroupHasChildren) ||
+		errors.Is(err, asset.ErrAssetGroupHasHosts) ||
+		errors.Is(err, asset.ErrInvalidTargetAssetGroup)
+}
+
+func (s *AssetGroupService) SetManagementPermissionChecker(check func(context.Context, uint) (bool, error)) {
+	s.canManage = check
 }
 
 // CreateGroup 创建分组
@@ -56,8 +88,24 @@ func (s *AssetGroupService) CreateGroup(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
 	group := req.ToModel()
-	if err := s.groupUseCase.Create(c.Request.Context(), group); err != nil {
+	if group.ParentID != 0 && s.permissions != nil {
+		allowed, err := s.permissions.CanChangeGroupParent(ctx, rbacService.GetUserID(c), 0, group.ParentID)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "检查分组继承授权失败")
+			return
+		}
+		if !allowed {
+			response.ErrorCode(c, http.StatusForbidden, "在包含子分组继承授权的分组下新建子分组仅限管理员")
+			return
+		}
+	}
+	if err := s.groupUseCase.Create(ctx, group); err != nil {
+		if isBadAssetGroupError(err) {
+			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		response.ErrorCode(c, http.StatusInternalServerError, "创建失败: "+err.Error())
 		return
 	}
@@ -91,14 +139,73 @@ func (s *AssetGroupService) UpdateGroup(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
+	existing, err := s.groupUseCase.GetByID(ctx, uint(id))
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "分组不存在")
+		return
+	}
 	group := req.ToModel()
 	group.ID = uint(id)
-	if err := s.groupUseCase.Update(c.Request.Context(), group); err != nil {
+	if req.ParentID == nil {
+		group.ParentID = existing.ParentID
+	}
+	if group.ParentID != existing.ParentID && s.permissions != nil {
+		allowed, err := s.permissions.CanChangeGroupParent(ctx, rbacService.GetUserID(c), group.ID, group.ParentID)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "检查分组继承授权失败")
+			return
+		}
+		if !allowed {
+			response.ErrorCode(c, http.StatusForbidden, "涉及子分组继承授权的分组移动仅限管理员")
+			return
+		}
+	}
+	if err := s.groupUseCase.Update(ctx, group); err != nil {
+		if isBadAssetGroupError(err) {
+			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		response.ErrorCode(c, http.StatusInternalServerError, "更新失败: "+err.Error())
 		return
 	}
 
 	response.Success(c, group)
+}
+
+// ReorderGroup 调整资产分组顺序与上级分组
+func (s *AssetGroupService) ReorderGroup(c *gin.Context) {
+	var req asset.AssetGroupReorderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	ctx := c.Request.Context()
+	existing, err := s.groupUseCase.GetByID(ctx, req.ID)
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "分组不存在")
+		return
+	}
+	if req.ParentID != existing.ParentID && s.permissions != nil {
+		allowed, err := s.permissions.CanChangeGroupParent(ctx, rbacService.GetUserID(c), req.ID, req.ParentID)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "检查分组继承授权失败")
+			return
+		}
+		if !allowed {
+			response.ErrorCode(c, http.StatusForbidden, "涉及子分组继承授权的分组移动仅限管理员")
+			return
+		}
+	}
+	if err := s.groupUseCase.Reorder(ctx, req); err != nil {
+		if isBadAssetGroupError(err) {
+			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		response.ErrorCode(c, http.StatusInternalServerError, "调整分组顺序失败: "+err.Error())
+		return
+	}
+	response.SuccessWithMessage(c, "分组顺序已更新", nil)
 }
 
 // DeleteGroup 删除分组
@@ -120,8 +227,72 @@ func (s *AssetGroupService) DeleteGroup(c *gin.Context) {
 		return
 	}
 
-	if err := s.groupUseCase.Delete(c.Request.Context(), uint(id)); err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "删除失败: "+err.Error())
+	ctx := c.Request.Context()
+	userID := rbacService.GetUserID(c)
+	opts := asset.AssetGroupDeleteOptions{
+		RelocateHosts: c.Query("relocateHosts") == "true" || c.Query("relocateHosts") == "1",
+	}
+	if targetStr := c.Query("targetGroupId"); targetStr != "" {
+		parsedTarget, parseErr := strconv.ParseUint(targetStr, 10, 32)
+		if parseErr != nil {
+			response.ErrorCode(c, http.StatusBadRequest, "无效的目标分组ID")
+			return
+		}
+		opts.TargetGroupID = uint(parsedTarget)
+	}
+
+	if s.permissions != nil {
+		grants, err := s.permissions.GetByAssetGroupID(ctx, uint(id))
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "检查分组授权失败")
+			return
+		}
+		allowed, err := s.permissions.CanChangeGroupParent(ctx, userID, uint(id), 0)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "检查分组继承授权失败")
+			return
+		}
+		if len(grants) > 0 {
+			admin, adminErr := s.permissions.IsAdmin(ctx, userID)
+			if adminErr != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "检查管理员权限失败")
+				return
+			}
+			allowed = allowed && admin
+		}
+		if !allowed {
+			response.ErrorCode(c, http.StatusForbidden, "已配置角色授权或涉及子分组继承的分组仅限管理员删除")
+			return
+		}
+		if opts.RelocateHosts && s.hostRepo != nil {
+			hosts, err := s.hostRepo.GetByGroupID(ctx, uint(id))
+			if err != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "检查组内主机失败")
+				return
+			}
+			for _, host := range hosts {
+				if host == nil {
+					continue
+				}
+				canEdit, err := s.permissions.CheckHostOperationPermission(ctx, userID, host.ID, rbac.PermissionEdit)
+				if err != nil {
+					response.ErrorCode(c, http.StatusInternalServerError, "检查主机编辑权限失败")
+					return
+				}
+				canMove, err := s.permissions.CanMoveHostToGroup(ctx, userID, host.ID, opts.TargetGroupID)
+				if err != nil {
+					response.ErrorCode(c, http.StatusInternalServerError, "检查主机迁移权限失败")
+					return
+				}
+				if !canEdit || !canMove {
+					response.ErrorCode(c, http.StatusForbidden, "权限不足：无法将组内主机迁移至目标分组")
+					return
+				}
+			}
+		}
+	}
+	if err := s.groupUseCase.DeleteWithOptions(ctx, uint(id), opts); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -166,19 +337,38 @@ func (s *AssetGroupService) GetGroup(c *gin.Context) {
 // @Success 200 {object} response.Response "获取成功"
 // @Router /api/v1/asset-groups/tree [get]
 func (s *AssetGroupService) GetGroupTree(c *gin.Context) {
-	tree, err := s.groupUseCase.GetTree(c.Request.Context())
+	if navigation := s.groupNavigation(c); navigation != nil {
+		response.Success(c, navigation.Groups)
+	}
+}
+
+func (s *AssetGroupService) GetGroupNavigation(c *gin.Context) {
+	if navigation := s.groupNavigation(c); navigation != nil {
+		response.Success(c, navigation)
+	}
+}
+
+func (s *AssetGroupService) groupNavigation(c *gin.Context) *asset.AssetGroupNavigationVO {
+	ids, ok := listVisibleHostIDs(c, s.permissions)
+	if !ok {
+		return nil
+	}
+	ctx := c.Request.Context()
+	canManage := false
+	if s.canManage != nil {
+		allowed, err := s.canManage(ctx, rbacService.GetUserID(c))
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "查询分组管理权限失败")
+			return nil
+		}
+		canManage = allowed
+	}
+	navigation, err := s.groupUseCase.GetNavigation(ctx, ids, canManage)
 	if err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "查询失败: "+err.Error())
-		return
+		response.ErrorCode(c, http.StatusInternalServerError, "查询分组失败")
+		return nil
 	}
-
-	// 转换为VO格式
-	var voTree []*asset.AssetGroupInfoVO
-	for _, group := range tree {
-		voTree = append(voTree, s.groupUseCase.ToInfoVO(group))
-	}
-
-	response.Success(c, voTree)
+	return navigation
 }
 
 // GetParentOptions 获取父级分组选项
@@ -198,4 +388,109 @@ func (s *AssetGroupService) GetParentOptions(c *gin.Context) {
 	}
 
 	response.Success(c, options)
+}
+
+// ConvertGroupToHypervisor 将传统宿主机子分组升级为宿主机拓扑关系
+func (s *AssetGroupService) ConvertGroupToHypervisor(c *gin.Context) {
+	if s.hostUseCase == nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "主机服务未初始化")
+		return
+	}
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的分组ID")
+		return
+	}
+	var req asset.ConvertGroupToHypervisorRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	userID := rbacService.GetUserID(c)
+	group, err := s.groupUseCase.GetByID(ctx, uint(id))
+	if err != nil || group == nil {
+		response.ErrorCode(c, http.StatusNotFound, "分组不存在")
+		return
+	}
+
+	targetGroupID := group.ParentID
+	if req.TargetGroupID != nil {
+		targetGroupID = *req.TargetGroupID
+	}
+	if targetGroupID == uint(id) && req.DeleteSourceGroup {
+		targetGroupID = group.ParentID
+	}
+
+	if s.permissions != nil {
+		if req.HypervisorHostID > 0 {
+			canEditHV, pErr := s.permissions.CheckHostOperationPermission(ctx, userID, req.HypervisorHostID, rbac.PermissionEdit)
+			if pErr != nil || !canEditHV {
+				response.ErrorCode(c, http.StatusForbidden, "权限不足：缺少对所选宿主机的编辑权限")
+				return
+			}
+		} else if targetGroupID == 0 {
+			admin, aErr := s.permissions.IsAdmin(ctx, userID)
+			if aErr != nil || !admin {
+				response.ErrorCode(c, http.StatusForbidden, "在未分组下直接创建宿主机仅限管理员，请先指定归属机柜/上级分组")
+				return
+			}
+		}
+		if req.DeleteSourceGroup {
+			grants, gErr := s.permissions.GetByAssetGroupID(ctx, uint(id))
+			if gErr != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "检查分组授权失败")
+				return
+			}
+			allowed, cErr := s.permissions.CanChangeGroupParent(ctx, userID, uint(id), 0)
+			if cErr != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "检查分组继承授权失败")
+				return
+			}
+			if len(grants) > 0 {
+				admin, aErr := s.permissions.IsAdmin(ctx, userID)
+				if aErr != nil {
+					response.ErrorCode(c, http.StatusInternalServerError, "检查管理员权限失败")
+					return
+				}
+				allowed = allowed && admin
+			}
+			if !allowed {
+				response.ErrorCode(c, http.StatusForbidden, "已配置角色授权或涉及子分组继承的分组仅限管理员删除")
+				return
+			}
+		}
+		if s.hostRepo != nil {
+			members, mErr := s.hostRepo.GetByGroupID(ctx, uint(id))
+			if mErr != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "检查组内主机失败")
+				return
+			}
+			for _, host := range members {
+				if host == nil {
+					continue
+				}
+				canEdit, eErr := s.permissions.CheckHostOperationPermission(ctx, userID, host.ID, rbac.PermissionEdit)
+				if eErr != nil || !canEdit {
+					response.ErrorCode(c, http.StatusForbidden, "权限不足：缺少组内主机编辑权限")
+					return
+				}
+				if req.MoveHostsToParentGroup || req.DeleteSourceGroup {
+					canMove, mvErr := s.permissions.CanMoveHostToGroup(ctx, userID, host.ID, targetGroupID)
+					if mvErr != nil || !canMove {
+						response.ErrorCode(c, http.StatusForbidden, "权限不足：无法将组内主机移至目标分组")
+						return
+					}
+				}
+			}
+		}
+	}
+
+	res, err := s.hostUseCase.ConvertGroupToHypervisor(ctx, uint(id), &req)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	response.Success(c, res)
 }

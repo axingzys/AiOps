@@ -15,6 +15,7 @@ export const createAssetPermission = (data: {
   roleId: number
   assetGroupId: number
   hostIds: number[]
+  includeChildren?: boolean
   permissions?: number
 }) => {
   return request.post('/api/v1/asset-permissions', data)
@@ -35,6 +36,7 @@ export const updateAssetPermission = (id: number, data: {
   roleId: number
   assetGroupId: number
   hostIds: number[]
+  includeChildren?: boolean
   permissions?: number
 }) => {
   return request.put(`/api/v1/asset-permissions/${id}`, data)
@@ -55,4 +57,21 @@ export const getUserHostPermissions = (hostId: number) => {
   return request.get('/api/v1/asset-permissions/user/host', {
     params: { hostId }
   })
+}
+
+export interface AssetPermissionPreviewHost {
+  id: number
+  name: string
+  ip: string
+  groupId: number
+}
+
+export interface AssetPermissionScope {
+  assetGroupId: number
+  includeChildren: boolean
+  hostIds: number[]
+}
+
+export const previewAssetPermission = (data: AssetPermissionScope & { page: number; pageSize: number }) => {
+  return request.post<{ list: AssetPermissionPreviewHost[]; total: number }>('/api/v1/asset-permissions/preview', data)
 }

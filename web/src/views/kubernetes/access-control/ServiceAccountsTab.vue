@@ -113,6 +113,7 @@ interface Props {
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
+  yaml: [row: ServiceAccountInfo]
   'count-update': [count: number]
 }>()
 const loading = ref(false)
@@ -197,6 +198,11 @@ const handleCreate = () => {
 
 // 编辑
 const handleEdit = async (row: ServiceAccountInfo) => {
+  if (props.clusterId) {
+    emit('yaml', row)
+    return
+  }
+
   try {
     const token = localStorage.getItem('token') || ''
     const response: any = await axios.get(

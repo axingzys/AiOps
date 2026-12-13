@@ -37,6 +37,8 @@ logs/
 # Config - don't commit sensitive configuration
 config/config.yaml
 .env
+secrets/
+**/secrets/
 
 # OS
 .DS_Store
@@ -61,3 +63,18 @@ build/
 
 # PITR rehearsal runtime output
 scripts/pitr-e2e/results/
+
+# Local CodeGraph index and runtime state
+.codegraph/
+
+# Local tooling and generated offline release inputs
+.agents/
+__pycache__/
+*.pyc
+/deploy/offline/sql/
+.opshub-dev-release.lock
+
+# Precompiled binaries (built during Docker build)
+/agent
+/cmd/server/opshub
+agent-bundles/

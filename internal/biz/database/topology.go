@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"github.com/ydcloud-dy/opshub/pkg/agentdb"
 	"io"
 	"net"
 	"net/http"
@@ -743,14 +744,9 @@ func buildReplicationTopologyCards(item *DatabaseInstance, currentCheck *Databas
 	maxLagMs := int64(0)
 	maxLagKnown := false
 	health := DatabaseReplicaHealthHealthy
-	remainingWindow := ""
 	latestCheck := ""
 	staleNodeCount := 0
 	delayedReplicaCount := 0
-	minProtectionWindow := int64(0)
-	minProtectionKnown := false
-	preferredReplicaName := ""
-	preferredProtectionWindow := int64(0)
 	for _, node := range nodes {
 		if node == nil {
 			continue
@@ -768,16 +764,6 @@ func buildReplicationTopologyCards(item *DatabaseInstance, currentCheck *Databas
 		}
 		if isReplicationDelayedRole(node.Role) {
 			delayedReplicaCount++
-			if remaining, ok := parseMetricInt64OK(node.Metrics, "remaining_delay_seconds"); ok && remaining >= 0 {
-				if !minProtectionKnown || remaining < minProtectionWindow {
-					minProtectionWindow = remaining
-				}
-				minProtectionKnown = true
-				if node.State == DatabaseReplicaHealthHealthy && remaining > preferredProtectionWindow {
-					preferredProtectionWindow = remaining
-					preferredReplicaName = node.Name
-				}
-			}
 		}
 	}
 	for _, link := range links {
@@ -798,25 +784,9 @@ func buildReplicationTopologyCards(item *DatabaseInstance, currentCheck *Databas
 			}
 		}
 	}
-	if currentCheck != nil && currentCheck.ConfiguredDelaySeconds > 0 {
-		if remainingDelay, ok := replicationTopologyRemainingDelaySeconds(currentCheck); ok {
-			remainingWindow = formatSeconds(int64(remainingDelay))
-		}
-	}
 	maxLagText := "-"
 	if maxLagKnown {
 		maxLagText = formatReplicationMaxLagMillis(maxLagMs)
-	}
-	protectionStatus := "未保护"
-	if delayedReplicaCount > 0 {
-		protectionStatus = "降级"
-		if minProtectionKnown && minProtectionWindow > 0 && preferredReplicaName != "" {
-			protectionStatus = "受保护"
-		}
-	}
-	minProtectionText := "-"
-	if minProtectionKnown {
-		minProtectionText = formatSeconds(minProtectionWindow)
 	}
 	return []*DatabaseTopologyCardVO{
 		{Key: "topology_type", Label: "拓扑类型", Value: replicationTopologyTypeText(normalizeDBType(item.DBType)), Description: "当前实例的复制拓扑类型"},
@@ -827,10 +797,6 @@ func buildReplicationTopologyCards(item *DatabaseInstance, currentCheck *Databas
 		{Key: "latest_check", Label: "最近采集", Value: valueOrDefault(latestCheck, "-"), Description: "拓扑节点中最新一次副本状态采集时间"},
 		{Key: "stale_nodes", Label: "过期节点", Value: strconv.Itoa(staleNodeCount), Description: "采集状态为 stale 或 unknown 的节点数量"},
 		{Key: "delayed_replicas", Label: "延迟副本", Value: strconv.Itoa(delayedReplicaCount), Description: "拓扑中已识别的延迟副本数量"},
-		{Key: "min_protection_window", Label: "最小保护窗口", Value: minProtectionText, Description: "所有延迟副本中可识别的最小剩余保护窗口"},
-		{Key: "protection_status", Label: "保护状态", Value: protectionStatus, Description: "基于延迟副本健康状态和剩余窗口汇总"},
-		{Key: "preferred_protection_replica", Label: "推荐保护副本", Value: valueOrDefault(preferredReplicaName, "-"), Description: "健康且剩余保护窗口最大的延迟副本"},
-		{Key: "protection_window", Label: "保护窗口", Value: valueOrDefault(remainingWindow, "-"), Description: "延迟副本剩余保护窗口，仅在可识别时展示"},
 	}
 }
 
@@ -1212,7 +1178,7 @@ func appendTopologyFindingsForReplica(findings *[]*DatabaseTopologyFindingVO, no
 		Category:    "replica_relation",
 		Title:       trimText(replica.LastError, 80),
 		Description: trimText(replica.LastError, 300),
-		Suggestion:  "进入副本治理查看最近采集详情，并确认复制链路是否需要处理。",
+		Suggestion:  "在当前拓扑打开节点或链路详情，查看最近采集与原始状态。",
 		NodeID:      nodeID,
 	})
 }
@@ -1230,7 +1196,7 @@ func appendTopologyFindingsForFreshness(findings *[]*DatabaseTopologyFindingVO, 
 			Category:    "collection",
 			Title:       "副本尚无采集记录",
 			Description: "该副本关系没有可用的最近采集时间，拓扑只能展示静态关系。",
-			Suggestion:  "点击采集相关实例，或进入副本治理采集该实例后再刷新拓扑。",
+			Suggestion:  "点击采集相关实例，刷新当前拓扑中的主库和副本状态。",
 			NodeID:      nodeID,
 		})
 	case "warning":
@@ -1287,7 +1253,7 @@ func topologyFindingDescription(flag string) string {
 	case strings.Contains(flag, "复制延迟过大"):
 		return "当前复制延迟超过默认预警阈值。"
 	case strings.Contains(flag, "延迟副本已追上"):
-		return "延迟副本剩余延迟为 0，当前没有可用于误操作截停的保护窗口。"
+		return "该副本当前剩余延迟为 0，与已标记的延迟复制角色不一致。"
 	case strings.Contains(flag, "从库未开启只读保护"):
 		return "MySQL / MariaDB 从库 read_only 未开启，业务或误操作可能直接写入从库。"
 	case strings.Contains(flag, "从库未开启 super_read_only"):
@@ -1310,11 +1276,11 @@ func topologyFindingSuggestion(flag string) string {
 	case strings.Contains(flag, "来源主库未匹配"):
 		return "确认主库实例已纳管，或检查 source host / primary_conninfo 是否与实例地址一致。"
 	case strings.Contains(flag, "IO 线程异常"), strings.Contains(flag, "SQL apply 线程异常"):
-		return "进入副本治理查看原始采集结果，确认复制错误后再决定是否恢复 apply。"
+		return "在当前拓扑查看原始采集结果，确认复制错误后按数据库变更流程处理。"
 	case strings.Contains(flag, "复制延迟过大"):
 		return "检查主从网络、从库负载和长事务，必要时查看慢 SQL 与容量趋势。"
 	case strings.Contains(flag, "延迟副本已追上"):
-		return "确认延迟副本配置是否符合误操作保护目标，必要时重新配置延迟窗口。"
+		return "核对该副本的计划延迟配置；若无需延迟，请更新复制关系标记。"
 	case strings.Contains(flag, "从库未开启只读保护"):
 		return "检查从库配置 read_only=ON，并确认业务连接不会写入从库。"
 	case strings.Contains(flag, "从库未开启 super_read_only"):
@@ -1324,11 +1290,11 @@ func topologyFindingSuggestion(flag string) string {
 	case strings.Contains(flag, "server_id 配置无效"):
 		return "为每个 MySQL / MariaDB 节点配置唯一且非 0 的 server_id。"
 	case strings.Contains(flag, "WAL replay 已暂停"):
-		return "确认是否为计划内暂停；若非计划内，进入副本治理执行恢复流程。"
+		return "确认是否为计划内暂停；若非计划内，请按 PostgreSQL 变更流程处理。"
 	case strings.Contains(flag, "WAL receiver"):
 		return "检查 primary_conninfo、复制槽、网络连通性和 PostgreSQL 日志。"
 	default:
-		return "进入副本治理查看最近采集和原始状态。"
+		return "在当前拓扑打开节点或链路详情，查看最近采集和原始状态。"
 	}
 }
 
@@ -2084,21 +2050,7 @@ func searchEndpoint(item *DatabaseInstance) (string, bool, error) {
 	return scheme + "://" + net.JoinHostPort(strings.TrimSpace(item.Host), fmt.Sprintf("%d", item.Port)), connectionParamBool(params, false, "insecureSkipVerify", "insecure_skip_verify"), nil
 }
 
-func parseRedisInfo(infoText string) map[string]string {
-	result := make(map[string]string)
-	for _, line := range strings.Split(infoText, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		result[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
-	}
-	return result
-}
+func parseRedisInfo(infoText string) map[string]string { return agentdb.ParseRedisInfo(infoText) }
 
 func redisClusterRole(flags string) string {
 	switch {

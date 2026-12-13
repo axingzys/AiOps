@@ -57,7 +57,7 @@ func (s *RoleService) CreateRole(c *gin.Context) {
 	}
 
 	if err := s.roleUseCase.Create(c.Request.Context(), &req); err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "创建失败: "+err.Error())
+		writeRBACMutationError(c, "创建失败", err)
 		return
 	}
 
@@ -84,19 +84,25 @@ func (s *RoleService) UpdateRole(c *gin.Context) {
 		return
 	}
 
-	var req rbac.SysRole
+	var req struct {
+		rbac.SysRole
+		Status *int `json:"status" binding:"omitempty,oneof=0 1"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
 
 	req.ID = uint(id)
-	if err := s.roleUseCase.Update(c.Request.Context(), &req); err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "更新失败: "+err.Error())
+	if err := s.roleUseCase.Update(c.Request.Context(), &req.SysRole, req.Status); err != nil {
+		writeRBACMutationError(c, "更新失败", err)
 		return
 	}
 
-	response.Success(c, req)
+	if req.Status != nil {
+		req.SysRole.Status = *req.Status
+	}
+	response.Success(c, req.SysRole)
 }
 
 // DeleteRole 删除角色
@@ -119,7 +125,7 @@ func (s *RoleService) DeleteRole(c *gin.Context) {
 	}
 
 	if err := s.roleUseCase.Delete(c.Request.Context(), uint(id)); err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "删除失败: "+err.Error())
+		writeRBACMutationError(c, "删除失败", err)
 		return
 	}
 
@@ -240,5 +246,72 @@ func (s *RoleService) AssignRoleMenus(c *gin.Context) {
 		return
 	}
 
+	response.Success(c, nil)
+}
+
+// AssignRoleUsersRequest 为角色添加成员请求
+type AssignRoleUsersRequest struct {
+	UserIDs []uint `json:"userIds" binding:"required,min=1"`
+}
+
+// GetRoleUsers 获取角色成员列表
+func (s *RoleService) GetRoleUsers(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的角色ID")
+		return
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
+	keyword := c.Query("keyword")
+
+	users, total, err := s.roleUseCase.GetUsers(c.Request.Context(), uint(id), page, pageSize, keyword)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "查询失败: "+err.Error())
+		return
+	}
+	response.Success(c, gin.H{
+		"list":     users,
+		"total":    total,
+		"page":     page,
+		"pageSize": pageSize,
+	})
+}
+
+// AssignRoleUsers 为角色添加成员
+func (s *RoleService) AssignRoleUsers(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的角色ID")
+		return
+	}
+	var req AssignRoleUsersRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if err := s.roleUseCase.AssignUsers(c.Request.Context(), uint(id), req.UserIDs); err != nil {
+		writeRBACMutationError(c, "添加成员失败", err)
+		return
+	}
+	response.Success(c, nil)
+}
+
+// RemoveRoleUser 从角色移除成员
+func (s *RoleService) RemoveRoleUser(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的角色ID")
+		return
+	}
+	userID, err := strconv.ParseUint(c.Param("userId"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的用户ID")
+		return
+	}
+	if err := s.roleUseCase.RemoveUser(c.Request.Context(), uint(id), uint(userID)); err != nil {
+		writeRBACMutationError(c, "移除成员失败", err)
+		return
+	}
 	response.Success(c, nil)
 }

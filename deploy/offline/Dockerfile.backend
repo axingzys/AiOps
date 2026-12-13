@@ -1,0 +1,22 @@
+FROM docker.m.daocloud.io/library/alpine:latest@sha256:eec07b1589444cb1a028ea36ddeb711cd188b2d99ba02d13e133e8bfd65af8bc
+
+ARG ALPINE_MIRROR=https://mirrors.aliyun.com/alpine
+RUN sed -i "s#https://dl-cdn.alpinelinux.org/alpine#${ALPINE_MIRROR}#g" /etc/apk/repositories && \
+    apk --no-cache add ca-certificates tzdata curl mariadb-client postgresql-client && \
+    curl -fsSL -o /usr/local/bin/kubectl https://dl.k8s.io/release/v1.29.0/bin/linux/amd64/kubectl && \
+    echo '0e03ab096163f61ab610b33f37f55709d3af8e16e4dcc1eb682882ef80f96fd5  /usr/local/bin/kubectl' | sha256sum -c - && \
+    chmod 755 /usr/local/bin/kubectl
+
+RUN apk add --no-cache python3 && apk add --no-cache --virtual .opshub-vpn-build py3-pip && \
+    python3 -m pip install --no-cache-dir --only-binary=:all: --target /opt/opshub-vpn \
+      'asyncssh==2.24.2' 'cryptography==50.0.2' 'pyOpenSSL==26.4.0' && \
+    apk del .opshub-vpn-build
+
+ENV TZ=Asia/Shanghai
+WORKDIR /app
+COPY --chmod=755 opshub opshub-passwordhash /app/
+COPY --chmod=755 agent-bundles/ /app/agent-bundles/
+COPY config.yaml /app/config/config.yaml
+RUN mkdir -p logs data/prometheus/file_sd data/terminal-recordings data/database-backups
+EXPOSE 9876
+CMD ["./opshub", "server"]

@@ -30,6 +30,10 @@ type HTTPService struct {
 	dataLogService      *audit.DataLogService
 }
 
+type menuPermissionMiddleware interface {
+	RequireMenuPermission(code string) gin.HandlerFunc
+}
+
 func NewHTTPService(
 	operationLogService *audit.OperationLogService,
 	loginLogService *audit.LoginLogService,
@@ -43,35 +47,29 @@ func NewHTTPService(
 }
 
 // RegisterRoutes 注册审计模块路由
-func (s *HTTPService) RegisterRoutes(r *gin.RouterGroup) {
+func (s *HTTPService) RegisterRoutes(r *gin.RouterGroup, permissions menuPermissionMiddleware) {
 	// API v1 审计路由
 	audit := r.Group("/audit")
 	{
 		// 操作日志路由
-		operationLogs := audit.Group("/operation-logs")
+		operationLogs := audit.Group("/operation-logs", permissions.RequireMenuPermission("operation-logs"))
 		{
 			operationLogs.GET("", s.operationLogService.ListOperationLogs)
 			operationLogs.GET("/:id", s.operationLogService.GetOperationLog)
-			operationLogs.DELETE("/:id", s.operationLogService.DeleteOperationLog)
-			operationLogs.POST("/batch-delete", s.operationLogService.DeleteOperationLogsBatch)
 		}
 
 		// 登录日志路由
-		loginLogs := audit.Group("/login-logs")
+		loginLogs := audit.Group("/login-logs", permissions.RequireMenuPermission("login-logs"))
 		{
 			loginLogs.GET("", s.loginLogService.ListLoginLogs)
 			loginLogs.GET("/:id", s.loginLogService.GetLoginLog)
-			loginLogs.DELETE("/:id", s.loginLogService.DeleteLoginLog)
-			loginLogs.POST("/batch-delete", s.loginLogService.DeleteLoginLogsBatch)
 		}
 
 		// 数据日志路由
-		dataLogs := audit.Group("/data-logs")
+		dataLogs := audit.Group("/data-logs", permissions.RequireMenuPermission("data-logs"))
 		{
 			dataLogs.GET("", s.dataLogService.ListDataLogs)
 			dataLogs.GET("/:id", s.dataLogService.GetDataLog)
-			dataLogs.DELETE("/:id", s.dataLogService.DeleteDataLog)
-			dataLogs.POST("/batch-delete", s.dataLogService.DeleteDataLogsBatch)
 		}
 	}
 }

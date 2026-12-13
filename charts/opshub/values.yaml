@@ -77,6 +77,15 @@ backend:
   # 亲和性
   affinity: {}
 
+# ==================== 凭据加密 ====================
+# 必须显式配置 existingSecret 或 keyringJSON，且只能配置一个。Chart 不会在模板
+# 渲染期间生成密钥，避免离线/GitOps 渲染导致密钥漂移。生产环境应使用 existingSecret。
+credentialEncryption:
+  existingSecret: ""
+  secretKey: credential-keyring.json
+  # 仅用于受保护的离线渲染流程；渲染产物将包含 Secret，请勿提交到代码库。
+  keyringJSON: ""
+
 # ==================== 前端配置 ====================
 frontend:
   # 副本数

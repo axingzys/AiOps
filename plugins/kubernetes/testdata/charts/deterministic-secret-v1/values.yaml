@@ -1,0 +1,3 @@
+message: secret-phase-to-helm
+storageMode: external
+existingSecretName: ""

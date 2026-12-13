@@ -130,6 +130,8 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Lock, Document, Delete } from '@element-plus/icons-vue'
@@ -138,6 +140,7 @@ import { load, dump } from 'js-yaml'
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
   namespace?: string
 }>()
 
@@ -149,6 +152,7 @@ const policyList = ref<NetworkPolicyDetailInfo[]>([])
 const namespaces = ref<any[]>([])
 const searchName = ref('')
 const filterNamespace = ref('')
+const pagePreferences = useKubernetesPreferences({ page: 'network-NetworkPolicyList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }) }, active: () => props.preferenceActive !== false })
 const yamlDialogVisible = ref(false)
 const yamlContent = ref('')
 const selectedPolicy = ref<NetworkPolicyDetailInfo | null>(null)
@@ -183,19 +187,24 @@ const filteredPolicies = computed(() => {
   return result
 })
 
+let preferenceRequest = 0
 const loadPolicies = async (showSuccess = false) => {
   if (!props.clusterId) return
+  const request = ++preferenceRequest, clusterId = props.clusterId, namespace = filterNamespace.value
   loading.value = true
   try {
-    const data = await getNetworkPolicies(props.clusterId, props.namespace || undefined)
+    const data = await getNetworkPolicies(clusterId, namespace || undefined)
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
     policyList.value = data || []
     if (showSuccess) {
       ElMessage.success('刷新成功')
     }
   } catch (error) {
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
+    policyList.value = []
     ElMessage.error('获取 NetworkPolicy 列表失败')
   } finally {
-    loading.value = false
+    if (request === preferenceRequest) loading.value = false
   }
 }
 
@@ -204,6 +213,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -240,7 +250,11 @@ spec:
 }
 
 const handleEditYAML = async (policy: NetworkPolicyDetailInfo) => {
-  if (!props.clusterId) return
+  if (props.clusterId) {
+    emit('yaml', policy)
+    return
+  }
+
   selectedPolicy.value = policy
   try {
     const response = await getNetworkPolicyYAML(props.clusterId, policy.namespace, policy.name)
@@ -470,6 +484,8 @@ watch(() => props.clusterId, () => {
   loadPolicies()
   loadNamespaces()
 })
+
+watch(filterNamespace, () => { if (props.preferenceActive !== false) void loadPolicies() })
 
 watch(() => props.namespace, () => {
   filterNamespace.value = props.namespace || ''

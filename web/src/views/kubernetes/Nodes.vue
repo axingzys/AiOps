@@ -1,5 +1,32 @@
 <template>
   <div class="nodes-container">
+    <!-- 页面头部 -->
+    <KubernetesPageHeader title="节点管理" description="管理 Kubernetes 集群节点，监控节点状态和资源使用" :icon="Monitor">
+      <template #actions>
+        <el-select
+          v-model="selectedClusterId"
+          placeholder="选择集群"
+          class="cluster-select"
+          @change="handleClusterChange"
+        >
+          <template #prefix>
+            <el-icon class="search-icon"><Platform /></el-icon>
+          </template>
+          <el-option
+            v-for="cluster in clusterList"
+            :key="cluster.id"
+            :label="cluster.alias || cluster.name"
+            :value="cluster.id"
+          />
+        </el-select>
+        <el-button link @click="openMyPermissions">我的权限</el-button>
+        <el-button class="black-button" @click="refreshAccess(); loadNodes()">
+          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
+          刷新
+        </el-button>
+      </template>
+    </KubernetesPageHeader>
+
     <!-- 统计卡片 -->
     <div class="stats-grid">
       <div class="stat-card">
@@ -41,42 +68,11 @@
     </div>
 
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Monitor /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">节点管理</h2>
-          <p class="page-subtitle">管理 Kubernetes 集群节点，监控节点状态和资源使用</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-select
-          v-model="selectedClusterId"
-          placeholder="选择集群"
-          class="cluster-select"
-          @change="handleClusterChange"
-        >
-          <template #prefix>
-            <el-icon class="search-icon"><Platform /></el-icon>
-          </template>
-          <el-option
-            v-for="cluster in clusterList"
-            :key="cluster.id"
-            :label="cluster.alias || cluster.name"
-            :value="cluster.id"
-          />
-        </el-select>
-        <el-button class="black-button" @click="loadNodes">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-      </div>
-    </div>
+    <el-alert v-if="accessError" :title="`权限加载失败：${accessError}`" type="warning" show-icon :closable="false" style="margin-bottom: 12px" />
+    <el-alert v-else-if="resourceAccess && !can('nodes.view')" title="当前账号没有节点查看权限，可前往「我的权限」查看授权范围。" type="info" show-icon :closable="false" style="margin-bottom: 12px" />
 
     <!-- 搜索和筛选 -->
-    <div class="search-bar">
+    <div class="search-bar k8s-page-toolbar">
       <div class="search-inputs">
         <el-input
           v-model="searchName"
@@ -121,114 +117,11 @@
           <el-option label="Worker" value="worker" />
         </el-select>
 
-        <el-button
-          type="warning"
-          :icon="cloudttyInstalled ? Monitor : Download"
-          :loading="cloudttyLoading"
-          @click="handleCloudTTY"
-          class="cloudtty-action-btn"
-        >
-          {{ cloudttyInstalled ? '打开 CloudTTY' : '部署 CloudTTY' }}
-        </el-button>
       </div>
     </div>
 
-    <!-- CloudTTY 部署对话框 -->
-    <el-dialog
-      v-model="cloudttyDialogVisible"
-      title="部署 CloudTTY"
-      width="70%"
-      :close-on-click-modal="false"
-    >
-      <div class="cloudtty-dialog-content">
-        <el-alert
-          title="CloudTTY 是一个 Kubernetes Web Terminal 解决方案"
-          type="info"
-          :closable="false"
-          show-icon
-          style="margin-bottom: 20px"
-        >
-          <template #default>
-            <p>CloudTTY 可以提供更强大的节点 Shell 功能，支持：</p>
-            <ul style="margin: 10px 0; padding-left: 20px">
-              <li>完整的终端模拟</li>
-              <li>文件上传/下载</li>
-              <li>多标签页支持</li>
-              <li>会话审计和录制</li>
-            </ul>
-          </template>
-        </el-alert>
-
-        <div v-if="cloudttyDeploying" class="deploy-status">
-          <el-progress :percentage="deployProgress" :status="deployStatus" />
-          <p style="margin-top: 10px; text-align: center">{{ deployMessage }}</p>
-        </div>
-
-        <div v-else class="deploy-methods">
-          <h4>部署步骤：</h4>
-          <el-steps direction="vertical" :active="1" class="deploy-steps">
-            <el-step title="复制下方命令" />
-            <el-step title="在控制台执行命令" />
-            <el-step title="等待部署完成（约2-3分钟）" />
-            <el-step title="点击已完成部署按钮刷新状态" />
-          </el-steps>
-
-          <h4 style="margin-top: 20px">部署命令：</h4>
-          <div class="code-block-wrapper">
-            <div class="code-line-numbers">
-              <div v-for="line in cloudttyCommandLines" :key="line" class="code-line-number">{{ line }}</div>
-            </div>
-            <textarea
-              readonly
-              :value="cloudttyCommands"
-              class="code-textarea"
-            ></textarea>
-          </div>
-          <el-button
-            type="primary"
-            @click="copyCommands"
-            style="margin-top: 10px"
-          >
-            复制命令
-          </el-button>
-        </div>
-      </div>
-
-      <template #footer>
-        <span class="dialog-footer">
-          <el-button @click="cloudttyDialogVisible = false">关闭</el-button>
-          <el-button
-            type="success"
-            @click="handleDeployComplete"
-          >
-            我已完成部署
-          </el-button>
-        </span>
-      </template>
-    </el-dialog>
-
-    <!-- CloudTTY 终端对话框 -->
-    <el-dialog
-      v-model="cloudttyTerminalVisible"
-      :title="`Shell - ${selectedNode?.name || ''}`"
-      width="70%"
-      :close-on-click-modal="false"
-      @close="handleCloseCloudTTY"
-      class="cloudtty-terminal-dialog"
-    >
-      <div class="cloudtty-terminal-wrapper" @click="focusCloudTTYIframe">
-        <iframe
-          v-if="cloudttyTerminalVisible"
-          id="cloudtty-iframe"
-          class="cloudtty-iframe"
-          frameborder="0"
-          allow="clipboard-read; clipboard-write"
-        ></iframe>
-      </div>
-    </el-dialog>
-
     <!-- 批量操作栏 -->
-    <div v-if="selectedNodes.length > 0" class="batch-actions-bar">
+    <div v-if="selectedNodes.length > 0 && canBatchNodes" class="batch-actions-bar">
       <div class="batch-actions-left">
         <el-checkbox
           v-model="selectAllCurrentPage"
@@ -239,22 +132,22 @@
         </el-checkbox>
       </div>
       <div class="batch-actions-right">
-        <el-button type="primary" :icon="PriceTag" @click="showBatchLabelsDialog" plain>
+        <el-button type="primary" :icon="PriceTag" v-if="can('nodes.update')" @click="showBatchLabelsDialog" plain>
           批量打标签
         </el-button>
-        <el-button type="warning" :icon="WarnTriangleFilled" @click="showBatchTaintsDialog" plain>
+        <el-button type="warning" :icon="WarnTriangleFilled" v-if="can('nodes.update')" @click="showBatchTaintsDialog" plain>
           批量设置污点
         </el-button>
-        <el-button type="info" :icon="CircleClose" @click="handleBatchDrain" plain>
+        <el-button type="info" :icon="CircleClose" :loading="draining" v-if="can('nodes.drain')" @click="handleBatchDrain" plain>
           批量排空
         </el-button>
-        <el-button type="warning" :icon="Warning" @click="handleBatchCordon" plain>
+        <el-button type="warning" :icon="Warning" v-if="can('nodes.update')" @click="handleBatchCordon" plain>
           批量不可调度
         </el-button>
-        <el-button type="success" :icon="CircleCheck" @click="handleBatchUncordon" plain>
+        <el-button type="success" :icon="CircleCheck" v-if="can('nodes.update')" @click="handleBatchUncordon" plain>
           批量可调度
         </el-button>
-        <el-button type="danger" :icon="Delete" @click="handleBatchDelete" plain>
+        <el-button type="danger" :icon="Delete" v-if="can('nodes.delete')" @click="handleBatchDelete" plain>
           批量删除
         </el-button>
         <el-button @click="clearSelection">取消选择</el-button>
@@ -274,7 +167,7 @@
         :cell-style="{ padding: '8px 0' }"
         @selection-change="handleSelectionChange"
       >
-      <el-table-column type="selection" width="55" fixed="left" />
+      <el-table-column v-if="canBatchNodes" type="selection" width="55" fixed="left" />
       <el-table-column label="节点名称" min-width="180" fixed="left">
         <template #header>
           <span class="header-with-icon">
@@ -402,37 +295,41 @@
 
       <el-table-column label="操作" width="75" fixed="right" align="center">
         <template #default="{ row }">
-          <el-dropdown trigger="click" @command="(command: string) => handleActionCommand(command, row)">
+          <el-dropdown v-if="can('nodes.view') || canBatchNodes || can('nodes.shell')" trigger="click" @command="(command: string) => handleActionCommand(command, row)">
             <el-button link class="action-btn">
               <el-icon :size="18"><Edit /></el-icon>
             </el-button>
             <template #dropdown>
               <el-dropdown-menu class="action-dropdown-menu">
-                <el-dropdown-item command="shell">
+                <el-dropdown-item v-if="can('nodes.view')" command="aiops">
+                  <el-icon><MagicStick /></el-icon>
+                  <span>AI 穿透研判</span>
+                </el-dropdown-item>
+                <el-dropdown-item v-if="can('nodes.shell')" command="shell">
                   <el-icon><Monitor /></el-icon>
                   <span>Shell</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="monitor">
+                <el-dropdown-item v-if="can('nodes.view')" command="monitor">
                   <el-icon><DataAnalysis /></el-icon>
                   <span>监控</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="yaml">
+                <el-dropdown-item v-if="can('nodes.view')" command="yaml">
                   <el-icon><Document /></el-icon>
                   <span>YAML</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="drain" divided>
+                <el-dropdown-item v-if="can('nodes.drain')" command="drain" divided>
                   <el-icon><CircleClose /></el-icon>
                   <span>节点排空</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="cordon">
+                <el-dropdown-item v-if="can('nodes.update')" command="cordon">
                   <el-icon><Warning /></el-icon>
                   <span>设为不可调度</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="uncordon">
+                <el-dropdown-item v-if="can('nodes.update')" command="uncordon">
                   <el-icon><CircleCheck /></el-icon>
                   <span>设为可调度</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="delete" divided class="danger-item">
+                <el-dropdown-item v-if="can('nodes.delete')" command="delete" divided class="danger-item">
                   <el-icon><Delete /></el-icon>
                   <span>删除</span>
                 </el-dropdown-item>
@@ -553,14 +450,14 @@
         <div class="dialog-footer">
           <template v-if="labelEditMode">
             <el-button @click="cancelLabelEdit" size="large">取消</el-button>
-            <el-button type="primary" @click="saveLabels" :loading="labelSaving" size="large" class="save-btn">
+            <el-button type="primary" v-if="can('nodes.update')" @click="saveLabels" :loading="labelSaving" size="large" class="save-btn">
               <el-icon v-if="!labelSaving"><Check /></el-icon>
               {{ labelSaving ? '保存中...' : '保存更改' }}
             </el-button>
           </template>
           <template v-else>
             <el-button @click="labelDialogVisible = false" size="large">关闭</el-button>
-            <el-button type="primary" @click="startLabelEdit" :icon="Edit" size="large" class="edit-btn">
+            <el-button type="primary" v-if="can('nodes.update')" @click="startLabelEdit" :icon="Edit" size="large" class="edit-btn">
               编辑标签
             </el-button>
           </template>
@@ -700,14 +597,14 @@
         <div class="dialog-footer">
           <template v-if="taintEditMode">
             <el-button @click="cancelTaintEdit" size="large">取消</el-button>
-            <el-button type="primary" @click="saveTaints" :loading="taintSaving" size="large" class="save-btn">
+            <el-button type="primary" v-if="can('nodes.update')" @click="saveTaints" :loading="taintSaving" size="large" class="save-btn">
               <el-icon v-if="!taintSaving"><Check /></el-icon>
               {{ taintSaving ? '保存中...' : '保存更改' }}
             </el-button>
           </template>
           <template v-else>
             <el-button @click="taintDialogVisible = false" size="large">关闭</el-button>
-            <el-button type="primary" @click="startTaintEdit" :icon="Edit" size="large" class="edit-btn">
+            <el-button type="primary" v-if="can('nodes.update')" @click="startTaintEdit" :icon="Edit" size="large" class="edit-btn">
               编辑污点
             </el-button>
           </template>
@@ -782,7 +679,7 @@
 
       <template #footer>
         <el-button @click="batchLabelDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleBatchLabels" :loading="batchLabelSaving">
+        <el-button type="primary" v-if="can('nodes.update')" @click="handleBatchLabels" :loading="batchLabelSaving">
           确定执行
         </el-button>
       </template>
@@ -861,7 +758,7 @@
 
       <template #footer>
         <el-button @click="batchTaintDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleBatchTaints" :loading="batchTaintSaving">
+        <el-button type="primary" v-if="can('nodes.update')" @click="handleBatchTaints" :loading="batchTaintSaving">
           确定执行
         </el-button>
       </template>
@@ -870,7 +767,7 @@
     <!-- 批量操作结果弹窗 -->
     <el-dialog
       v-model="batchResultDialogVisible"
-      title="批量操作结果"
+      title="节点操作结果"
       width="700px"
       class="batch-result-dialog"
     >
@@ -881,6 +778,15 @@
           </el-tag>
         </div>
         <el-table :data="batchResults" max-height="400" class="result-table">
+          <el-table-column v-if="batchResults.some(result => result.pods?.length)" type="expand">
+            <template #default="{ row }">
+              <el-table :data="row.pods || []" size="small">
+                <el-table-column prop="namespace" label="命名空间" width="150" />
+                <el-table-column prop="name" label="Pod" min-width="180" />
+                <el-table-column prop="message" label="处理结果 / 阻塞原因" min-width="260" />
+              </el-table>
+            </template>
+          </el-table-column>
           <el-table-column prop="nodeName" label="节点名称" width="200" />
           <el-table-column label="状态" width="100" align="center">
             <template #default="{ row }">
@@ -897,38 +803,12 @@
       </template>
     </el-dialog>
 
-    <!-- YAML 编辑弹窗 -->
-    <el-dialog
-      v-model="yamlDialogVisible"
-      :title="`节点 YAML - ${selectedNode?.name || ''}`"
-      width="900px"
-      class="yaml-dialog"
-    >
-      <div class="yaml-dialog-content">
-        <div class="yaml-editor-wrapper">
-          <div class="yaml-line-numbers">
-            <div v-for="line in yamlLineCount" :key="line" class="line-number">{{ line }}</div>
-          </div>
-          <textarea
-            v-model="yamlContent"
-            class="yaml-textarea"
-            placeholder="YAML 内容"
-            spellcheck="false"
-            @input="handleYamlInput"
-            @scroll="handleYamlScroll"
-            ref="yamlTextarea"
-          ></textarea>
-        </div>
-      </div>
-      <template #footer>
-        <div class="dialog-footer">
-          <el-button @click="yamlDialogVisible = false">取消</el-button>
-          <el-button type="primary" class="black-button" @click="handleSaveYAML" :loading="yamlSaving">
-            保存
-          </el-button>
-        </div>
-      </template>
-    </el-dialog>
+    <ResourceYamlDialog
+      v-model:visible="yamlDialogVisible"
+      :target="selectedYamlTarget"
+      :readonly="!can('nodes.update')"
+      @saved="loadNodes"
+    />
 
     <!-- Shell 终端弹窗 -->
     <el-dialog
@@ -946,10 +826,104 @@
         <span></span>
       </template>
     </el-dialog>
+
+    <!-- 节点监控窗口 -->
+    <el-dialog
+      v-model="monitorDrawerVisible"
+      width="min(78vw, 1180px)"
+      top="5vh"
+      destroy-on-close
+      class="node-monitor-dialog"
+      @opened="resizeNodeHistoryChart"
+      @close="handleCloseNodeMonitor"
+    >
+      <template #header>
+        <div class="monitor-dialog-header">
+          <div class="monitor-heading"><span>节点监控 - {{ selectedNode?.name || '' }}</span><small>集群：{{ monitorCluster?.alias || monitorCluster?.name || '—' }}</small></div>
+          <MonitorToolbar v-model:interval="monitorInterval" :admin="monitorAdmin" :refreshing="monitorRefreshing" :history-state="monitorHistoryState" :grafana-url="monitorGrafanaUrl" @refresh="refreshNodeMonitor" @configure="monitorDatasourceVisible = true" />
+        </div>
+      </template>
+      <div class="monitor-drawer-body">
+        <el-skeleton v-if="monitorLoading" :rows="2" animated />
+        <el-empty v-if="!monitorLoading && monitorError && !nodeMonitorOverview" :description="monitorError" />
+
+        <template v-if="monitorDrawerVisible">
+          <el-alert v-if="monitorError && nodeMonitorOverview" :title="`刷新失败，以下为上次结果：${monitorError}`" type="warning" :closable="false" />
+          <MonitorCapabilityAlert :status="nodeMonitorOverview?.source.metricsStatus" :message="nodeMonitorCapabilityMessage" :version="monitorCluster?.version" @retry="refreshNodeMonitor" />
+
+          <MonitorMetricCards :cards="nodeMonitorCards" />
+
+          <section class="monitor-section">
+            <div class="monitor-section-title-row">
+              <div class="monitor-section-title">资源趋势</div>
+              <el-radio-group v-model="monitorHistoryRange" size="small" :disabled="historyLoading">
+                <el-radio-button label="1h">1h</el-radio-button>
+                <el-radio-button label="24h">24h</el-radio-button>
+                <el-radio-button label="7d">7d</el-radio-button>
+                <el-radio-button label="15d">15d</el-radio-button>
+              </el-radio-group>
+            </div>
+            <el-alert v-if="nodeMonitorOverview?.monitoring?.configured && nodeMonitorOverview?.monitoring?.scopeStatus !== 'ready'" :title="nodeMonitorOverview?.monitoring?.message || '历史数据源范围需要管理员确认。'" type="warning" :closable="false" />
+            <el-alert v-if="monitorHistoryConfigured === false" title="历史趋势尚未配置" type="info" :closable="false">
+              <p>配置当前集群的 Prometheus 数据源后，可查询已采集并保留的节点历史指标。</p>
+              <el-button v-if="monitorAdmin" size="small" @click="monitorDatasourceVisible = true">配置 Prometheus</el-button>
+              <span v-else>请联系管理员配置。</span>
+            </el-alert>
+            <MonitorHistoryChart
+              v-else
+              ref="nodeHistoryChartRef"
+              :points="nodeMonitorHistory?.points || []"
+              :loading="historyLoading"
+              :error="historyError"
+              :metrics="nodeMonitorHistory?.metrics"
+              mode="node"
+              height="340px"
+            />
+          </section>
+
+          <div v-if="nodeMonitorOverview" class="monitor-detail-grid">
+            <section class="monitor-section">
+              <div class="monitor-section-title">节点状态</div>
+              <div class="condition-list">
+                <div v-for="condition in nodeMonitorOverview.conditions" :key="condition.type" class="condition-row">
+                  <div>
+                    <strong>{{ condition.type }}</strong>
+                    <span>{{ condition.reason || '-' }}</span>
+                  </div>
+                  <el-tag :type="conditionTagType(condition.status)" size="small">{{ condition.status }}</el-tag>
+                </div>
+              </div>
+            </section>
+
+            <section class="monitor-section">
+              <div class="monitor-section-title">Pod 分布</div>
+              <div v-if="monitorNamespaceRows.length" class="distribution-list">
+                <div v-for="item in monitorNamespaceRows" :key="item.name" class="distribution-row">
+                  <span>{{ item.name }}</span>
+                  <strong>{{ item.count }}</strong>
+                </div>
+              </div>
+              <el-empty v-else description="当前节点暂无 Pod" :image-size="80" />
+            </section>
+          </div>
+
+          <section class="monitor-section">
+            <div class="monitor-section-title">节点事件</div>
+            <MonitorEventsList :events="nodeMonitorOverview?.events || []" empty-text="当前节点暂无事件" />
+          </section>
+
+        </template>
+      </div>
+    </el-dialog>
+    <ClusterDatasourceDialog v-model="monitorDatasourceVisible" :cluster-id="selectedClusterId" :cluster-name="monitorCluster?.alias || monitorCluster?.name" @saved="monitorDatasourceSaved" />
+    <ResourceOperationsDrawer v-model="operationDrawerVisible" :operation-id="currentOperationId" />
   </div>
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
+import { rememberNodeSnapshot } from './nodeDetailSnapshot'
 import { ref, onMounted, computed, onUnmounted, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -958,6 +932,19 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
+import MonitorCapabilityAlert from './components/MonitorCapabilityAlert.vue'
+import MonitorEventsList from './components/MonitorEventsList.vue'
+import MonitorHistoryChart from './components/MonitorHistoryChart.vue'
+import MonitorMetricCards from './components/MonitorMetricCards.vue'
+import MonitorToolbar from './components/MonitorToolbar.vue'
+import ClusterDatasourceDialog from './components/ClusterDatasourceDialog.vue'
+import { useMonitorChannel } from './composables/useMonitorChannel'
+import { usePermissionStore } from '@/stores/permission'
+import { useKubernetesAccess } from './composables/useKubernetesAccess'
+import ResourceYamlDialog from './components/ResourceYamlDialog.vue'
+import ResourceOperationsDrawer from './components/ResourceOperationsDrawer.vue'
+import { newOperationKey, submitResourceAction } from '@/api/resourceOperations'
+import { useAIOpsDrawerStore } from '@/stores/aiopsDrawer'
 import {
   Search,
   PriceTag,
@@ -978,19 +965,37 @@ import {
   DataAnalysis,
   Document,
   CircleClose,
-  Setting,
   Delete,
   Warning,
+  MagicStick,
   Plus,
-  Check,
-  Download
+  Check
 } from '@element-plus/icons-vue'
-import { getClusterList, type Cluster, getNodes, type NodeInfo } from '@/api/kubernetes'
+import {
+  getClusterList,
+  getGrafanaLink,
+  getNodeMonitorHistory,
+  getNodeMonitorOverview,
+  getNodes,
+  type Cluster,
+  type NodeMonitorHistory,
+  type NodeInfo,
+  type NodeMonitorOverview,
+  type ResourceYamlTarget
+} from '@/api/kubernetes'
 
 const loading = ref(false)
 const router = useRouter()
 const clusterList = ref<Cluster[]>([])
 const selectedClusterId = ref<number>()
+const { access: resourceAccess, loading: accessLoading, error: accessError, refresh: refreshAccess, can } = useKubernetesAccess(selectedClusterId)
+const canBatchNodes = computed(() => ['nodes.update', 'nodes.drain', 'nodes.delete'].some(action => can(action)))
+const openMyPermissions = () => router.push({ path: '/kubernetes/access', query: { clusterId: String(selectedClusterId.value || ''), tab: 'mine' } })
+const requireNodeAccess = (action: string) => {
+  if (can(action)) return true
+  ElMessage.warning(accessLoading.value ? '正在加载权限，请稍后重试' : '没有此操作权限，可在「我的权限」中查看授权范围')
+  return false
+}
 const nodeList = ref<NodeInfo[]>([])
 
 // 批量操作相关
@@ -1003,7 +1008,15 @@ const batchTaintDialogVisible = ref(false)
 const batchResultDialogVisible = ref(false)
 const batchLabelSaving = ref(false)
 const batchTaintSaving = ref(false)
-const batchResults = ref<{ nodeName: string; success: boolean; message: string }[]>([])
+const batchResults = ref<{
+  nodeName: string
+  success: boolean
+  message: string
+  pods?: { namespace: string; name: string; status: string; message: string }[]
+}[]>([])
+const draining = ref(false)
+const operationDrawerVisible = ref(false), currentOperationId = ref('')
+let drainAttempt = { signature: '', key: '' }
 
 const batchLabelForm = ref({
   operation: 'add',
@@ -1023,7 +1036,14 @@ const searchRole = ref('')
 // 分页状态
 const currentPage = ref(1)
 const pageSize = ref(10)
-const paginationStorageKey = ref('nodes_pagination')
+
+const pagePreferences = useKubernetesPreferences({ page: 'nodes', cluster: selectedClusterId, fields: {
+  pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value >= 1 && value <= 1000 }),
+  currentPage: preferenceField(currentPage, { session: true, validate: value => Number.isInteger(value) && value > 0 }),
+  searchName: preferenceField(searchName, { session: true }),
+  searchStatus,
+  searchRole
+}, onReset: () => { currentPage.value = 1 } })
 
 // 标签弹窗
 const labelDialogVisible = ref(false)
@@ -1043,10 +1063,58 @@ const taintOriginalYaml = ref('')
 
 // YAML 编辑弹窗
 const yamlDialogVisible = ref(false)
-const yamlContent = ref('')
-const yamlSaving = ref(false)
 const selectedNode = ref<NodeInfo | null>(null)
-const yamlTextarea = ref<HTMLTextAreaElement | null>(null)
+const selectedYamlTarget = ref<ResourceYamlTarget | null>(null)
+
+// 节点监控窗口
+const monitorDrawerVisible = ref(false)
+const monitorHistoryRange = ref('1h')
+const nodeHistoryChartRef = ref<{ resize: () => void } | null>(null)
+const monitorInterval = ref(15)
+const monitorHistoryInterval = computed(() => monitorInterval.value ? 60 : 0)
+const monitorDatasourceVisible = ref(false)
+const platformPermissions = usePermissionStore()
+const monitorAdmin = computed(() => platformPermissions.has('kubernetes:datasource:manage'))
+const monitorCluster = computed(() => clusterList.value.find(cluster => cluster.id === selectedClusterId.value))
+const monitorIdentity = () => `${selectedClusterId.value}/${selectedNode.value?.name}`
+const monitorEnabled = () => monitorDrawerVisible.value && !!selectedClusterId.value && !!selectedNode.value
+const currentMonitor = useMonitorChannel<NodeMonitorOverview>({
+  enabled: monitorEnabled, identity: monitorIdentity, interval: monitorInterval,
+  retryDelay: result => result?.source.metricsStatus?.state === 'not_provided' ? 60 : undefined,
+  merge: (previous, incoming) => ({ ...incoming, events: incoming.events ?? (previous?.node.uid === incoming.node.uid ? previous?.events : []) ?? [] }),
+  fetch: (signal, { silent }) => getNodeMonitorOverview(selectedClusterId.value!, selectedNode.value!.name, { signal, includeDetails: !silent })
+})
+const nodeMonitorOverview = currentMonitor.data
+const monitorLoading = currentMonitor.loading
+const monitorError = currentMonitor.error
+const historyMonitor = useMonitorChannel<NodeMonitorHistory>({
+  enabled: () => monitorEnabled() && ![401, 403, 404].includes(currentMonitor.errorStatus.value || 0), identity: () => `${monitorIdentity()}/${monitorHistoryRange.value}`, interval: monitorHistoryInterval,
+  fetch: signal => getNodeMonitorHistory(selectedClusterId.value!, selectedNode.value!.name, monitorHistoryRange.value, { signal })
+})
+const nodeMonitorHistory = historyMonitor.data
+watch(() => nodeMonitorOverview.value?.node.uid, (identity, previous) => {
+  if (identity && previous && identity !== previous) void historyMonitor.refresh(true)
+})
+const historyLoading = historyMonitor.loading
+const historyError = computed(() => historyMonitor.error.value || (historyMonitor.data.value?.status === 'error' ? historyMonitor.data.value?.message : '') || '')
+const grafanaMonitor = useMonitorChannel({
+  enabled: () => monitorEnabled() && nodeMonitorOverview.value?.monitoring?.grafanaSupported === true, identity: () => `${monitorIdentity()}/${monitorHistoryRange.value}`, interval: ref(0),
+  fetch: signal => getGrafanaLink(selectedClusterId.value!, { resourceType: 'node', name: selectedNode.value!.name, range: monitorHistoryRange.value }, { signal })
+})
+const monitorGrafanaUrl = computed(() => grafanaMonitor.data.value?.supported && /^https?:\/\//.test(grafanaMonitor.data.value.url || '') ? grafanaMonitor.data.value.url : '')
+const monitorRefreshing = computed(() => currentMonitor.refreshing.value || historyMonitor.refreshing.value)
+const monitorHistoryConfigured = computed(() => nodeMonitorOverview.value?.monitoring?.configured ?? nodeMonitorOverview.value?.source.prometheusConfigured ?? nodeMonitorOverview.value?.source.prometheusAvailable)
+const monitorHistoryState = computed(() => {
+  if (historyLoading.value) return '查询中'
+  const status = nodeMonitorHistory.value?.status
+  if (monitorHistoryConfigured.value === false) return '未配置'
+  if (status === 'error' || historyMonitor.error.value) return '查询异常'
+  if (status === 'partial') return '部分可用'
+  if (status === 'ready' || nodeMonitorHistory.value?.points?.some(point => typeof point.cpuUsage === 'number' || typeof point.memoryUsage === 'number')) return '可用'
+  return historyError.value ? '查询异常 / 待配置' : '暂无数据'
+})
+const refreshNodeMonitor = () => { void currentMonitor.refresh(); void historyMonitor.refresh(); void grafanaMonitor.refresh() }
+const monitorDatasourceSaved = () => { void currentMonitor.refresh(true); void historyMonitor.refresh(true); void grafanaMonitor.refresh(true) }
 
 // Shell 终端弹窗
 const shellDialogVisible = ref(false)
@@ -1055,76 +1123,46 @@ let terminal: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let ws: WebSocket | null = null
 
-// CloudTTY 相关状态
-const cloudttyInstalled = ref(false)
-const cloudttyLoading = ref(false)
-const cloudttyDialogVisible = ref(false)
-const cloudttyTerminalVisible = ref(false)
-const cloudttyDeploying = ref(false)
-const deployProgress = ref(0)
-const deployStatus = ref<'success' | 'exception' | ''>('')
-const deployMessage = ref('')
-const deployMethod = ref('auto')
-const cloudttyCommands = ref(`#1、安装并等待 Pod 运行起来
-helm repo add cloudtty https://cloudtty.github.io/cloudtty
-helm repo update
-helm install cloudtty-operator cloudtty/cloudtty \\
-  --version 0.5.0 \\
-  --create-namespace \\
-  --namespace cloudtty-system
-
-#2、创建 cloudshell.yaml
-cat <<EOF > cloudshell.yaml
-apiVersion: cloudshell.cloudtty.io/v1alpha1
-kind: CloudShell
-metadata:
-  name: permanent-terminal
-  namespace: cloudtty-system
-spec:
-  # 命令 - 使用交互式 bash
-  commandAction: "bash -il"
-  # 暴露方式
-  exposureMode: NodePort
-  # 单次连接模式 - false 表示允许多次连接
-  once: false
-  # 不自动清理
-  cleanup: false
-  ttlSecondsAfterStarted: 315360000
-  # 允许 URL 参数
-  urlArg: true
-  # 环境变量 - 配置 ttyd 参数
-  env:
-  - name: TTYD_WRITABLE
-    value: "true"
-  - name: TTYD_SERVER_BUFFER_SIZE
-    value: "4096"
-  - name: TTYD_CLIENT_BUFFER_SIZE
-    value: "4096"
-  # ttyd 客户端选项
-  ttydClientOptions:
-    fontSize: "14"
-    fontFamily: "Monaco, Menlo, Consolas, 'Courier New', monospace"
-    cursorBlink: "true"
-    rendererType: "canvas"
-  # 镜像
-  image: "cloudshell/cloudshell:latest"
-EOF
-
-kubectl apply -f cloudshell.yaml
-
-#3、观察 CR 状态，获取访问接入点
-kubectl get cloudshell -w`)
-
-// 计算YAML行数
-const yamlLineCount = computed(() => {
-  if (!yamlContent.value) return 1
-  return yamlContent.value.split('\n').length
+const monitorNamespaceRows = computed(() => {
+  const distribution = nodeMonitorOverview.value?.pods.namespaceDistribution || {}
+  return Object.entries(distribution)
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count)
 })
 
-// 计算CloudTTY命令行数
-const cloudttyCommandLines = computed(() => {
-  if (!cloudttyCommands.value) return 1
-  return cloudttyCommands.value.split('\n').length
+const nodeMonitorCapabilityMessage = computed(() => nodeMonitorOverview.value && !nodeMonitorOverview.value.source.metricsStatus && !nodeMonitorOverview.value.source.metricsApiAvailable ? '暂时无法确认节点资源指标服务状态，请重新检测。' : '')
+
+const nodeMonitorCards = computed(() => {
+  const overview = nodeMonitorOverview.value
+  if (!overview) return []
+  return [
+    {
+      label: 'CPU',
+      value: formatMilliCPU(overview.cpu.usedMilli),
+      progress: overview.cpu.usagePercent,
+      progressLabel: '占可分配 CPU',
+      sub: `可分配 ${formatMilliCPU(overview.cpu.allocatableMilli)}`
+    },
+    {
+      label: '内存',
+      value: formatBytes(overview.memory.usedBytes),
+      progress: overview.memory.usagePercent,
+      progressLabel: '占可分配内存',
+      sub: `可分配 ${formatBytes(overview.memory.allocatableBytes)}`
+    },
+    {
+      label: 'Pod',
+      value: `${overview.pods.used}/${overview.pods.capacity}`,
+      progress: overview.pods.usagePercent,
+      progressLabel: '占 Pod 容量',
+      sub: '当前节点 Pod 使用量'
+    },
+    {
+      label: '当前指标数据源',
+      value: overview.source.metricsApiAvailable ? 'Metrics API' : '暂不可用',
+      sub: `采样于 ${formatDateTime(overview.source.metricsStatus?.sampledAt)}`
+    }
+  ]
 })
 
 // 过滤后的节点列表
@@ -1298,6 +1336,39 @@ const formatMemoryWithUsage = (node: NodeInfo) => {
   return `内存:${used}/${total}`
 }
 
+const formatMilliCPU = (milli?: number | null) => {
+  if (milli == null || !Number.isFinite(milli)) return '—'
+  if (milli === 0) return '0m'
+  if (milli < 1000) return `${milli}m`
+  return `${(milli / 1000).toFixed(2)} 核`
+}
+
+const formatBytes = (bytes?: number | null) => {
+  if (bytes == null || !Number.isFinite(bytes)) return '—'
+  if (bytes === 0) return '0 B'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value = value / 1024
+    index++
+  }
+  return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`
+}
+
+const formatDateTime = (value?: string) => {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString()
+}
+
+const conditionTagType = (status: string) => {
+  if (status === 'True') return 'success'
+  if (status === 'False') return 'info'
+  return 'warning'
+}
+
 // 获取角色文本
 const getRoleText = (role: string | undefined) => {
   if (!role) return 'Worker'
@@ -1335,6 +1406,8 @@ const showLabels = (row: NodeInfo) => {
 
 // 开始编辑标签
 const startLabelEdit = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   try {
@@ -1356,6 +1429,7 @@ const startLabelEdit = async () => {
       value: label.value
     }))
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     labelEditMode.value = true
   } catch (error) {
     ElMessage.error('获取节点信息失败')
@@ -1380,6 +1454,8 @@ const removeEditLabel = (index: number) => {
 
 // 保存标签
 const saveLabels = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   // 验证标签 - 只验证 key，value 可以为空
@@ -1444,6 +1520,7 @@ ${labelsStr}
 `
 
     // 调用 API 保存
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const response = await axios.put(
       `/api/v1/plugins/kubernetes/resources/nodes/${nodeName}/yaml`,
       {
@@ -1477,6 +1554,7 @@ ${labelsStr}
 
 // 跳转到节点详情页
 const goToNodeDetail = (row: NodeInfo) => {
+  if (selectedClusterId.value) rememberNodeSnapshot(selectedClusterId.value, row)
   const cluster = clusterList.value.find(c => c.id === selectedClusterId.value)
   router.push({
     name: 'K8sNodeDetail',
@@ -1506,6 +1584,8 @@ const showTaints = (row: NodeInfo) => {
 
 // 开始编辑污点
 const startTaintEdit = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   try {
@@ -1528,6 +1608,7 @@ const startTaintEdit = async () => {
       effect: taint.effect
     }))
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     taintEditMode.value = true
   } catch (error) {
     ElMessage.error('获取节点信息失败')
@@ -1552,6 +1633,8 @@ const removeEditTaint = (index: number) => {
 
 // 保存污点
 const saveTaints = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   // 验证污点
@@ -1676,6 +1759,7 @@ const saveTaints = async () => {
     const updatedYaml = updatedLines.join('\n')
 
     // 调用 API 保存
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     await axios.put(
       `/api/v1/plugins/kubernetes/resources/nodes/${nodeName}/yaml`,
       {
@@ -1734,37 +1818,9 @@ const copyToClipboard = async (text: string, type: string) => {
   }
 }
 
-// 保存分页状态到 localStorage
-const savePaginationState = () => {
-  try {
-    localStorage.setItem(paginationStorageKey.value, JSON.stringify({
-      currentPage: currentPage.value,
-      pageSize: pageSize.value
-    }))
-  } catch (error) {
-    // 保存分页状态失败
-  }
-}
-
-// 从 localStorage 恢复分页状态
-const restorePaginationState = () => {
-  try {
-    const saved = localStorage.getItem(paginationStorageKey.value)
-    if (saved) {
-      const state = JSON.parse(saved)
-      currentPage.value = state.currentPage || 1
-      pageSize.value = state.pageSize || 10
-    }
-  } catch (error) {
-    currentPage.value = 1
-    pageSize.value = 10
-  }
-}
-
 // 处理页码变化
 const handlePageChange = (page: number) => {
   currentPage.value = page
-  savePaginationState()
 }
 
 // 处理每页数量变化
@@ -1774,7 +1830,6 @@ const handleSizeChange = (size: number) => {
   if (currentPage.value > maxPage) {
     currentPage.value = maxPage || 1
   }
-  savePaginationState()
 }
 
 // 加载集群列表
@@ -1783,14 +1838,7 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0) {
-      const savedClusterId = localStorage.getItem('nodes_selected_cluster_id')
-      if (savedClusterId) {
-        const savedId = parseInt(savedClusterId)
-        const exists = clusterList.value.some(c => c.id === savedId)
-        selectedClusterId.value = exists ? savedId : clusterList.value[0].id
-      } else {
-        selectedClusterId.value = clusterList.value[0].id
-      }
+      selectedClusterId.value = pagePreferences.resolveCluster(clusterList.value)
       await loadNodes()
     }
   } catch (error) {
@@ -1800,9 +1848,9 @@ const loadClusters = async () => {
 
 // 切换集群
 const handleClusterChange = async () => {
-  if (selectedClusterId.value) {
-    localStorage.setItem('nodes_selected_cluster_id', selectedClusterId.value.toString())
-  }
+  monitorDrawerVisible.value = false
+  nodeMonitorOverview.value = null
+  monitorError.value = ''
   // 切换集群时重置分页
   currentPage.value = 1
   await loadNodes()
@@ -1816,8 +1864,8 @@ const loadNodes = async () => {
   try {
     const data = await getNodes(selectedClusterId.value)
     nodeList.value = data || []
-    // 恢复分页状态
-    restorePaginationState()
+    // Warm the detail route while the user is choosing a node.
+    void import('./NodeDetail.vue').catch(() => {})
   } catch (error) {
     nodeList.value = []
     ElMessage.error('获取节点列表失败')
@@ -1830,7 +1878,6 @@ const loadNodes = async () => {
 const handleSearch = () => {
   // 搜索时重置到第一页
   currentPage.value = 1
-  savePaginationState()
 }
 
 // 查看详情
@@ -1838,16 +1885,43 @@ const handleViewDetails = (row: NodeInfo) => {
   ElMessage.info('详情功能开发中...')
 }
 
+const openNodeMonitor = (row: NodeInfo) => {
+  if (!requireNodeAccess('nodes.view')) return
+  if (!selectedClusterId.value) { ElMessage.warning('请先选择集群'); return }
+  selectedNode.value = row
+  monitorHistoryRange.value = '1h'
+  monitorDrawerVisible.value = true
+}
+const handleCloseNodeMonitor = () => { monitorDrawerVisible.value = false }
+watch(selectedClusterId, () => { handleCloseNodeMonitor(); monitorDatasourceVisible.value = false })
+
+const resizeNodeHistoryChart = () => {
+  nodeHistoryChartRef.value?.resize()
+}
+
 // 处理下拉菜单命令
+const aiopsDrawerStore = useAIOpsDrawerStore()
 const handleActionCommand = (command: string, row: NodeInfo) => {
+  const action = ({ aiops: 'nodes.view', shell: 'nodes.shell', monitor: 'nodes.view', yaml: 'nodes.view', drain: 'nodes.drain', cordon: 'nodes.update', uncordon: 'nodes.update', delete: 'nodes.delete', schedule: 'nodes.update' } as Record<string, string>)[command]
+  if (!action || !requireNodeAccess(action)) return
   selectedNode.value = row
 
   switch (command) {
+    case 'aiops':
+      if (selectedClusterId.value) {
+        aiopsDrawerStore.open({
+          scenario: 'k8s_node',
+          clusterId: selectedClusterId.value,
+          resourceKind: 'Node',
+          resourceName: row.name,
+        })
+      }
+      break
     case 'shell':
       handleShell()
       break
     case 'monitor':
-      ElMessage.info('监控功能开发中...')
+      openNodeMonitor(row)
       break
     case 'yaml':
       handleShowYAML()
@@ -1872,11 +1946,16 @@ const handleActionCommand = (command: string, row: NodeInfo) => {
 
 // 节点排空
 const handleDrainNode = async () => {
-  if (!selectedNode.value) return
+  if (!requireNodeAccess('nodes.drain')) return
+  const actionClusterId = selectedClusterId.value
+  if (!selectedNode.value || !selectedClusterId.value || draining.value) return
+  const node = selectedNode.value, clusterId = selectedClusterId.value
+  const nodeName = node.name
+  if (!node.uid || !node.resourceVersion) { ElMessage.warning('节点身份缺失，请刷新列表后重试'); return }
 
   try {
     await ElMessageBox.confirm(
-      `确定要排空节点 ${selectedNode.value.name} 吗？这将会驱逐该节点上的所有 Pod。`,
+      `确定要提交节点 ${nodeName} 的排空任务吗？预检查通过后将禁止调度并按 PDB 约束驱逐 Pod。跳过 DaemonSet 和静态 Pod；本地卷或无控制器 Pod 会阻止操作。任务进度可持续查看。节点排空后保持不可调度，替代副本是否就绪需另行检查。`,
       '节点排空确认',
       {
         confirmButtonText: '确定',
@@ -1886,29 +1965,29 @@ const handleDrainNode = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.drain')) return
     // 用户确认后执行排空
-    const token = localStorage.getItem('token')
-    await axios.post(
-      `/api/v1/plugins/kubernetes/resources/nodes/${selectedNode.value.name}/drain`,
-      {
-        clusterId: selectedClusterId.value
-      },
-      {
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-
-    ElMessage.success('节点排空成功')
-    await loadNodes()
+    draining.value = true
+    const target = { clusterId, apiGroup: '', version: 'v1', resource: 'nodes', kind: 'Node', namespace: '', name: nodeName, uid: node.uid, resourceVersion: node.resourceVersion }
+    const signature = JSON.stringify(target)
+    if (drainAttempt.signature !== signature) drainAttempt = { signature, key: newOperationKey() }
+    const operation = await submitResourceAction(clusterId, { action: 'node-drain', target, parameters: {}, idempotencyKey: drainAttempt.key })
+    drainAttempt = { signature: '', key: '' }
+    currentOperationId.value = operation.id; operationDrawerVisible.value = true
+    ElMessage.success('节点排空任务已提交，请查看驱逐进度和结果')
   } catch (error: any) {
-    if (error !== 'cancel') {
-      ElMessage.error(`节点排空失败: ${error.response?.data?.message || error.message}`)
+    if (error !== 'cancel' && error !== 'close') {
+      ElMessage.error(`节点排空提交失败: ${error.response?.data?.message || error.message}`)
     }
+  } finally {
+    draining.value = false
   }
 }
 
 // 设为不可调度
 const handleCordonNode = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   try {
@@ -1923,6 +2002,7 @@ const handleCordonNode = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const token = localStorage.getItem('token')
     await axios.post(
       `/api/v1/plugins/kubernetes/resources/nodes/${selectedNode.value.name}/cordon`,
@@ -1945,6 +2025,8 @@ const handleCordonNode = async () => {
 
 // 设为可调度
 const handleUncordonNode = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   try {
@@ -1959,6 +2041,7 @@ const handleUncordonNode = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const token = localStorage.getItem('token')
     await axios.post(
       `/api/v1/plugins/kubernetes/resources/nodes/${selectedNode.value.name}/uncordon`,
@@ -1981,6 +2064,8 @@ const handleUncordonNode = async () => {
 
 // 删除节点
 const handleDeleteNode = async () => {
+  if (!requireNodeAccess('nodes.delete')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNode.value) return
 
   try {
@@ -1995,6 +2080,7 @@ const handleDeleteNode = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.delete')) return
     const token = localStorage.getItem('token')
     await axios.delete(
       `/api/v1/plugins/kubernetes/resources/nodes/${selectedNode.value.name}?clusterId=${selectedClusterId.value}`,
@@ -2013,150 +2099,37 @@ const handleDeleteNode = async () => {
 }
 
 // 显示 YAML 编辑器
-const handleShowYAML = async () => {
+const handleShowYAML = () => {
+  if (!requireNodeAccess('nodes.view')) return
   if (!selectedNode.value) return
-
-  try {
-    const token = localStorage.getItem('token')
-    const clusterId = selectedClusterId.value
-    const nodeName = selectedNode.value.name
-
-    const response = await axios.get(
-      `/api/v1/plugins/kubernetes/resources/nodes/${nodeName}/yaml?clusterId=${clusterId}`,
-      {
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-
-    yamlContent.value = response.data.data?.yaml || ''
-    yamlDialogVisible.value = true
-  } catch (error: any) {
-    ElMessage.error(`获取 YAML 失败: ${error.response?.data?.message || error.message}`)
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
   }
-}
 
-// 保存 YAML
-const handleSaveYAML = async () => {
-  if (!selectedNode.value) return
-
-  yamlSaving.value = true
-  try {
-    const token = localStorage.getItem('token')
-    await axios.put(
-      `/api/v1/plugins/kubernetes/resources/nodes/${selectedNode.value.name}/yaml`,
-      {
-        clusterId: selectedClusterId.value,
-        yaml: yamlContent.value
-      },
-      {
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-    ElMessage.success('保存成功')
-    yamlDialogVisible.value = false
-    await loadNodes()
-  } catch (error) {
-    ElMessage.error('保存 YAML 失败')
-  } finally {
-    yamlSaving.value = false
+  selectedYamlTarget.value = {
+    clusterId: selectedClusterId.value,
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'nodes',
+    kind: 'Node',
+    namespaced: false,
+    name: selectedNode.value.name
   }
-}
-
-// YAML编辑器输入处理
-const handleYamlInput = () => {
-  // 输入时自动调整滚动
-}
-
-// YAML编辑器滚动处理（同步行号滚动）
-const handleYamlScroll = (e: Event) => {
-  const target = e.target as HTMLTextAreaElement
-  const lineNumbers = document.querySelector('.yaml-line-numbers') as HTMLElement
-  if (lineNumbers) {
-    lineNumbers.scrollTop = target.scrollTop
-  }
+  yamlDialogVisible.value = true
 }
 
 // 打开 Shell 终端
-const handleShell = async () => {
+const handleShell = () => {
+  if (!requireNodeAccess('nodes.shell')) return
   if (!selectedNode.value) return
-
-  try {
-    const token = localStorage.getItem('token')
-
-    // 先获取CloudTTY的Service信息
-    const serviceResponse = await axios.get(
-      `/api/v1/plugins/kubernetes/cloudtty/service`,
-      {
-        params: {
-          clusterId: selectedClusterId.value
-        },
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-
-    if (serviceResponse.data.code !== 0) {
-      ElMessage.error('CloudTTY服务未找到，请先部署CloudTTY')
-      return
-    }
-
-    const service = serviceResponse.data.data
-    if (!service) {
-      ElMessage.error('CloudTTY服务信息不完整，请检查CloudTTY是否正确部署')
-      return
-    }
-    const nodeIp = service.nodeIP || selectedNode.value.internalIP
-    const port = service.port || 30000
-    const path = service.path || '/cloudtty'
-
-    // 构建CloudTTY访问地址
-    // CloudTTY NodePort 模式下，直接访问服务地址即可
-    const cloudttyUrl = `http://${nodeIp}:${port}/`
-
-    // 打开 CloudTTY 终端对话框
-    cloudttyTerminalVisible.value = true
-
-    nextTick(() => {
-      const iframe = document.getElementById('cloudtty-iframe') as HTMLIFrameElement
-      if (iframe) {
-        iframe.src = cloudttyUrl
-        // 添加焦点处理，确保 iframe 可以接收键盘输入
-        iframe.addEventListener('load', () => {
-          try {
-            iframe.contentWindow?.focus()
-          } catch (e) {
-            // 无法设置 iframe 焦点
-          }
-        })
-      }
-    })
-  } catch (error: any) {
-    ElMessage.error('无法连接到CloudTTY服务: ' + (error.response?.data?.message || error.message))
-  }
-}
-
-// 关闭 CloudTTY 终端
-const handleCloseCloudTTY = () => {
-  const iframe = document.getElementById('cloudtty-iframe') as HTMLIFrameElement
-  if (iframe) {
-    iframe.src = '' // 清空iframe以停止加载
-  }
-  cloudttyTerminalVisible.value = false
-}
-
-// 聚焦 CloudTTY iframe
-const focusCloudTTYIframe = () => {
-  const iframe = document.getElementById('cloudtty-iframe') as HTMLIFrameElement
-  if (iframe && iframe.contentWindow) {
-    try {
-      iframe.contentWindow.focus()
-    } catch (e) {
-      // 无法聚焦 iframe
-    }
-  }
+  shellDialogVisible.value = true
 }
 
 // Shell 终端初始化
 const handleShellOpened = async () => {
+  if (!requireNodeAccess('nodes.shell')) return
   await nextTick()
   const container = terminalRef.value
   if (!container || !selectedNode.value) return
@@ -2167,9 +2140,10 @@ const handleShellOpened = async () => {
   // 创建终端实例
   terminal = new Terminal({
     theme: {
-      background: '#000000',
-      foreground: '#d4af37',
-      cursor: '#d4af37'
+      background: '#ffffff',
+      foreground: '#111827',
+      cursor: '#111827',
+      selectionBackground: '#e5e7eb'
     },
     fontFamily: 'Monaco, Menlo, Courier New, monospace',
     fontSize: 14,
@@ -2188,11 +2162,13 @@ const handleShellOpened = async () => {
   terminal.open(container)
   fitAddon.fit()
 
-  // 建立WebSocket连接
-  const token = localStorage.getItem('token')
-  const wsUrl = `ws://localhost:9876/api/v1/plugins/kubernetes/shell/nodes/${selectedNode.value.name}?clusterId=${selectedClusterId.value}&token=${token}`
+  // 建立WebSocket连接（使用子协议携带令牌，不在 URL 查询串暴露凭据）
+  const token = (localStorage.getItem('token') || '').trim()
+  const wsUrl = new URL(`/api/v1/plugins/kubernetes/shell/nodes/${encodeURIComponent(selectedNode.value.name)}`, window.location.origin)
+  wsUrl.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  wsUrl.searchParams.set('clusterId', String(selectedClusterId.value || ''))
 
-  ws = new WebSocket(wsUrl)
+  ws = token ? new WebSocket(wsUrl.toString(), ['opshub-terminal-v1', `opshub-bearer.${token}`]) : new WebSocket(wsUrl.toString())
 
   ws.onopen = () => {
     shellTerminal.writeln('连接成功...\r\n')
@@ -2240,61 +2216,6 @@ const handleCloseShell = () => {
     fitAddon = null
   }
   shellDialogVisible.value = false
-}
-
-// 检查 CloudTTY 是否已安装
-const checkCloudTTY = async () => {
-  try {
-    const token = localStorage.getItem('token')
-    const response = await axios.get(
-      `/api/v1/plugins/kubernetes/cloudtty/status`,
-      {
-        params: { clusterId: selectedClusterId.value },
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-    cloudttyInstalled.value = response.data.data?.installed || false
-  } catch (error) {
-    // CloudTTY check failed
-  }
-}
-
-// 处理 CloudTTY 按钮
-const handleCloudTTY = () => {
-  cloudttyDialogVisible.value = true
-}
-
-// 开始部署
-const startDeploy = async () => {
-  // 自动部署改为提示用户使用手动部署
-  deployMethod.value = 'manual'
-  await copyCommands()
-  ElMessage.success('命令已复制，请在控制台执行')
-}
-
-// 复制命令
-const copyCommands = () => {
-  navigator.clipboard.writeText(cloudttyCommands.value)
-  ElMessage.success('命令已复制到剪贴板')
-}
-
-// 处理部署完成
-const handleDeployComplete = async () => {
-  cloudttyLoading.value = true
-  await checkCloudTTY()
-  cloudttyLoading.value = false
-
-  if (cloudttyInstalled.value) {
-    ElMessage.success('CloudTTY 部署成功！')
-    cloudttyDialogVisible.value = false
-  } else {
-    ElMessage.warning('未检测到 CloudTTY，请确认部署已完成')
-  }
-}
-
-// 打开 CloudTTY (已废弃，使用对话框替代)
-const openCloudTTY = () => {
-  ElMessage.info('请手动部署 CloudTTY 或使用自动部署功能')
 }
 
 // 批量操作相关函数
@@ -2373,6 +2294,7 @@ watch(paginatedNodeList, () => {
 
 // 显示批量标签对话框
 const showBatchLabelsDialog = () => {
+  if (!requireNodeAccess('nodes.update')) return
   batchLabelForm.value = {
     operation: 'add',
     labels: [{ key: '', value: '' }]
@@ -2396,6 +2318,8 @@ const removeBatchLabel = (index: number) => {
 
 // 处理批量标签
 const handleBatchLabels = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   const validLabels = batchLabelForm.value.labels.filter(l => l.key.trim() !== '')
   if (validLabels.length === 0) {
     ElMessage.warning('请至少填写一个有效的标签')
@@ -2418,6 +2342,7 @@ const handleBatchLabels = async () => {
       labelsMap[l.key] = l.value
     })
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/labels',
       {
@@ -2444,6 +2369,7 @@ const handleBatchLabels = async () => {
 
 // 显示批量污点对话框
 const showBatchTaintsDialog = () => {
+  if (!requireNodeAccess('nodes.update')) return
   batchTaintForm.value = {
     operation: 'add',
     taints: [{ key: '', value: '', effect: 'NoSchedule' }]
@@ -2467,6 +2393,8 @@ const removeBatchTaint = (index: number) => {
 
 // 处理批量污点
 const handleBatchTaints = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   const validTaints = batchTaintForm.value.taints.filter(t => t.key.trim() !== '')
   if (validTaints.length === 0) {
     ElMessage.warning('请至少填写一个有效的污点')
@@ -2476,6 +2404,7 @@ const handleBatchTaints = async () => {
   batchTaintSaving.value = true
   try {
     const token = localStorage.getItem('token')
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/taints',
       {
@@ -2502,9 +2431,14 @@ const handleBatchTaints = async () => {
 
 // 批量排空
 const handleBatchDrain = async () => {
+  if (!requireNodeAccess('nodes.drain')) return
+  const actionClusterId = selectedClusterId.value
+  if (draining.value || !selectedNodes.value.length) return
+  const nodeNames = selectedNodes.value.map(n => n.name)
+  let submitted = false
   try {
     await ElMessageBox.confirm(
-      `确定要排空选中的 ${selectedNodes.value.length} 个节点吗？这将会驱逐这些节点上的所有 Pod。`,
+      `确定要依次排空选中的 ${nodeNames.length} 个节点吗？当前批量排空需要保持页面等待结果，整个请求最多等待 45 秒；每个节点预检查后禁止调度，再按 PDB 约束驱逐 Pod，任一节点未完成就停止后续节点。节点保持不可调度，替代副本是否就绪需另行检查。单节点排空可使用持久任务跟踪。`,
       '批量排空确认',
       {
         confirmButtonText: '确定',
@@ -2514,30 +2448,40 @@ const handleBatchDrain = async () => {
       }
     )
 
+    draining.value = true
+    submitted = true
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.drain')) return
     const token = localStorage.getItem('token')
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/drain',
       {
         clusterId: selectedClusterId.value,
-        nodeNames: selectedNodes.value.map(n => n.name)
+        nodeNames
       },
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Authorization: `Bearer ${token}` }, timeout: 60000 }
     )
 
     batchResults.value = response.data.data?.results || []
     batchResultDialogVisible.value = true
+    if (!response.data.data?.success) {
+      ElMessage.warning(response.data.message || '批量排空未全部完成，请查看结果')
+    }
 
-    await loadNodes()
     clearSelection()
   } catch (error: any) {
-    if (error !== 'cancel') {
+    if (error !== 'cancel' && error !== 'close') {
       ElMessage.error(`批量排空失败: ${error.response?.data?.message || error.message}`)
     }
+  } finally {
+    draining.value = false
+    if (submitted) await loadNodes()
   }
 }
 
 // 批量设为不可调度
 const handleBatchCordon = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   try {
     await ElMessageBox.confirm(
       `确定要将选中的 ${selectedNodes.value.length} 个节点设为不可调度吗？这些节点将不再接受新的Pod调度。`,
@@ -2550,6 +2494,7 @@ const handleBatchCordon = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const token = localStorage.getItem('token')
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/cordon',
@@ -2574,6 +2519,8 @@ const handleBatchCordon = async () => {
 
 // 批量设为可调度
 const handleBatchUncordon = async () => {
+  if (!requireNodeAccess('nodes.update')) return
+  const actionClusterId = selectedClusterId.value
   try {
     await ElMessageBox.confirm(
       `确定要将选中的 ${selectedNodes.value.length} 个节点设为可调度吗？这些节点将重新接受新的Pod调度。`,
@@ -2586,6 +2533,7 @@ const handleBatchUncordon = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.update')) return
     const token = localStorage.getItem('token')
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/uncordon',
@@ -2610,6 +2558,8 @@ const handleBatchUncordon = async () => {
 
 // 批量删除节点
 const handleBatchDelete = async () => {
+  if (!requireNodeAccess('nodes.delete')) return
+  const actionClusterId = selectedClusterId.value
   try {
     await ElMessageBox.confirm(
       `确定要删除选中的 ${selectedNodes.value.length} 个节点吗？此操作不可恢复！`,
@@ -2622,6 +2572,7 @@ const handleBatchDelete = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNodeAccess('nodes.delete')) return
     const token = localStorage.getItem('token')
     const response = await axios.post(
       '/api/v1/plugins/kubernetes/resources/nodes/batch/delete',
@@ -2653,8 +2604,23 @@ const getBatchResultSummary = () => {
 
 onMounted(() => {
   loadClusters()
-  checkCloudTTY()
 })
+
+onUnmounted(() => {
+  handleCloseShell()
+})
+
+watch(selectedClusterId, () => {
+  labelDialogVisible.value = false; taintDialogVisible.value = false; batchLabelDialogVisible.value = false; batchTaintDialogVisible.value = false; yamlDialogVisible.value = false
+  labelEditMode.value = false; taintEditMode.value = false; selectedNode.value = null; clearSelection(); handleCloseShell()
+})
+watch(() => [can('nodes.update'), can('nodes.shell'), can('nodes.view')], ([update, shell, view]) => {
+  if (accessLoading.value) return
+  if (!update) { labelEditMode.value = false; taintEditMode.value = false; batchLabelDialogVisible.value = false; batchTaintDialogVisible.value = false }
+  if (!shell) handleCloseShell()
+  if (!view) { yamlDialogVisible.value = false; monitorDrawerVisible.value = false }
+})
+
 </script>
 
 <style scoped>
@@ -2704,27 +2670,27 @@ onMounted(() => {
 }
 
 .stat-icon-blue {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #dcdfe6;
 }
 
 .stat-icon-green {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #dcdfe6;
 }
 
 .stat-orange {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #dcdfe6;
 }
 
 .stat-icon-purple {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #dcdfe6;
 }
 
 .stat-content {
@@ -2740,62 +2706,16 @@ onMounted(() => {
 .stat-value {
   font-size: 28px;
   font-weight: 700;
-  color: #d4af37;
+  color: #111827;
   line-height: 1;
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .cluster-select {
   width: 280px;
@@ -2840,150 +2760,14 @@ onMounted(() => {
   width: 150px;
 }
 
-.cloudtty-action-btn {
-  background: #1a1a1a;
-  color: #ffffff;
-  border: none;
-  font-weight: 600;
-  padding: 12px 24px;
-  border-radius: 8px;
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  letter-spacing: 0.5px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-  margin-left: 12px;
-
-  &:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-    background: #333333;
-  }
-
-  &:active {
-    transform: translateY(0);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
-  }
-
-  :deep(.el-icon) {
-    font-size: 16px;
-  }
-}
-
-.cloudtty-dialog-content {
-  .deploy-status {
-    padding: 20px 0;
-  }
-
-  .deploy-methods {
-    h4 {
-      margin: 20px 0 10px 0;
-      color: #303133;
-    }
-
-    .el-radio {
-      display: block;
-      margin-bottom: 15px;
-      padding: 15px;
-      border: 1px solid #dcdfe6;
-      border-radius: 8px;
-      transition: all 0.3s;
-
-      &:hover {
-        border-color: #D4AF37;
-        background-color: rgba(212, 175, 55, 0.05);
-      }
-    }
-
-    .code-block-wrapper {
-      display: flex;
-      border: 1px solid #d4af37;
-      border-radius: 6px;
-      overflow: hidden;
-      background-color: #000000;
-      margin-top: 10px;
-    }
-
-    .code-line-numbers {
-      background-color: #0d0d0d;
-      color: #666;
-      padding: 16px 8px;
-      text-align: right;
-      font-family: 'Monaco', 'Menlo', 'Courier New', monospace;
-      font-size: 12px;
-      line-height: 1.6;
-      user-select: none;
-      overflow: hidden;
-      min-width: 40px;
-      border-right: 1px solid #333;
-    }
-
-    .code-line-number {
-      height: 19.2px;
-      line-height: 1.6;
-    }
-
-    .code-textarea {
-      flex: 1;
-      background-color: #000000;
-      color: #d4af37;
-      border: none;
-      outline: none;
-      padding: 16px;
-      font-family: 'Monaco', 'Menlo', 'Courier New', monospace;
-      font-size: 12px;
-      line-height: 1.6;
-      resize: none;
-      min-height: 400px;
-    }
-
-    .code-textarea::placeholder {
-      color: #555;
-    }
-
-    .code-textarea:focus {
-      outline: none;
-    }
-  }
-}
-
-.cloudtty-terminal-wrapper {
-  width: 100%;
-  height: calc(100vh - 200px);
-  background-color: #000000;
-  border-radius: 4px;
-  overflow: hidden;
-}
-
-.cloudtty-iframe {
-  width: 100%;
-  height: 100%;
-  border: none;
-}
-
-.cloudtty-terminal-dialog {
-  width: 70% !important;
-  max-width: 90vw;
-
-  .el-dialog__body {
-    padding: 0;
-  }
-}
-
 /* Shell对话框 */
 .shell-dialog {
   width: 70% !important;
   max-width: 90vw;
 }
 
-/* CloudTTY部署对话框 */
-.cloudtty-dialog-content {
-  padding: 0;
-}
-
 .search-icon {
-  color: #d4af37;
+  color: #111827;
 }
 
 /* 表格容器 */
@@ -3005,13 +2789,13 @@ onMounted(() => {
 }
 
 .search-bar :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
+  border-color: #111827;
+  box-shadow: 0 2px 8px rgba(17, 24, 39, 0.08);
 }
 
 .search-bar :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
+  border-color: #111827;
+  box-shadow: 0 2px 12px rgba(17, 24, 39, 0.14);
 }
 
 .search-bar :deep(.el-select .el-input__wrapper) {
@@ -3036,7 +2820,7 @@ onMounted(() => {
 }
 
 .header-icon-blue {
-  color: #d4af37;
+  color: #111827;
 }
 
 /* 现代表格 */
@@ -3083,16 +2867,16 @@ onMounted(() => {
   width: 36px;
   height: 36px;
   border-radius: 8px;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
+  background: #f5f7fa;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid #d4af37;
+  border: 1px solid #111827;
   flex-shrink: 0;
 }
 
 .node-icon {
-  color: #d4af37;
+  color: #111827;
 }
 
 .node-name-content {
@@ -3136,14 +2920,14 @@ onMounted(() => {
 
 .role-master {
   background: transparent;
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  color: #111827;
+  border: 1px solid #111827;
 }
 
 .role-control-plane {
   background: transparent;
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  color: #111827;
+  border: 1px solid #111827;
 }
 
 .role-worker {
@@ -3162,7 +2946,7 @@ onMounted(() => {
 }
 
 .version-icon {
-  color: #d4af37;
+  color: #111827;
 }
 
 /* 时间单元格 */
@@ -3175,7 +2959,7 @@ onMounted(() => {
 }
 
 .age-icon {
-  color: #d4af37;
+  color: #111827;
 }
 
 /* 资源单元格 */
@@ -3195,15 +2979,15 @@ onMounted(() => {
 }
 
 .resource-icon-cpu {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #111827;
 }
 
 .resource-icon-memory {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  color: #d4af37;
-  border: 1px solid #d4af37;
+  background: #f5f7fa;
+  color: #111827;
+  border: 1px solid #111827;
 }
 
 .resource-value {
@@ -3223,7 +3007,7 @@ onMounted(() => {
 .pod-count {
   font-size: 18px;
   font-weight: 600;
-  color: #d4af37;
+  color: #111827;
 }
 
 .pod-label {
@@ -3248,7 +3032,7 @@ onMounted(() => {
 }
 
 .taint-icon {
-  color: #d4af37;
+  color: #111827;
   font-size: 20px;
   transition: all 0.3s;
 }
@@ -3257,7 +3041,7 @@ onMounted(() => {
   position: absolute;
   top: -6px;
   right: -6px;
-  background-color: #d4af37;
+  background-color: #111827;
   color: #000;
   font-size: 10px;
   font-weight: 600;
@@ -3267,18 +3051,18 @@ onMounted(() => {
   padding: 0 4px;
   border-radius: 8px;
   text-align: center;
-  border: 1px solid #d4af37;
+  border: 1px solid #111827;
   z-index: 1;
 }
 
 .taint-cell:hover .taint-icon {
-  color: #bfa13f;
+  color: #374151;
   transform: scale(1.1);
 }
 
 .taint-cell:hover .taint-count {
-  background-color: #bfa13f;
-  border-color: #bfa13f;
+  background-color: #374151;
+  border-color: #374151;
 }
 
 /* 标签单元格 */
@@ -3298,7 +3082,7 @@ onMounted(() => {
 }
 
 .label-icon {
-  color: #d4af37;
+  color: #111827;
   font-size: 20px;
   transition: all 0.3s;
 }
@@ -3307,7 +3091,7 @@ onMounted(() => {
   position: absolute;
   top: -6px;
   right: -6px;
-  background-color: #d4af37;
+  background-color: #111827;
   color: #000;
   font-size: 10px;
   font-weight: 600;
@@ -3317,18 +3101,18 @@ onMounted(() => {
   padding: 0 4px;
   border-radius: 8px;
   text-align: center;
-  border: 1px solid #d4af37;
+  border: 1px solid #111827;
   z-index: 1;
 }
 
 .label-cell:hover .label-icon {
-  color: #bfa13f;
+  color: #374151;
   transform: scale(1.1);
 }
 
 .label-cell:hover .label-count {
-  background-color: #bfa13f;
-  border-color: #bfa13f;
+  background-color: #374151;
+  border-color: #374151;
 }
 
 /* 操作按钮 */
@@ -3337,11 +3121,11 @@ onMounted(() => {
   align-items: center;
   gap: 4px;
   font-size: 13px;
-  color: #d4af37;
+  color: #111827;
 }
 
 .action-btn:hover {
-  color: #bfa13f;
+  color: #374151;
 }
 
 /* 下拉菜单样式 */
@@ -3358,7 +3142,7 @@ onMounted(() => {
 }
 
 .action-dropdown-menu :deep(.el-dropdown-menu__item .el-icon) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
 }
 
@@ -3372,11 +3156,11 @@ onMounted(() => {
 
 .action-dropdown-menu :deep(.el-dropdown-menu__item:hover) {
   background-color: #f5f5f5;
-  color: #d4af37;
+  color: #111827;
 }
 
 .action-dropdown-menu :deep(.el-dropdown-menu__item:hover .el-icon) {
-  color: #d4af37;
+  color: #111827;
 }
 
 .action-dropdown-menu :deep(.el-dropdown-menu__item.danger-item:hover) {
@@ -3406,15 +3190,15 @@ onMounted(() => {
 
 /* 标签弹窗 */
 .label-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #f5f7fa;
+  color: #111827;
   border-radius: 12px 12px 0 0;
   padding: 20px 28px;
-  border-bottom: 2px solid #d4af37;
+  border-bottom: 2px solid #111827;
 }
 
 .label-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 18px;
   font-weight: 600;
   letter-spacing: 0.5px;
@@ -3442,9 +3226,9 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 16px 20px;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
+  background: #f5f7fa;
   border-radius: 8px;
-  border: 1px solid #d4af37;
+  border: 1px solid #111827;
 }
 
 .label-edit-info {
@@ -3452,7 +3236,7 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   font-size: 15px;
-  color: #d4af37;
+  color: #111827;
   font-weight: 500;
 }
 
@@ -3462,9 +3246,9 @@ onMounted(() => {
 
 .label-edit-count {
   font-size: 14px;
-  color: #d4af37;
+  color: #111827;
   padding: 6px 14px;
-  background: rgba(212, 175, 55, 0.15);
+  background: rgba(17, 24, 39, 0.08);
   border-radius: 20px;
   font-weight: 500;
 }
@@ -3491,8 +3275,8 @@ onMounted(() => {
 }
 
 .label-edit-row:hover {
-  border-color: #d4af37;
-  box-shadow: 0 4px 12px rgba(212, 175, 55, 0.15);
+  border-color: #111827;
+  box-shadow: 0 4px 12px rgba(17, 24, 39, 0.08);
   transform: translateY(-2px);
 }
 
@@ -3503,8 +3287,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #f5f7fa;
+  color: #111827;
   border-radius: 6px;
   font-weight: 600;
   font-size: 14px;
@@ -3549,14 +3333,14 @@ onMounted(() => {
 }
 
 .label-edit-input :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
+  border-color: #111827;
   background: #fff;
 }
 
 .label-edit-input :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
+  border-color: #111827;
   background: #fff;
-  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.1);
+  box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
 }
 
 .label-edit-input :deep(.el-input__inner) {
@@ -3590,7 +3374,7 @@ onMounted(() => {
 
 .empty-labels .empty-icon {
   font-size: 48px;
-  color: #d4af37;
+  color: #111827;
   margin-bottom: 16px;
   opacity: 0.5;
 }
@@ -3610,43 +3394,43 @@ onMounted(() => {
   width: 100%;
   height: 44px;
   font-size: 15px;
-  border: 2px dashed #d4af37;
+  border: 2px dashed #111827;
   border-radius: 8px;
   transition: all 0.3s;
 }
 
 .add-label-btn:hover {
   border-style: solid;
-  border-color: #bfa13f;
-  background: rgba(212, 175, 55, 0.05);
+  border-color: #374151;
+  background: rgba(17, 24, 39, 0.05);
   transform: translateY(-2px);
 }
 
 .dialog-footer .edit-btn {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  border-color: #d4af37;
-  color: #d4af37;
+  background: #f5f7fa;
+  border-color: #111827;
+  color: #111827;
 }
 
 .dialog-footer .edit-btn:hover {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  border-color: #bfa13f;
+  background: #f5f7fa;
+  border-color: #374151;
   transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(212, 175, 55, 0.3);
+  box-shadow: 0 4px 12px rgba(17, 24, 39, 0.16);
 }
 
 .dialog-footer .save-btn {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  border-color: #d4af37;
-  color: #d4af37;
+  background: #f5f7fa;
+  border-color: #111827;
+  color: #111827;
   min-width: 120px;
 }
 
 .dialog-footer .save-btn:hover {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%);
-  border-color: #bfa13f;
+  background: #f5f7fa;
+  border-color: #374151;
   transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(212, 175, 55, 0.3);
+  box-shadow: 0 4px 12px rgba(17, 24, 39, 0.16);
 }
 
 .label-table {
@@ -3662,9 +3446,9 @@ onMounted(() => {
   align-items: center !important;
   gap: 6px !important;
   padding: 5px 12px !important;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%) !important;
-  color: #d4af37 !important;
-  border: 1px solid #d4af37 !important;
+  background: #f5f7fa !important;
+  color: #111827 !important;
+  border: 1px solid #111827 !important;
   border-radius: 6px !important;
   font-family: 'Monaco', 'Menlo', monospace !important;
   font-size: 12px !important;
@@ -3675,9 +3459,9 @@ onMounted(() => {
 }
 
 .label-key-wrapper:hover {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%) !important;
-  border-color: #bfa13f !important;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3) !important;
+  background: #f5f7fa !important;
+  border-color: #374151 !important;
+  box-shadow: 0 2px 8px rgba(17, 24, 39, 0.16) !important;
   transform: translateY(-1px);
 }
 
@@ -3719,14 +3503,14 @@ onMounted(() => {
 
 /* 污点弹窗 */
 .taint-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #f5f7fa;
+  color: #111827;
   border-radius: 8px 8px 0 0;
   padding: 20px 24px;
 }
 
 .taint-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
   font-weight: 600;
 }
@@ -3747,9 +3531,9 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 16px 20px;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
+  background: #f5f7fa;
   border-radius: 8px;
-  border: 1px solid #d4af37;
+  border: 1px solid #111827;
 }
 
 .taint-edit-info {
@@ -3757,7 +3541,7 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   font-size: 15px;
-  color: #d4af37;
+  color: #111827;
   font-weight: 500;
 }
 
@@ -3767,9 +3551,9 @@ onMounted(() => {
 
 .taint-edit-count {
   font-size: 14px;
-  color: #d4af37;
+  color: #111827;
   padding: 6px 14px;
-  background: rgba(212, 175, 55, 0.15);
+  background: rgba(17, 24, 39, 0.08);
   border-radius: 20px;
   font-weight: 500;
 }
@@ -3796,8 +3580,8 @@ onMounted(() => {
 }
 
 .taint-edit-row:hover {
-  border-color: #d4af37;
-  box-shadow: 0 4px 12px rgba(212, 175, 55, 0.15);
+  border-color: #111827;
+  box-shadow: 0 4px 12px rgba(17, 24, 39, 0.08);
   transform: translateY(-2px);
 }
 
@@ -3808,8 +3592,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #f5f7fa;
+  color: #111827;
   border-radius: 6px;
   font-weight: 600;
   font-size: 14px;
@@ -3855,14 +3639,14 @@ onMounted(() => {
 }
 
 .taint-edit-input :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
+  border-color: #111827;
   background: #fff;
 }
 
 .taint-edit-input :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
+  border-color: #111827;
   background: #fff;
-  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.1);
+  box-shadow: 0 0 0 2px rgba(17, 24, 39, 0.08);
 }
 
 .taint-separator {
@@ -3890,7 +3674,7 @@ onMounted(() => {
 }
 
 .taint-effect-select :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
+  border-color: #111827;
   background: #fff;
 }
 
@@ -3917,7 +3701,7 @@ onMounted(() => {
 
 .empty-taints .empty-icon {
   font-size: 48px;
-  color: #d4af37;
+  color: #111827;
   opacity: 0.5;
 }
 
@@ -3936,15 +3720,15 @@ onMounted(() => {
   width: 100%;
   height: 44px;
   font-size: 15px;
-  border: 2px dashed #d4af37;
+  border: 2px dashed #111827;
   border-radius: 8px;
   transition: all 0.3s;
 }
 
 .add-taint-btn:hover {
   border-style: solid;
-  border-color: #bfa13f;
-  background: rgba(212, 175, 55, 0.05);
+  border-color: #374151;
+  background: rgba(17, 24, 39, 0.05);
   transform: translateY(-2px);
 }
 
@@ -3962,9 +3746,9 @@ onMounted(() => {
   align-items: center !important;
   gap: 6px !important;
   padding: 5px 12px !important;
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%) !important;
-  color: #d4af37 !important;
-  border: 1px solid #d4af37 !important;
+  background: #f5f7fa !important;
+  color: #111827 !important;
+  border: 1px solid #111827 !important;
   border-radius: 6px !important;
   font-family: 'Monaco', 'Menlo', monospace !important;
   font-size: 12px !important;
@@ -3975,9 +3759,9 @@ onMounted(() => {
 }
 
 .taint-key-wrapper:hover {
-  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%) !important;
-  border-color: #bfa13f !important;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3) !important;
+  background: #f5f7fa !important;
+  border-color: #374151 !important;
+  box-shadow: 0 2px 8px rgba(17, 24, 39, 0.16) !important;
   transform: translateY(-1px);
 }
 
@@ -4029,15 +3813,7 @@ onMounted(() => {
     grid-template-columns: 1fr;
   }
 
-  .page-header {
-    flex-direction: column;
-    gap: 16px;
-  }
 
-  .header-actions {
-    width: 100%;
-    flex-direction: column;
-  }
 
   .cluster-select {
     width: 100%;
@@ -4046,21 +3822,22 @@ onMounted(() => {
 
 /* YAML 编辑弹窗 */
 .yaml-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #ffffff;
+  color: #111827;
   border-radius: 8px 8px 0 0;
   padding: 20px 24px;
+  border-bottom: 1px solid #dcdfe6;
 }
 
 .yaml-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
   font-weight: 600;
 }
 
 .yaml-dialog :deep(.el-dialog__body) {
   padding: 24px;
-  background-color: #1a1a1a;
+  background-color: #ffffff;
 }
 
 .yaml-dialog-content {
@@ -4069,15 +3846,15 @@ onMounted(() => {
 
 .yaml-editor-wrapper {
   display: flex;
-  border: 1px solid #d4af37;
+  border: 1px solid #dcdfe6;
   border-radius: 6px;
   overflow: hidden;
-  background-color: #000000;
+  background-color: #ffffff;
 }
 
 .yaml-line-numbers {
-  background-color: #0d0d0d;
-  color: #666;
+  background-color: #f5f7fa;
+  color: #606266;
   padding: 16px 8px;
   text-align: right;
   font-family: 'Monaco', 'Menlo', 'Courier New', monospace;
@@ -4086,7 +3863,7 @@ onMounted(() => {
   user-select: none;
   overflow: hidden;
   min-width: 40px;
-  border-right: 1px solid #333;
+  border-right: 1px solid #e4e7ed;
 }
 
 .line-number {
@@ -4096,8 +3873,8 @@ onMounted(() => {
 
 .yaml-textarea {
   flex: 1;
-  background-color: #000000;
-  color: #d4af37;
+  background-color: #ffffff;
+  color: #111827;
   border: none;
   outline: none;
   padding: 16px;
@@ -4124,7 +3901,7 @@ onMounted(() => {
 .terminal-container {
   width: 100%;
   height: 500px;
-  background-color: #000000;
+  background-color: #ffffff;
   border-radius: 4px;
   overflow: hidden;
 }
@@ -4167,7 +3944,7 @@ onMounted(() => {
 
 /* 批量操作栏内的复选框样式 */
 .batch-actions-left :deep(.el-checkbox__inner) {
-  border: 2px solid #d4af37;
+  border: 2px solid #111827;
   background: #ffffff;
   width: 20px;
   height: 20px;
@@ -4175,18 +3952,18 @@ onMounted(() => {
 }
 
 .batch-actions-left :deep(.el-checkbox__inner:hover) {
-  border-color: #c9a227;
-  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.15);
+  border-color: #374151;
+  box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
 }
 
 .batch-actions-left :deep(.el-checkbox__input.is-checked .el-checkbox__inner) {
-  background: #d4af37;
-  border-color: #d4af37;
+  background: #111827;
+  border-color: #111827;
 }
 
 .batch-actions-left :deep(.el-checkbox__input.is-indeterminate .el-checkbox__inner) {
-  background: #d4af37;
-  border-color: #d4af37;
+  background: #111827;
+  border-color: #111827;
 }
 
 .batch-actions-left :deep(.el-checkbox__input.is-checked .el-checkbox__inner::after) {
@@ -4204,19 +3981,19 @@ onMounted(() => {
   font-weight: 700;
   padding: 8px 16px;
   background: #ffffff;
-  border: 2px solid #d4af37;
+  border: 2px solid #111827;
   border-radius: 8px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.2);
+  box-shadow: 0 2px 8px rgba(17, 24, 39, 0.12);
 }
 
 .selected-count::before {
   content: '';
   width: 10px;
   height: 10px;
-  background: #d4af37;
+  background: #111827;
   border-radius: 50%;
   animation: pulse 2s ease-in-out infinite;
 }
@@ -4225,12 +4002,12 @@ onMounted(() => {
   0%, 100% {
     opacity: 1;
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(212, 175, 55, 0.7);
+    box-shadow: 0 0 0 0 rgba(17, 24, 39, 0.35);
   }
   50% {
     opacity: 0.8;
     transform: scale(1.05);
-    box-shadow: 0 0 0 6px rgba(212, 175, 55, 0);
+    box-shadow: 0 0 0 6px rgba(17, 24, 39, 0);
   }
 }
 
@@ -4299,7 +4076,7 @@ onMounted(() => {
 /* 自定义复选框样式 */
 .modern-table :deep(.el-checkbox__inner) {
   border-radius: 4px;
-  border: 2px solid #d4af37;
+  border: 2px solid #111827;
   background: transparent;
   width: 18px;
   height: 18px;
@@ -4307,49 +4084,49 @@ onMounted(() => {
 }
 
 .modern-table :deep(.el-checkbox__inner:hover) {
-  border-color: #f0c78e;
-  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.1);
+  border-color: #4b5563;
+  box-shadow: 0 0 0 2px rgba(17, 24, 39, 0.08);
 }
 
 .modern-table :deep(.el-checkbox__input.is-checked .el-checkbox__inner) {
-  background: linear-gradient(135deg, #d4af37 0%, #c9a227 100%);
-  border-color: #d4af37;
+  background: linear-gradient(135deg, #111827 0%, #374151 100%);
+  border-color: #111827;
 }
 
 .modern-table :deep(.el-checkbox__input.is-indeterminate .el-checkbox__inner) {
-  background: linear-gradient(135deg, #d4af37 0%, #c9a227 100%);
-  border-color: #d4af37;
+  background: linear-gradient(135deg, #111827 0%, #374151 100%);
+  border-color: #111827;
 }
 
 .modern-table :deep(.el-checkbox__input.is-checked .el-checkbox__inner::after) {
-  border-color: #000000;
+  border-color: #ffffff;
   border-width: 2px;
 }
 
 .modern-table :deep(.el-checkbox__input.is-indeterminate .el-checkbox__inner::before) {
-  background-color: #000000;
+  background-color: #ffffff;
 }
 
 /* 选中行的样式 */
 .modern-table :deep(.el-table__body tr.current-row) {
-  background: rgba(212, 175, 55, 0.05) !important;
+  background: rgba(17, 24, 39, 0.05) !important;
 }
 
 .modern-table :deep(.el-table__body tr:hover td) {
-  background: rgba(212, 175, 55, 0.03) !important;
+  background: rgba(17, 24, 39, 0.03) !important;
 }
 
 /* 批量标签对话框 */
 .batch-label-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #ffffff;
+  color: #111827;
   border-radius: 8px 8px 0 0;
   padding: 20px 24px;
-  border-bottom: 1px solid #d4af37;
+  border-bottom: 1px solid #dcdfe6;
 }
 
 .batch-label-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
   font-weight: 600;
 }
@@ -4383,15 +4160,15 @@ onMounted(() => {
 
 /* 批量污点对话框 */
 .batch-taint-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #ffffff;
+  color: #111827;
   border-radius: 8px 8px 0 0;
   padding: 20px 24px;
-  border-bottom: 1px solid #d4af37;
+  border-bottom: 1px solid #dcdfe6;
 }
 
 .batch-taint-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
   font-weight: 600;
 }
@@ -4418,15 +4195,15 @@ onMounted(() => {
 
 /* 批量操作结果对话框 */
 .batch-result-dialog :deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #000000 0%, #1a1a1a 100%);
-  color: #d4af37;
+  background: #ffffff;
+  color: #111827;
   border-radius: 8px 8px 0 0;
   padding: 20px 24px;
-  border-bottom: 1px solid #d4af37;
+  border-bottom: 1px solid #dcdfe6;
 }
 
 .batch-result-dialog :deep(.el-dialog__title) {
-  color: #d4af37;
+  color: #111827;
   font-size: 16px;
   font-weight: 600;
 }
@@ -4443,5 +4220,219 @@ onMounted(() => {
 
 .result-table {
   margin-top: 20px;
+}
+
+.node-monitor-dialog :deep(.el-dialog__body) {
+  padding: 0;
+}
+
+.monitor-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 74vh;
+  min-height: 240px;
+  padding: 20px;
+  overflow: auto;
+}
+
+.monitor-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.monitor-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.monitor-metric-label {
+  color: #909399;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.monitor-metric-value {
+  color: #111827;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.monitor-metric-sub {
+  color: #606266;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.monitor-section-title {
+  color: #111827;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.monitor-section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.monitor-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin-top: -4px;
+  color: #606266;
+  font-size: 12px;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.legend-item i {
+  display: inline-block;
+  width: 18px;
+  height: 3px;
+  border-radius: 999px;
+}
+
+.legend-cpu i {
+  background: #111827;
+}
+
+.legend-memory i {
+  background: #409eff;
+}
+
+.monitor-history-chart {
+  width: 100%;
+  height: 340px;
+  min-height: 340px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.monitor-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  gap: 16px;
+}
+
+.monitor-dialog-header {
+  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-right: 28px;
+}
+
+.monitor-heading { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.monitor-heading small { color: #606266; font-size: 12px; font-weight: normal; }
+
+.monitor-dialog-header span {
+  min-width: 0;
+  overflow: hidden;
+  color: #111827;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.condition-list,
+.distribution-list,
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.condition-row,
+.distribution-row,
+.event-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.condition-row div,
+.event-content {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.condition-row span,
+.event-content span {
+  color: #909399;
+  font-size: 12px;
+}
+
+.distribution-row {
+  align-items: center;
+}
+
+.event-row {
+  justify-content: flex-start;
+}
+
+.event-content p {
+  margin: 0;
+  color: #606266;
+  font-size: 13px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+@media (max-width: 1180px) {
+  .monitor-overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .monitor-overview-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-section-title-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
 }
 </style>

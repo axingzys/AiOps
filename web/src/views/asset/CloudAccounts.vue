@@ -1,43 +1,37 @@
 <template>
   <div class="cloud-accounts-page">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Cloudy /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">云账号管理</h2>
-          <p class="page-subtitle">管理云平台账号，用于导入云主机</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button @click="handleAdd" class="black-button">
+    <AssetPageHeader title="云账号管理" description="管理云平台账号，用于导入云主机">
+      <template #icon><el-icon><Cloudy /></el-icon></template>
+      <template #actions>
+        <el-button @click="handleAdd" class="asset-primary-action">
           <el-icon style="margin-right: 6px;"><Plus /></el-icon>
           新增账号
         </el-button>
-      </div>
-    </div>
+      </template>
+    </AssetPageHeader>
 
     <!-- 搜索栏 -->
-    <div class="search-bar">
-      <div class="search-inputs">
+    <div class="asset-filter-bar">
+      <div class="asset-filter-fields">
         <el-input
           v-model="searchForm.keyword"
-          placeholder="搜索账号名称..."
+          placeholder="搜索账号名称"
+          aria-label="搜索账号名称"
           clearable
-          class="search-input"
+          class="asset-filter-search"
         >
           <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
+            <el-icon class="asset-filter-icon"><Search /></el-icon>
           </template>
         </el-input>
 
         <el-select
           v-model="searchForm.provider"
           placeholder="云厂商"
+          aria-label="按云厂商筛选"
           clearable
-          class="search-input"
+          class="asset-filter-select"
         >
           <el-option label="全部" value="" />
           <el-option label="阿里云" value="aliyun" />
@@ -49,8 +43,9 @@
         <el-select
           v-model="searchForm.status"
           placeholder="状态"
+          aria-label="按状态筛选"
           clearable
-          class="search-input"
+          class="asset-filter-select"
         >
           <el-option label="全部" value="" />
           <el-option label="启用" :value="1" />
@@ -58,8 +53,8 @@
         </el-select>
       </div>
 
-      <div class="search-actions">
-        <el-button class="reset-btn" @click="handleReset">
+      <div class="asset-filter-actions">
+        <el-button @click="handleReset">
           <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
           重置
         </el-button>
@@ -67,31 +62,43 @@
     </div>
 
     <!-- 账号列表 -->
-    <div class="table-wrapper">
-      <el-table :data="filteredAccountList" v-loading="loading" stripe class="modern-table" :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }">
-        <el-table-column label="账号名称" prop="name" min-width="150" />
+    <div class="asset-table-panel">
+      <el-table
+        :data="filteredAccountList"
+        v-loading="loading"
+        class="asset-list-table"
+        :scrollbar-tabindex="0"
+        :empty-text="accountList.length ? '没有符合筛选条件的云账号' : '暂无云账号'"
+      >
+        <el-table-column label="账号名称" prop="name" min-width="176" show-overflow-tooltip>
+          <template #default="{ row }"><strong>{{ row.name }}</strong></template>
+        </el-table-column>
         <el-table-column label="云厂商" align="center" width="120">
           <template #default="{ row }">
-            <el-tag :type="getProviderType(row.provider)">
+            <el-tag :type="getProviderType(row.provider)" size="small" effect="light">
               {{ row.providerText }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="区域" prop="region" min-width="120">
+        <el-table-column label="区域" prop="region" width="144" show-overflow-tooltip>
           <template #default="{ row }">
             <span v-if="row.region">{{ row.region }}</span>
-            <span v-else class="text-muted">-</span>
+            <span v-else class="text-muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="Access Key" min-width="200">
-          <template #default="{ row }">
-            <span class="access-key">************</span>
+        <el-table-column label="Access Key" width="128">
+          <template #default>
+            <span class="access-key" aria-label="Access Key 已脱敏">************</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" align="center" width="80">
+        <el-table-column label="状态" align="center" width="104">
           <template #default="{ row }">
             <el-switch
               v-model="row.status"
+              :aria-label="`${row.name} 启用状态`"
+              inline-prompt
+              active-text="启用"
+              inactive-text="停用"
               :active-value="1"
               :inactive-value="0"
               @change="handleStatusChange(row)"
@@ -99,26 +106,19 @@
           </template>
         </el-table-column>
         <el-table-column label="创建时间" prop="createTime" width="180" />
-        <el-table-column label="操作" width="120" align="center" fixed="right">
+        <el-table-column label="操作" width="164" align="right" fixed="right">
           <template #default="{ row }">
-            <el-button
-              link
-              :type="row.status === 1 ? 'primary' : 'info'"
-              :disabled="row.status === 0"
-              @click="handleImportHost(row)"
-              title="导入主机"
-            >
-              <el-icon><Upload /></el-icon>
-            </el-button>
-            <el-button link type="primary" @click="handleEdit(row)" title="编辑">
-              <el-icon><Edit /></el-icon>
-            </el-button>
-            <el-button link type="danger" @click="handleDelete(row)" title="删除">
-              <el-icon><Delete /></el-icon>
-            </el-button>
+            <div class="asset-row-actions">
+              <el-button link type="primary" :disabled="row.status === 0" @click="handleImportHost(row)">导入主机</el-button>
+              <el-button link type="primary" aria-label="编辑" title="编辑" @click="handleEdit(row)"><el-icon><Edit /></el-icon></el-button>
+              <el-button link type="danger" aria-label="删除" title="删除" @click="handleDelete(row)"><el-icon><Delete /></el-icon></el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
+      <footer class="asset-table-footer">
+        <span>共 {{ filteredAccountList.length }} 个账号</span>
+      </footer>
     </div>
 
     <!-- 新增/编辑对话框 -->
@@ -315,6 +315,7 @@
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from './components/AssetPageHeader.vue'
 import { ref, reactive, onMounted, computed, watch, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -789,153 +790,6 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.cloud-accounts-page {
-  padding: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 搜索栏 */
-.search-bar {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 12px;
-  flex: 1;
-}
-
-.search-input {
-  width: 280px;
-}
-
-.search-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.reset-btn {
-  background: #f5f7fa;
-  border-color: #dcdfe6;
-  color: #606266;
-}
-
-.reset-btn:hover {
-  background: #e6e8eb;
-  border-color: #c0c4cc;
-}
-
-.search-bar :deep(.el-input__wrapper) {
-  border-radius: 8px;
-  border: 1px solid #dcdfe6;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
-  transition: all 0.3s ease;
-  background-color: #fff;
-}
-
-.search-bar :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-}
-
-.search-bar :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
-}
-
-.search-icon {
-  color: #d4af37;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  flex: 1;
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.modern-table :deep(.el-table__body-wrapper) {
-  border-radius: 0 0 12px 12px;
-}
-
-.modern-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.modern-table :deep(.el-table__row:hover) {
-  background-color: #f8fafc !important;
-}
-
 .access-key {
   font-family: 'Monaco', 'Menlo', monospace;
   font-size: 13px;
@@ -943,7 +797,7 @@ onMounted(() => {
 }
 
 .text-muted {
-  color: #c0c4cc;
+  color: var(--el-text-color-secondary);
 }
 
 .black-button {

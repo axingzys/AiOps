@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "storageMode": {
+      "type": "string",
+      "enum": ["filesystem", "external"]
+    },
+    "existingSecretName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    }
+  },
+  "required": ["message", "storageMode", "existingSecretName"]
+}

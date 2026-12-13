@@ -30,6 +30,15 @@
           value-format="YYYY-MM-DD"
           style="width: 280px"
         />
+        <el-select v-model="metricScope" style="width: 150px">
+          <el-option label="总请求" value="request" />
+          <el-option label="页面 PV" value="page" />
+          <el-option label="API" value="api" />
+          <el-option label="静态资源" value="static" />
+          <el-option label="Bot" value="bot" />
+          <el-option label="安全事件" value="security" />
+          <el-option label="错误请求" value="error" />
+        </el-select>
         <el-button class="black-button" @click="refreshData" :loading="refreshing">
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
@@ -134,6 +143,47 @@
           </div>
         </el-tab-pane>
 
+        <el-tab-pane label="Top 域名" name="domains">
+          <div v-loading="loadingDomains" class="table-container">
+            <el-table :data="topDomains" v-if="topDomains.length > 0" class="custom-table">
+              <el-table-column type="index" label="#" width="60" align="center">
+                <template #default="{ $index }">
+                  <span class="rank-badge" :class="getRankClass($index)">{{ $index + 1 }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="域名" prop="host" min-width="220" show-overflow-tooltip />
+              <el-table-column label="请求数" prop="requestCount" width="130" align="right">
+                <template #default="{ row }">{{ formatNumber(row.requestCount) }}</template>
+              </el-table-column>
+              <el-table-column label="PV" prop="pvCount" width="110" align="right">
+                <template #default="{ row }">{{ formatNumber(row.pvCount) }}</template>
+              </el-table-column>
+              <el-table-column label="4xx" prop="status4xx" width="90" align="right" />
+              <el-table-column label="5xx" prop="status5xx" width="90" align="right" />
+              <el-table-column label="平均耗时" prop="avgRequestSec" width="120" align="right">
+                <template #default="{ row }">{{ Number(row.avgRequestSec || 0).toFixed(3) }}s</template>
+              </el-table-column>
+              <el-table-column label="流量" prop="bandwidth" width="120" align="right">
+                <template #default="{ row }">{{ formatBytes(row.bandwidth) }}</template>
+              </el-table-column>
+            </el-table>
+            <el-empty v-else description="暂无域名数据，请确认日志格式包含 host/server_name" />
+            <div v-if="topDomains.length > 0" class="domain-compare">
+              <div class="domain-compare-toolbar">
+                <el-select v-model="selectedDomains" multiple collapse-tags collapse-tags-tooltip placeholder="选择对比域名" style="width: 360px">
+                  <el-option v-for="item in topDomains" :key="item.host" :label="item.host" :value="item.host" />
+                </el-select>
+                <el-select v-model="domainTrendInterval" style="width: 110px">
+                  <el-option label="按天" value="day" />
+                  <el-option label="按小时" value="hour" />
+                </el-select>
+                <el-button @click="loadDomainTrend" :loading="loadingDomainTrend">对比趋势</el-button>
+              </div>
+              <div ref="domainTrendChartRef" class="domain-trend-chart"></div>
+            </div>
+          </div>
+        </el-tab-pane>
+
         <!-- Top Browsers -->
         <el-tab-pane label="浏览器分布" name="browsers">
           <div v-loading="loadingBrowsers" class="table-container">
@@ -225,19 +275,24 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Rank, Refresh, Monitor, Cellphone, Iphone, Platform } from '@element-plus/icons-vue'
+import * as echarts from 'echarts'
 import {
   getNginxSources,
   getNginxTopURLs,
   getNginxTopIPsWithGeo,
+  getNginxTopDomains,
+  getNginxDomainTrend,
   getNginxBrowserDistribution,
   getNginxDeviceDistribution,
   collectNginxLogs,
   type NginxSource,
   type BrowserStats,
   type DeviceStats,
+  type NginxTopDomain,
+  type NginxDomainTrendPoint,
   type TopIPWithGeo,
 } from '@/api/nginx'
 
@@ -271,7 +326,7 @@ const saveState = (state: any) => {
 const restoreCachedData = () => {
   try {
     if (!selectedSourceId.value) return null
-    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}`
+    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}-${metricScope.value}`
     const saved = sessionStorage.getItem(key)
     if (saved) {
       const data = JSON.parse(saved)
@@ -290,14 +345,19 @@ const restoreCachedData = () => {
 const saveCachedData = () => {
   try {
     if (!selectedSourceId.value) return
-    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}`
+    const key = `${STORAGE_DATA_KEY}-${selectedSourceId.value}-${metricScope.value}`
     const data = {
       timestamp: Date.now(),
       selectedSourceId: selectedSourceId.value,
       dateRange: dateRange.value,
+      metricScope: metricScope.value,
       activeTab: activeTab.value,
       topUrls: topUrls.value,
       topIps: topIps.value,
+      topDomains: topDomains.value,
+      domainTrend: domainTrend.value,
+      selectedDomains: selectedDomains.value,
+      domainTrendInterval: domainTrendInterval.value,
       browserStats: browserStats.value,
       deviceStats: deviceStats.value,
     }
@@ -310,6 +370,7 @@ const saveCachedData = () => {
 const selectedSourceId = ref<number | undefined>(undefined)
 const sources = ref<NginxSource[]>([])
 const dateRange = ref<[string, string] | null>(null)
+const metricScope = ref('request')
 const activeTab = ref('urls')
 
 // 标记是否是初始化加载（用于阻止 watch 触发自动加载）
@@ -321,12 +382,22 @@ const loadingUrls = ref(false)
 const loadingIps = ref(false)
 const loadingBrowsers = ref(false)
 const loadingDevices = ref(false)
+const loadingDomains = ref(false)
+const loadingDomainTrend = ref(false)
 const refreshing = ref(false)
 
 const topUrls = ref<Array<{ uri: string; count: number }>>([])
 const topIps = ref<TopIPWithGeo[]>([])
+const topDomains = ref<NginxTopDomain[]>([])
+const domainTrend = ref<NginxDomainTrendPoint[]>([])
+const selectedDomains = ref<string[]>([])
+const domainTrendInterval = ref<'hour' | 'day'>('day')
 const browserStats = ref<BrowserStats[]>([])
 const deviceStats = ref<DeviceStats[]>([])
+const domainTrendChartRef = ref<HTMLElement | null>(null)
+let domainTrendChart: echarts.ECharts | null = null
+let domainTrendResizeObserver: ResizeObserver | null = null
+let domainTrendRenderGeneration = 0
 
 const dateShortcuts = [
   { text: '今天', value: () => { const d = new Date(); return [d, d] } },
@@ -359,6 +430,9 @@ const loadSources = async () => {
       if (savedState.activeTab) {
         activeTab.value = savedState.activeTab
       }
+      if (savedState.metricScope) {
+        metricScope.value = savedState.metricScope
+      }
       // 恢复选中的数据源（如果还在列表中）
       if (savedState.selectedSourceId && sources.value.some((s: NginxSource) => s.id === savedState.selectedSourceId)) {
         selectedSourceId.value = savedState.selectedSourceId
@@ -375,6 +449,10 @@ const loadSources = async () => {
       // 使用缓存数据
       topUrls.value = cachedData.topUrls || []
       topIps.value = cachedData.topIps || []
+      topDomains.value = cachedData.topDomains || []
+      domainTrend.value = cachedData.domainTrend || []
+      selectedDomains.value = cachedData.selectedDomains || []
+      domainTrendInterval.value = cachedData.domainTrendInterval || 'day'
       browserStats.value = cachedData.browserStats || []
       deviceStats.value = cachedData.deviceStats || []
       if (cachedData.activeTab) {
@@ -397,7 +475,8 @@ const loadSources = async () => {
 const buildParams = () => {
   const params: any = {
     sourceId: selectedSourceId.value,
-    limit: 50
+    limit: 50,
+    scope: metricScope.value,
   }
   if (dateRange.value) {
     params.startTime = dateRange.value[0] + ' 00:00:00'
@@ -417,6 +496,7 @@ const loadData = () => {
   saveState({
     selectedSourceId: selectedSourceId.value,
     dateRange: dateRange.value,
+    metricScope: metricScope.value,
     activeTab: activeTab.value,
   })
 
@@ -426,6 +506,9 @@ const loadData = () => {
       break
     case 'ips':
       loadTopIps()
+      break
+    case 'domains':
+      loadTopDomains()
       break
     case 'browsers':
       loadBrowsers()
@@ -450,10 +533,11 @@ const refreshData = async () => {
     await collectNginxLogs(selectedSourceId.value)
     ElMessage.success('日志采集完成，正在加载数据...')
 
-    // 采集完成后并发加载所有数据
+    // 其他统计并发加载；域名趋势必须等域名列表确定默认选项后再加载。
     await Promise.all([
       loadTopUrls(),
       loadTopIps(),
+      refreshDomainAnalysis(),
       loadBrowsers(),
       loadDevices(),
     ])
@@ -462,6 +546,7 @@ const refreshData = async () => {
     saveState({
       selectedSourceId: selectedSourceId.value,
       dateRange: dateRange.value,
+      metricScope: metricScope.value,
       activeTab: activeTab.value,
     })
     saveCachedData()
@@ -481,8 +566,13 @@ const handleTabChange = () => {
   saveState({
     selectedSourceId: selectedSourceId.value,
     dateRange: dateRange.value,
+    metricScope: metricScope.value,
     activeTab: activeTab.value,
   })
+
+  if (activeTab.value === 'domains') {
+    scheduleDomainTrendChartRender()
+  }
 
   // 检查当前 Tab 是否有数据，如果有就不重新加载
   switch (activeTab.value) {
@@ -491,6 +581,12 @@ const handleTabChange = () => {
       break
     case 'ips':
       if (topIps.value.length > 0) return
+      break
+    case 'domains':
+      if (topDomains.value.length > 0) {
+        if (domainTrend.value.length === 0) loadDomainTrend()
+        return
+      }
       break
     case 'browsers':
       if (browserStats.value.length > 0) return
@@ -532,6 +628,112 @@ const loadTopIps = async () => {
   } finally {
     loadingIps.value = false
   }
+}
+
+const loadTopDomains = async () => {
+  loadingDomains.value = true
+  try {
+    const res = await getNginxTopDomains(buildParams())
+    topDomains.value = res || []
+    if (selectedDomains.value.length === 0) {
+      selectedDomains.value = topDomains.value.slice(0, 3).map(item => item.host)
+    }
+  } catch (error) {
+    console.error('获取 Top 域名失败:', error)
+    topDomains.value = []
+  } finally {
+    loadingDomains.value = false
+  }
+}
+
+const loadDomainTrend = async () => {
+  if (!selectedSourceId.value) return
+  loadingDomainTrend.value = true
+  try {
+    if (selectedDomains.value.length === 0 && topDomains.value.length > 0) {
+      selectedDomains.value = topDomains.value.slice(0, 3).map(item => item.host)
+    }
+    const res = await getNginxDomainTrend({
+      ...buildParams(),
+      interval: domainTrendInterval.value,
+      domains: selectedDomains.value.join(','),
+      limit: 5,
+    })
+    domainTrend.value = res || []
+    scheduleDomainTrendChartRender()
+  } catch (error) {
+    console.error('获取域名趋势失败:', error)
+    domainTrend.value = []
+    scheduleDomainTrendChartRender()
+  } finally {
+    loadingDomainTrend.value = false
+  }
+}
+
+const refreshDomainAnalysis = async () => {
+  await loadTopDomains()
+  await loadDomainTrend()
+}
+
+const getDomainTrendChartSize = (element: HTMLElement) => {
+  const rect = element.getBoundingClientRect()
+  return {
+    width: Math.round(rect.width || element.clientWidth),
+    height: Math.round(rect.height || element.clientHeight),
+  }
+}
+
+const renderDomainTrendChart = () => {
+  if (activeTab.value !== 'domains' || !domainTrendChartRef.value) return false
+  const chartElement = domainTrendChartRef.value
+  const { width, height } = getDomainTrendChartSize(chartElement)
+  if (width <= 0 || height <= 0) return false
+
+  if (domainTrendChart && domainTrendChart.getDom() !== chartElement) {
+    domainTrendChart.dispose()
+    domainTrendChart = null
+  }
+  if (!domainTrendChart) {
+    domainTrendChart = echarts.init(chartElement)
+  }
+  const times = Array.from(new Set(domainTrend.value.map(item => item.time))).sort()
+  const hosts = Array.from(new Set(domainTrend.value.map(item => item.host)))
+  domainTrendChart.setOption({
+    tooltip: { trigger: 'axis' },
+    legend: { type: 'scroll' },
+    grid: { left: 36, right: 24, top: 48, bottom: 32 },
+    xAxis: { type: 'category', data: times },
+    yAxis: { type: 'value', name: '请求数' },
+    series: hosts.map(host => ({
+      name: host,
+      type: 'line',
+      smooth: true,
+      data: times.map(time => domainTrend.value.find(item => item.time === time && item.host === host)?.requestCount || 0),
+    })),
+  }, { notMerge: true })
+  domainTrendChart.resize({ width, height })
+  return true
+}
+
+const scheduleDomainTrendChartRender = () => {
+  const generation = ++domainTrendRenderGeneration
+  void nextTick().then(() => {
+    if (generation !== domainTrendRenderGeneration || activeTab.value !== 'domains') return
+    renderDomainTrendChart()
+  })
+}
+
+const resizeDomainTrendChart = () => {
+  if (activeTab.value !== 'domains') return
+  if (!domainTrendChart) {
+    scheduleDomainTrendChartRender()
+    return
+  }
+  const chartElement = domainTrendChartRef.value
+  if (!chartElement) return
+  const { width, height } = getDomainTrendChartSize(chartElement)
+  if (width <= 0 || height <= 0) return
+  domainTrendChart.resize({ width, height })
 }
 
 // 加载浏览器分布
@@ -581,6 +783,14 @@ const loadDevices = async () => {
 // 辅助函数
 const formatNumber = (num: number): string => {
   return num?.toLocaleString() || '0'
+}
+
+const formatBytes = (bytes?: number): string => {
+  const value = Number(bytes || 0)
+  if (value >= 1024 * 1024 * 1024) return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(2)} MB`
+  if (value >= 1024) return `${(value / 1024).toFixed(2)} KB`
+  return `${value} B`
 }
 
 const getPercent = (count: number, total: number): number => {
@@ -653,6 +863,7 @@ watch(selectedSourceId, (newVal, oldVal) => {
   saveState({
     selectedSourceId: selectedSourceId.value,
     dateRange: dateRange.value,
+    metricScope: metricScope.value,
     activeTab: activeTab.value,
   })
 
@@ -661,6 +872,10 @@ watch(selectedSourceId, (newVal, oldVal) => {
   if (cachedData) {
     topUrls.value = cachedData.topUrls || []
     topIps.value = cachedData.topIps || []
+    topDomains.value = cachedData.topDomains || []
+    domainTrend.value = cachedData.domainTrend || []
+    selectedDomains.value = cachedData.selectedDomains || []
+    domainTrendInterval.value = cachedData.domainTrendInterval || 'day'
     browserStats.value = cachedData.browserStats || []
     deviceStats.value = cachedData.deviceStats || []
     if (cachedData.activeTab) {
@@ -672,10 +887,16 @@ watch(selectedSourceId, (newVal, oldVal) => {
     // 没有缓存，清空数据，等待用户点击刷新
     topUrls.value = []
     topIps.value = []
+    topDomains.value = []
+    domainTrend.value = []
+    selectedDomains.value = []
     browserStats.value = []
     deviceStats.value = []
     hasLoadedFromCache.value = false
     ElMessage.info('请点击刷新按钮加载数据')
+  }
+  if (activeTab.value === 'domains') {
+    scheduleDomainTrendChartRender()
   }
 })
 
@@ -688,6 +909,7 @@ watch(dateRange, (newVal, oldVal) => {
   saveState({
     selectedSourceId: selectedSourceId.value,
     dateRange: dateRange.value,
+    metricScope: metricScope.value,
     activeTab: activeTab.value,
   })
 
@@ -697,17 +919,72 @@ watch(dateRange, (newVal, oldVal) => {
 })
 
 // 监听 tab 变化
-watch(activeTab, () => {
+watch(activeTab, (tab) => {
   // 保存状态
   saveState({
     selectedSourceId: selectedSourceId.value,
     dateRange: dateRange.value,
+    metricScope: metricScope.value,
     activeTab: activeTab.value,
   })
+  if (tab === 'domains') {
+    scheduleDomainTrendChartRender()
+  }
+})
+
+watch(domainTrendChartRef, (element) => {
+  domainTrendResizeObserver?.disconnect()
+  domainTrendResizeObserver = null
+  if (!element) {
+    domainTrendChart?.dispose()
+    domainTrendChart = null
+    return
+  }
+  if (domainTrendChart && domainTrendChart.getDom() !== element) {
+    domainTrendChart.dispose()
+    domainTrendChart = null
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    domainTrendResizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (!entry || entry.contentRect.width <= 0 || entry.contentRect.height <= 0) return
+      resizeDomainTrendChart()
+    })
+    domainTrendResizeObserver.observe(element)
+  }
+  if (activeTab.value === 'domains') {
+    scheduleDomainTrendChartRender()
+  }
+}, { flush: 'post' })
+
+watch(metricScope, () => {
+  if (isInitialLoad.value) return
+  saveState({
+    selectedSourceId: selectedSourceId.value,
+    dateRange: dateRange.value,
+    metricScope: metricScope.value,
+    activeTab: activeTab.value,
+  })
+  topUrls.value = []
+  topIps.value = []
+  topDomains.value = []
+  domainTrend.value = []
+  scheduleDomainTrendChartRender()
 })
 
 onMounted(() => {
+  window.addEventListener('resize', resizeDomainTrendChart)
   loadSources()
+})
+
+onBeforeUnmount(() => {
+  domainTrendRenderGeneration++
+  window.removeEventListener('resize', resizeDomainTrendChart)
+  domainTrendResizeObserver?.disconnect()
+  domainTrendResizeObserver = null
+  domainTrendChart?.dispose()
+  domainTrendChart = null
 })
 </script>
 
@@ -792,6 +1069,24 @@ onMounted(() => {
 
 .table-container {
   min-height: 300px;
+}
+
+.domain-compare {
+  margin-top: 18px;
+  border-top: 1px solid #ebeef5;
+  padding-top: 16px;
+}
+
+.domain-compare-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.domain-trend-chart {
+  height: 280px;
+  width: 100%;
 }
 
 .custom-table {

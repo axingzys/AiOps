@@ -21,39 +21,108 @@ package server
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
+	pathpkg "path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/sftp"
-	"golang.org/x/crypto/ssh"
 	assetbiz "github.com/ydcloud-dy/opshub/internal/biz/asset"
+	rbacbiz "github.com/ydcloud-dy/opshub/internal/biz/rbac"
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
+	rbacdata "github.com/ydcloud-dy/opshub/internal/data/rbac"
+	rbacservice "github.com/ydcloud-dy/opshub/internal/service/rbac"
 	"github.com/ydcloud-dy/opshub/pkg/response"
 	"github.com/ydcloud-dy/opshub/plugins/task/model"
+	"golang.org/x/crypto/ssh"
 	"gorm.io/gorm"
 )
 
 type Handler struct {
-	db            *gorm.DB
-	encryptionKey []byte
+	checkMenu           func(context.Context, uint, string) (bool, error)
+	db                  *gorm.DB
+	assetPermissionRepo rbacbiz.AssetPermissionRepo
 }
 
 func NewHandler(db *gorm.DB) *Handler {
-	// 使用与凭证仓库相同的加密密钥
-	encryptionKey := []byte("opshub-enc-key-32-bytes-long!!!!")
 	return &Handler{
-		db:            db,
-		encryptionKey: encryptionKey,
+		db:                  db,
+		assetPermissionRepo: rbacdata.NewAssetPermissionRepo(db),
+		checkMenu:           rbacdata.NewMenuPermissionChecker(db),
 	}
+}
+
+func (h *Handler) currentUserIsAdmin(c *gin.Context, userID uint) (bool, error) {
+	if userID == 0 || h.db == nil {
+		return false, nil
+	}
+	var count int64
+	err := h.db.WithContext(c.Request.Context()).
+		Table("sys_user_role AS ur").
+		Joins("JOIN sys_role AS r ON ur.role_id = r.id AND r.status = 1 AND r.deleted_at IS NULL").
+		Joins("JOIN sys_user AS u ON ur.user_id = u.id AND u.status = 1 AND u.deleted_at IS NULL").
+		Where("ur.user_id = ? AND r.code = ?", userID, "admin").
+		Limit(1).
+		Count(&count).Error
+	return count > 0, err
+}
+
+func (h *Handler) loadTaskReadScope(c *gin.Context) (uint, bool, map[uint]struct{}, bool) {
+	userID := rbacservice.GetUserID(c)
+	if userID == 0 {
+		response.ErrorCode(c, http.StatusUnauthorized, "无法识别当前用户")
+		return 0, false, nil, false
+	}
+	isAdmin, err := h.currentUserIsAdmin(c, userID)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验用户角色失败")
+		return 0, false, nil, false
+	}
+	if isAdmin {
+		return userID, true, nil, true
+	}
+	if h.assetPermissionRepo == nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "资产权限检查未初始化")
+		return 0, false, nil, false
+	}
+	hostIDs, err := h.assetPermissionRepo.GetUserAccessibleHostIDsWithPermission(c.Request.Context(), userID, rbacbiz.PermissionView)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验目标主机权限失败")
+		return 0, false, nil, false
+	}
+	hostSet := make(map[uint]struct{}, len(hostIDs))
+	for _, hid := range hostIDs {
+		hostSet[hid] = struct{}{}
+	}
+	return userID, false, hostSet, true
+}
+
+func taskMatchesReadScope(task *model.JobTask, userID uint, isAdmin bool, hostSet map[uint]struct{}) bool {
+	if isAdmin {
+		return true
+	}
+	if task == nil || task.CreatedBy != userID {
+		return false
+	}
+	if strings.TrimSpace(task.TargetHosts) == "" {
+		return true
+	}
+	var hostIDs []uint
+	if err := json.Unmarshal([]byte(task.TargetHosts), &hostIDs); err != nil {
+		return false
+	}
+	for _, hid := range hostIDs {
+		if _, ok := hostSet[hid]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // ==================== 任务作业 ====================
@@ -75,14 +144,28 @@ func NewHandler(db *gorm.DB) *Handler {
 func (h *Handler) ListJobTasks(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 10
+	}
 	keyword := c.Query("keyword")
 	taskType := c.Query("taskType")
 	status := c.Query("status")
+
+	userID, isAdmin, hostSet, ok := h.loadTaskReadScope(c)
+	if !ok {
+		return
+	}
 
 	var jobTasks []*model.JobTask
 	var total int64
 
 	query := h.db.Model(&model.JobTask{}).Where("deleted_at IS NULL")
+	if !isAdmin {
+		query = query.Where("created_by = ?", userID)
+	}
 
 	if keyword != "" {
 		query = query.Where("name LIKE ?", "%"+keyword+"%")
@@ -94,9 +177,31 @@ func (h *Handler) ListJobTasks(c *gin.Context) {
 		query = query.Where("status = ?", status)
 	}
 
-	query.Count(&total)
-	offset := (page - 1) * pageSize
-	query.Order("created_at DESC").Limit(pageSize).Offset(offset).Find(&jobTasks)
+	if isAdmin {
+		query.Count(&total)
+		offset := (page - 1) * pageSize
+		query.Order("created_at DESC").Limit(pageSize).Offset(offset).Find(&jobTasks)
+	} else {
+		var allOwn []*model.JobTask
+		query.Order("created_at DESC").Find(&allOwn)
+		filtered := make([]*model.JobTask, 0, len(allOwn))
+		for _, item := range allOwn {
+			if taskMatchesReadScope(item, userID, false, hostSet) {
+				filtered = append(filtered, item)
+			}
+		}
+		total = int64(len(filtered))
+		start := (page - 1) * pageSize
+		if start < len(filtered) {
+			end := start + pageSize
+			if end > len(filtered) {
+				end = len(filtered)
+			}
+			jobTasks = filtered[start:end]
+		} else {
+			jobTasks = []*model.JobTask{}
+		}
+	}
 
 	response.Success(c, gin.H{
 		"list":     jobTasks,
@@ -118,10 +223,18 @@ func (h *Handler) ListJobTasks(c *gin.Context) {
 // @Failure 404 {object} response.Response "任务不存在"
 // @Router /task/job-tasks/{id} [get]
 func (h *Handler) GetJobTask(c *gin.Context) {
+	userID, isAdmin, hostSet, ok := h.loadTaskReadScope(c)
+	if !ok {
+		return
+	}
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var jobTask model.JobTask
 	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&jobTask).Error; err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if !taskMatchesReadScope(&jobTask, userID, isAdmin, hostSet) {
+		response.ErrorCode(c, http.StatusForbidden, "无权查看该任务记录")
 		return
 	}
 	response.Success(c, jobTask)
@@ -144,8 +257,14 @@ func (h *Handler) CreateJobTask(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
 		return
 	}
-	jobTask.Status = "pending"
-	jobTask.CreatedBy = 1 // TODO: 从JWT获取
+	jobTask = model.JobTask{
+		Name: jobTask.Name, TemplateID: jobTask.TemplateID, TaskType: jobTask.TaskType,
+		Status: "pending", TargetHosts: jobTask.TargetHosts, Parameters: jobTask.Parameters,
+		ExecuteTime: jobTask.ExecuteTime, CreatedBy: rbacservice.GetUserID(c),
+	}
+	if !h.authorizeJobTargetSelection(c, jobTask.TargetHosts) {
+		return
+	}
 	if err := h.db.Create(&jobTask).Error; err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "创建失败")
 		return
@@ -166,18 +285,64 @@ func (h *Handler) CreateJobTask(c *gin.Context) {
 // @Failure 404 {object} response.Response "任务不存在"
 // @Router /task/job-tasks/{id} [put]
 func (h *Handler) UpdateJobTask(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	var jobTask model.JobTask
-	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&jobTask).Error; err != nil {
-		response.ErrorCode(c, http.StatusNotFound, "任务不存在")
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "任务ID无效")
 		return
 	}
-	if err := c.ShouldBindJSON(&jobTask); err != nil {
+	var current model.JobTask
+	if err := h.db.Where("id = ? AND deleted_at IS NULL AND status = ?", id, "pending").First(&current).Error; err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "待执行任务不存在")
+		return
+	}
+	actorID := rbacservice.GetUserID(c)
+	if isAdmin, adminErr := h.currentUserIsAdmin(c, actorID); adminErr != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验用户角色失败")
+		return
+	} else if !isAdmin && current.CreatedBy != actorID {
+		response.ErrorCode(c, http.StatusForbidden, "无权修改他人创建的任务")
+		return
+	}
+	proposed := current
+	if err := c.ShouldBindJSON(&proposed); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
 		return
 	}
-	h.db.Save(&jobTask)
-	response.Success(c, jobTask)
+	if !h.authorizeJobTargetSelection(c, current.TargetHosts) || !h.authorizeJobTargetSelection(c, proposed.TargetHosts) {
+		return
+	}
+	result := h.db.Model(&current).
+		Where("deleted_at IS NULL AND status = ?", "pending").
+		Updates(map[string]any{"name": proposed.Name, "template_id": proposed.TemplateID,
+			"task_type": proposed.TaskType, "target_hosts": proposed.TargetHosts, "parameters": proposed.Parameters,
+			"execute_time": proposed.ExecuteTime})
+	if result.Error != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "更新失败")
+		return
+	}
+	if result.RowsAffected == 0 {
+		response.ErrorCode(c, http.StatusConflict, "待执行任务已变更")
+		return
+	}
+	proposed.ID, proposed.CreatedBy, proposed.CreatedAt = current.ID, current.CreatedBy, current.CreatedAt
+	proposed.Status, proposed.Result, proposed.ErrorMessage, proposed.DeletedAt = current.Status, current.Result, current.ErrorMessage, current.DeletedAt
+	response.Success(c, proposed)
+}
+
+func (h *Handler) authorizeJobTargetSelection(c *gin.Context, encoded string) bool {
+	if encoded == "" {
+		return true
+	}
+	var hostIDs []uint
+	if err := json.Unmarshal([]byte(encoded), &hostIDs); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "目标主机格式错误")
+		return false
+	}
+	if len(hostIDs) == 0 {
+		return true
+	}
+	_, allowed := h.authorizeTaskTargets(c, hostIDs, rbacbiz.PermissionTerminal)
+	return allowed
 }
 
 // DeleteJobTask 删除任务作业
@@ -299,8 +464,14 @@ func (h *Handler) CreateJobTemplate(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
+	template.ID = 0
+	template.DeletedAt = nil
 	template.Status = 1
-	template.CreatedBy = 1
+	if uid := rbacservice.GetUserID(c); uid > 0 {
+		template.CreatedBy = uid
+	} else {
+		template.CreatedBy = 1
+	}
 	// 处理空的 variables 字段，MySQL JSON 字段不能为空字符串
 	if template.Variables == "" {
 		template.Variables = "[]"
@@ -325,18 +496,45 @@ func (h *Handler) CreateJobTemplate(c *gin.Context) {
 // @Failure 404 {object} response.Response "模板不存在"
 // @Router /task/job-templates/{id} [put]
 func (h *Handler) UpdateJobTemplate(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	var template model.JobTemplate
-	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&template).Error; err != nil {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "模板ID无效")
+		return
+	}
+	var existing model.JobTemplate
+	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&existing).Error; err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "模板不存在")
 		return
 	}
-	if err := c.ShouldBindJSON(&template); err != nil {
+	proposed := existing
+	if err := c.ShouldBindJSON(&proposed); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
 		return
 	}
-	h.db.Save(&template)
-	response.Success(c, template)
+	if proposed.Variables == "" {
+		proposed.Variables = "[]"
+	}
+	updates := map[string]any{
+		"name":        proposed.Name,
+		"code":        proposed.Code,
+		"description": proposed.Description,
+		"content":     proposed.Content,
+		"variables":   proposed.Variables,
+		"category":    proposed.Category,
+		"platform":    proposed.Platform,
+		"timeout":     proposed.Timeout,
+		"sort":        proposed.Sort,
+		"status":      proposed.Status,
+	}
+	if err := h.db.Model(&existing).Where("id = ? AND deleted_at IS NULL", existing.ID).Updates(updates).Error; err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "更新失败: "+err.Error())
+		return
+	}
+	proposed.ID = existing.ID
+	proposed.CreatedBy = existing.CreatedBy
+	proposed.CreatedAt = existing.CreatedAt
+	proposed.DeletedAt = existing.DeletedAt
+	response.Success(c, proposed)
 }
 
 // DeleteJobTemplate 删除任务模板
@@ -375,10 +573,20 @@ func (h *Handler) ListAnsibleTasks(c *gin.Context) {
 	keyword := c.Query("keyword")
 	status := c.Query("status")
 
+	actorID := rbacservice.GetUserID(c)
+	isAdmin, err := h.currentUserIsAdmin(c, actorID)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验用户角色失败")
+		return
+	}
+
 	var tasks []*model.AnsibleTask
 	var total int64
 
 	query := h.db.Model(&model.AnsibleTask{}).Where("deleted_at IS NULL")
+	if !isAdmin {
+		query = query.Where("created_by = ?", actorID)
+	}
 
 	if keyword != "" {
 		query = query.Where("name LIKE ?", "%"+keyword+"%")
@@ -411,10 +619,20 @@ func (h *Handler) ListAnsibleTasks(c *gin.Context) {
 // @Failure 404 {object} response.Response "任务不存在"
 // @Router /task/ansible-tasks/{id} [get]
 func (h *Handler) GetAnsibleTask(c *gin.Context) {
+	actorID := rbacservice.GetUserID(c)
+	isAdmin, err := h.currentUserIsAdmin(c, actorID)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验用户角色失败")
+		return
+	}
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var task model.AnsibleTask
 	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&task).Error; err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if !isAdmin && task.CreatedBy != actorID {
+		response.ErrorCode(c, http.StatusForbidden, "无权查看他人创建的Ansible任务")
 		return
 	}
 	response.Success(c, task)
@@ -437,6 +655,10 @@ func (h *Handler) CreateAnsibleTask(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
 		return
 	}
+	ansibleTask.ID = 0
+	ansibleTask.DeletedAt = nil
+	ansibleTask.LastRunTime = nil
+	ansibleTask.LastRunResult = ""
 	ansibleTask.Status = "pending"
 	if ansibleTask.Fork == 0 {
 		ansibleTask.Fork = 5
@@ -447,7 +669,11 @@ func (h *Handler) CreateAnsibleTask(c *gin.Context) {
 	if ansibleTask.Verbose == "" {
 		ansibleTask.Verbose = "v"
 	}
-	ansibleTask.CreatedBy = 1
+	if uid := rbacservice.GetUserID(c); uid > 0 {
+		ansibleTask.CreatedBy = uid
+	} else {
+		ansibleTask.CreatedBy = 1
+	}
 	if err := h.db.Create(&ansibleTask).Error; err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "创建失败")
 		return
@@ -468,18 +694,61 @@ func (h *Handler) CreateAnsibleTask(c *gin.Context) {
 // @Failure 404 {object} response.Response "任务不存在"
 // @Router /task/ansible-tasks/{id} [put]
 func (h *Handler) UpdateAnsibleTask(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	var ansibleTask model.AnsibleTask
-	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&ansibleTask).Error; err != nil {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "任务ID无效")
+		return
+	}
+	var existing model.AnsibleTask
+	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&existing).Error; err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "任务不存在")
 		return
 	}
-	if err := c.ShouldBindJSON(&ansibleTask); err != nil {
+	actorID := rbacservice.GetUserID(c)
+	if isAdmin, adminErr := h.currentUserIsAdmin(c, actorID); adminErr != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验用户角色失败")
+		return
+	} else if !isAdmin && existing.CreatedBy != actorID {
+		response.ErrorCode(c, http.StatusForbidden, "无权修改他人创建的Ansible任务")
+		return
+	}
+	proposed := existing
+	if err := c.ShouldBindJSON(&proposed); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
 		return
 	}
-	h.db.Save(&ansibleTask)
-	response.Success(c, ansibleTask)
+	if proposed.Fork == 0 {
+		proposed.Fork = 5
+	}
+	if proposed.Timeout == 0 {
+		proposed.Timeout = 600
+	}
+	if proposed.Verbose == "" {
+		proposed.Verbose = "v"
+	}
+	updates := map[string]any{
+		"name":             proposed.Name,
+		"playbook_content": proposed.PlaybookContent,
+		"playbook_path":    proposed.PlaybookPath,
+		"inventory":        proposed.Inventory,
+		"extra_vars":       proposed.ExtraVars,
+		"tags":             proposed.Tags,
+		"fork":             proposed.Fork,
+		"timeout":          proposed.Timeout,
+		"verbose":          proposed.Verbose,
+	}
+	if err := h.db.Model(&existing).Where("id = ? AND deleted_at IS NULL", existing.ID).Updates(updates).Error; err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "更新失败")
+		return
+	}
+	proposed.ID = existing.ID
+	proposed.Status = existing.Status
+	proposed.LastRunTime = existing.LastRunTime
+	proposed.LastRunResult = existing.LastRunResult
+	proposed.CreatedBy = existing.CreatedBy
+	proposed.CreatedAt = existing.CreatedAt
+	proposed.DeletedAt = existing.DeletedAt
+	response.Success(c, proposed)
 }
 
 // DeleteAnsibleTask 删除Ansible任务
@@ -501,16 +770,16 @@ func (h *Handler) DeleteAnsibleTask(c *gin.Context) {
 
 // ExecuteTaskRequest 执行任务请求
 type ExecuteTaskRequest struct {
-	HostIDs     []uint `json:"hostIds" binding:"required"`
-	ScriptType  string `json:"scriptType" binding:"required"` // Shell, Python
-	Content     string `json:"content" binding:"required"`
-	Name        string `json:"name"`
+	HostIDs    []uint `json:"hostIds" binding:"required"`
+	ScriptType string `json:"scriptType" binding:"required"` // Shell, Python
+	Content    string `json:"content" binding:"required"`
+	Name       string `json:"name"`
 }
 
 // ExecuteTaskResponse 执行任务响应
 type ExecuteTaskResponse struct {
-	TaskID  uint                    `json:"taskId"`
-	Results []HostExecutionResult   `json:"results"`
+	TaskID  uint                  `json:"taskId"`
+	Results []HostExecutionResult `json:"results"`
 }
 
 // HostExecutionResult 主机执行结果
@@ -542,6 +811,12 @@ func (h *Handler) ExecuteTask(c *gin.Context) {
 		return
 	}
 
+	hostIDs, ok := h.authorizeTaskTargets(c, req.HostIDs, rbacbiz.PermissionTerminal)
+	if !ok {
+		return
+	}
+	req.HostIDs = hostIDs
+
 	// 安全检查：检查命令是否包含危险操作
 	if err := h.checkCommandSafety(req.Content); err != nil {
 		response.ErrorCode(c, http.StatusForbidden, err.Error())
@@ -556,13 +831,7 @@ func (h *Handler) ExecuteTask(c *gin.Context) {
 		taskName = fmt.Sprintf("手动执行任务 - %s", time.Now().Format("2006-01-02 15:04:05"))
 	}
 
-	// 从context获取当前用户ID
-	var createdBy uint = 1
-	if userID, exists := c.Get("user_id"); exists {
-		if uid, ok := userID.(uint); ok {
-			createdBy = uid
-		}
-	}
+	createdBy := rbacservice.GetUserID(c)
 
 	hostIDsJSON, _ := json.Marshal(req.HostIDs)
 	jobTask := model.JobTask{
@@ -585,7 +854,10 @@ func (h *Handler) ExecuteTask(c *gin.Context) {
 	allSuccess := true
 
 	for _, hostID := range req.HostIDs {
-		result := h.executeOnHost(ctx, hostID, req.ScriptType, req.Content)
+		result := HostExecutionResult{HostID: hostID, Status: "failed", Error: "发起人已失去任务执行权限"}
+		if h.canDispatchTask(ctx, createdBy, hostID) {
+			result = h.executeOnHost(ctx, hostID, req.ScriptType, req.Content)
+		}
 		results = append(results, result)
 		if result.Status != "success" {
 			allSuccess = false
@@ -608,6 +880,19 @@ func (h *Handler) ExecuteTask(c *gin.Context) {
 	})
 }
 
+// canDispatchTask rechecks the actor immediately before each target is contacted.
+func (h *Handler) canDispatchTask(ctx context.Context, userID, hostID uint) bool {
+	if ctx.Err() != nil || h.checkMenu == nil {
+		return false
+	}
+	allowed, err := h.checkMenu(ctx, userID, ExecutePermission)
+	if err != nil || !allowed {
+		return false
+	}
+	allowed, err = h.assetPermissionRepo.CheckHostOperationPermission(ctx, userID, hostID, rbacbiz.PermissionTerminal)
+	return err == nil && allowed
+}
+
 // checkCommandSafety 检查命令安全性
 func (h *Handler) checkCommandSafety(content string) error {
 	// 转换为小写以便不区分大小写检查
@@ -620,17 +905,17 @@ func (h *Handler) checkCommandSafety(content string) error {
 
 	// ============ 完全禁止的命令（一刀切） ============
 	absoluteBannedCommands := []string{
-		"rm", "unlink", "shred",  // 任何形式的删除
+		"rm", "unlink", "shred", // 任何形式的删除
 	}
 
 	for _, cmd := range absoluteBannedCommands {
 		// 检查命令是否作为独立词出现
 		if strings.Contains(contentLower, cmd+" ") ||
-		   strings.Contains(contentLower, cmd+"\t") ||
-		   strings.Contains(contentLower, cmd+"\n") ||
-		   strings.HasPrefix(contentLower, cmd+" ") ||
-		   strings.HasSuffix(contentLower, " "+cmd) ||
-		   contentLower == cmd {
+			strings.Contains(contentLower, cmd+"\t") ||
+			strings.Contains(contentLower, cmd+"\n") ||
+			strings.HasPrefix(contentLower, cmd+" ") ||
+			strings.HasSuffix(contentLower, " "+cmd) ||
+			contentLower == cmd {
 			return fmt.Errorf("命令【%s】已被完全禁用，系统不允许执行任何删除操作", cmd)
 		}
 	}
@@ -921,10 +1206,10 @@ func (h *Handler) checkCommandSafety(content string) error {
 
 	// ============ 检查管道和重定向到系统目录 ============
 	if strings.Contains(contentCompact, ">/etc") ||
-	   strings.Contains(contentCompact, ">>/etc") ||
-	   strings.Contains(contentCompact, ">/usr") ||
-	   strings.Contains(contentCompact, ">/var") ||
-	   strings.Contains(contentCompact, ">/boot") {
+		strings.Contains(contentCompact, ">>/etc") ||
+		strings.Contains(contentCompact, ">/usr") ||
+		strings.Contains(contentCompact, ">/var") ||
+		strings.Contains(contentCompact, ">/boot") {
 		return fmt.Errorf("命令包含重定向到系统目录的操作，已被系统拦截")
 	}
 
@@ -972,20 +1257,14 @@ func (h *Handler) executeOnHost(ctx context.Context, hostID uint, scriptType, co
 		return result
 	}
 
-	var credential assetbiz.Credential
-	if err := h.db.WithContext(ctx).Where("id = ? AND deleted_at IS NULL", host.CredentialID).First(&credential).Error; err != nil {
+	credential, err := assetdata.NewCredentialRepo(h.db).GetByIDDecrypted(ctx, host.CredentialID)
+	if err != nil {
 		result.Error = fmt.Sprintf("获取凭证失败: %v", err)
 		return result
 	}
 
-	// 解密凭证
-	if err := h.decryptCredential(&credential); err != nil {
-		result.Error = fmt.Sprintf("解密凭证失败: %v", err)
-		return result
-	}
-
 	// 建立SSH连接
-	sshClient, err := h.createSSHClient(&host, &credential)
+	sshClient, err := h.createSSHClient(&host, credential)
 	if err != nil {
 		result.Error = fmt.Sprintf("SSH连接失败: %v", err)
 		return result
@@ -1024,20 +1303,9 @@ func (h *Handler) executeOnHost(ctx context.Context, hostID uint, scriptType, co
 
 // createSSHClient 创建SSH客户端
 func (h *Handler) createSSHClient(host *assetbiz.Host, credential *assetbiz.Credential) (*ssh.Client, error) {
-	var authMethods []ssh.AuthMethod
-
-	// 根据凭证类型选择认证方式
-	switch credential.Type {
-	case "password":
-		authMethods = append(authMethods, ssh.Password(credential.Password))
-	case "private_key":
-		signer, err := ssh.ParsePrivateKey([]byte(credential.PrivateKey))
-		if err != nil {
-			return nil, fmt.Errorf("解析私钥失败: %w", err)
-		}
-		authMethods = append(authMethods, ssh.PublicKeys(signer))
-	default:
-		return nil, fmt.Errorf("不支持的凭证类型: %s", credential.Type)
+	authMethods, err := credentialSSHAuthMethods(credential)
+	if err != nil {
+		return nil, err
 	}
 
 	// SSH 配置
@@ -1058,62 +1326,32 @@ func (h *Handler) createSSHClient(host *assetbiz.Host, credential *assetbiz.Cred
 	return client, nil
 }
 
-// decryptCredential 解密凭证
-func (h *Handler) decryptCredential(credential *assetbiz.Credential) error {
-	// 解密密码
-	if credential.Password != "" {
-		decrypted, err := h.decrypt(credential.Password)
-		if err != nil {
-			return fmt.Errorf("解密密码失败: %w", err)
-		}
-		credential.Password = decrypted
+func credentialSSHAuthMethods(credential *assetbiz.Credential) ([]ssh.AuthMethod, error) {
+	if credential == nil {
+		return nil, fmt.Errorf("凭据不能为空")
 	}
-
-	// 解密私钥
-	if credential.PrivateKey != "" {
-		decrypted, err := h.decrypt(credential.PrivateKey)
+	switch credential.Type {
+	case "password":
+		return []ssh.AuthMethod{ssh.Password(credential.Password)}, nil
+	case "key", "private_key":
+		signer, err := parseCredentialPrivateKey(credential)
 		if err != nil {
-			return fmt.Errorf("解密私钥失败: %w", err)
+			return nil, fmt.Errorf("解析私钥失败: %w", err)
 		}
-		credential.PrivateKey = decrypted
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	default:
+		return nil, fmt.Errorf("不支持的凭证类型: %s", credential.Type)
 	}
-
-	return nil
 }
 
-// decrypt 解密
-func (h *Handler) decrypt(ciphertext string) (string, error) {
-	if ciphertext == "" {
-		return "", nil
+func parseCredentialPrivateKey(credential *assetbiz.Credential) (ssh.Signer, error) {
+	if credential == nil {
+		return nil, fmt.Errorf("凭据不能为空")
 	}
-
-	data, err := base64.StdEncoding.DecodeString(ciphertext)
-	if err != nil {
-		return "", err
+	if credential.Passphrase != "" {
+		return ssh.ParsePrivateKeyWithPassphrase([]byte(credential.PrivateKey), []byte(credential.Passphrase))
 	}
-
-	block, err := aes.NewCipher(h.encryptionKey)
-	if err != nil {
-		return "", err
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(data) < nonceSize {
-		return "", fmt.Errorf("ciphertext too short")
-	}
-
-	nonce, cipherData := data[:nonceSize], data[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, cipherData, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plaintext), nil
+	return ssh.ParsePrivateKey([]byte(credential.PrivateKey))
 }
 
 // shellescape 转义shell命令
@@ -1147,16 +1385,30 @@ func ptrTime(t time.Time) *time.Time {
 func (h *Handler) ListExecutionHistory(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 10
+	}
 	keyword := c.Query("keyword")
 	taskType := c.Query("taskType")
 	status := c.Query("status")
 	startDate := c.Query("startDate")
 	endDate := c.Query("endDate")
 
+	userID, isAdmin, hostSet, ok := h.loadTaskReadScope(c)
+	if !ok {
+		return
+	}
+
 	var jobTasks []model.JobTask
 	var total int64
 
 	query := h.db.Model(&model.JobTask{}).Where("deleted_at IS NULL")
+	if !isAdmin {
+		query = query.Where("created_by = ?", userID)
+	}
 
 	// 关键词搜索
 	if keyword != "" {
@@ -1178,9 +1430,31 @@ func (h *Handler) ListExecutionHistory(c *gin.Context) {
 		query = query.Where("created_at <= ?", endDate+" 23:59:59")
 	}
 
-	query.Count(&total)
-	offset := (page - 1) * pageSize
-	query.Order("created_at DESC").Limit(pageSize).Offset(offset).Find(&jobTasks)
+	if isAdmin {
+		query.Count(&total)
+		offset := (page - 1) * pageSize
+		query.Order("created_at DESC").Limit(pageSize).Offset(offset).Find(&jobTasks)
+	} else {
+		var allOwn []model.JobTask
+		query.Order("created_at DESC").Find(&allOwn)
+		filtered := make([]model.JobTask, 0, len(allOwn))
+		for i := range allOwn {
+			if taskMatchesReadScope(&allOwn[i], userID, false, hostSet) {
+				filtered = append(filtered, allOwn[i])
+			}
+		}
+		total = int64(len(filtered))
+		start := (page - 1) * pageSize
+		if start < len(filtered) {
+			end := start + pageSize
+			if end > len(filtered) {
+				end = len(filtered)
+			}
+			jobTasks = filtered[start:end]
+		} else {
+			jobTasks = []model.JobTask{}
+		}
+	}
 
 	// 获取用户信息
 	type UserInfo struct {
@@ -1285,10 +1559,18 @@ func (h *Handler) ListExecutionHistory(c *gin.Context) {
 // @Failure 404 {object} response.Response "记录不存在"
 // @Router /task/execution-history/{id} [get]
 func (h *Handler) GetExecutionHistory(c *gin.Context) {
+	userID, isAdmin, hostSet, ok := h.loadTaskReadScope(c)
+	if !ok {
+		return
+	}
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var jobTask model.JobTask
 	if err := h.db.Where("id = ? AND deleted_at IS NULL", id).First(&jobTask).Error; err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "执行记录不存在")
+		return
+	}
+	if !taskMatchesReadScope(&jobTask, userID, isAdmin, hostSet) {
+		response.ErrorCode(c, http.StatusForbidden, "无权查看该执行记录")
 		return
 	}
 
@@ -1340,56 +1622,6 @@ func (h *Handler) GetExecutionHistory(c *gin.Context) {
 	response.Success(c, detail)
 }
 
-// DeleteExecutionHistory 删除执行记录
-// @Summary 删除执行记录
-// @Description 删除指定的执行记录
-// @Tags 任务管理-执行记录
-// @Accept json
-// @Produce json
-// @Security Bearer
-// @Param id path int true "记录ID"
-// @Success 200 {object} response.Response "删除成功"
-// @Failure 500 {object} response.Response "删除失败"
-// @Router /task/execution-history/{id} [delete]
-func (h *Handler) DeleteExecutionHistory(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	if err := h.db.Delete(&model.JobTask{}, id).Error; err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "删除失败")
-		return
-	}
-	response.Success(c, nil)
-}
-
-// BatchDeleteExecutionHistory 批量删除执行记录
-// @Summary 批量删除执行记录
-// @Description 批量删除多条执行记录
-// @Tags 任务管理-执行记录
-// @Accept json
-// @Produce json
-// @Security Bearer
-// @Param body body object true "记录ID列表" example({"ids": [1, 2, 3]})
-// @Success 200 {object} response.Response "删除成功"
-// @Failure 400 {object} response.Response "参数错误"
-// @Router /task/execution-history/batch [delete]
-func (h *Handler) BatchDeleteExecutionHistory(c *gin.Context) {
-	var req struct {
-		IDs []uint `json:"ids" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.ErrorCode(c, http.StatusBadRequest, "参数错误")
-		return
-	}
-	if len(req.IDs) == 0 {
-		response.ErrorCode(c, http.StatusBadRequest, "请选择要删除的记录")
-		return
-	}
-	if err := h.db.Delete(&model.JobTask{}, req.IDs).Error; err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "删除失败")
-		return
-	}
-	response.Success(c, nil)
-}
-
 // ExportExecutionHistory 导出执行记录
 // @Summary 导出执行记录
 // @Description 导出执行记录数据
@@ -1401,6 +1633,10 @@ func (h *Handler) BatchDeleteExecutionHistory(c *gin.Context) {
 // @Success 200 {object} response.Response "导出成功"
 // @Router /task/execution-history/export [post]
 func (h *Handler) ExportExecutionHistory(c *gin.Context) {
+	userID, isAdmin, hostSet, ok := h.loadTaskReadScope(c)
+	if !ok {
+		return
+	}
 	var req struct {
 		IDs []uint `json:"ids"`
 	}
@@ -1408,11 +1644,27 @@ func (h *Handler) ExportExecutionHistory(c *gin.Context) {
 
 	var jobTasks []model.JobTask
 	query := h.db.Model(&model.JobTask{}).Where("deleted_at IS NULL")
+	if !isAdmin {
+		query = query.Where("created_by = ?", userID)
+	}
 
 	if len(req.IDs) > 0 {
 		query = query.Where("id IN ?", req.IDs)
 	}
 	query.Order("created_at DESC").Find(&jobTasks)
+	if !isAdmin {
+		filtered := make([]model.JobTask, 0, len(jobTasks))
+		for i := range jobTasks {
+			if taskMatchesReadScope(&jobTasks[i], userID, false, hostSet) {
+				filtered = append(filtered, jobTasks[i])
+			}
+		}
+		if len(req.IDs) > 0 && len(filtered) != len(req.IDs) {
+			response.ErrorCode(c, http.StatusForbidden, "无权导出所选执行记录")
+			return
+		}
+		jobTasks = filtered
+	}
 
 	// 获取用户信息
 	type UserInfo struct {
@@ -1510,6 +1762,11 @@ func (h *Handler) ExportExecutionHistory(c *gin.Context) {
 
 // ==================== 文件分发 ====================
 
+const (
+	fileDistributionMaxFiles = 20
+	fileDistributionMaxHosts = 100
+)
+
 // FileDistributionResult 文件分发结果
 type FileDistributionResult struct {
 	HostID   uint   `json:"hostId"`
@@ -1533,9 +1790,16 @@ type FileDistributionResult struct {
 // @Failure 400 {object} response.Response "参数错误"
 // @Router /task/distribute-files [post]
 func (h *Handler) DistributeFiles(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, assetbiz.HostFileMaxUploadBytes+assetbiz.HostFileMultipartOverhead)
+
 	// 解析表单
 	form, err := c.MultipartForm()
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			response.ErrorCode(c, http.StatusRequestEntityTooLarge, fmt.Sprintf("分发文件总大小不能超过 %d MiB", assetbiz.HostFileMaxUploadBytes/(1024*1024)))
+			return
+		}
 		response.ErrorCode(c, http.StatusBadRequest, "无法解析表单数据: "+err.Error())
 		return
 	}
@@ -1545,10 +1809,34 @@ func (h *Handler) DistributeFiles(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "请上传至少一个文件")
 		return
 	}
+	if len(files) > fileDistributionMaxFiles {
+		response.ErrorCode(c, http.StatusBadRequest, fmt.Sprintf("单次最多分发 %d 个文件", fileDistributionMaxFiles))
+		return
+	}
+	var totalSize int64
+	for _, file := range files {
+		if file == nil {
+			response.ErrorCode(c, http.StatusBadRequest, "上传文件信息无效")
+			return
+		}
+		if _, err := assetbiz.SanitizeHostUploadFilename(file.Filename); err != nil {
+			response.ErrorCode(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if file.Size < 0 || file.Size > assetbiz.HostFileMaxUploadBytes {
+			response.ErrorCode(c, http.StatusRequestEntityTooLarge, fmt.Sprintf("单个文件不能超过 %d MiB", assetbiz.HostFileMaxUploadBytes/(1024*1024)))
+			return
+		}
+		totalSize += file.Size
+		if totalSize > assetbiz.HostFileMaxUploadBytes {
+			response.ErrorCode(c, http.StatusRequestEntityTooLarge, fmt.Sprintf("分发文件总大小不能超过 %d MiB", assetbiz.HostFileMaxUploadBytes/(1024*1024)))
+			return
+		}
+	}
 
-	targetPath := c.PostForm("targetPath")
-	if targetPath == "" {
-		response.ErrorCode(c, http.StatusBadRequest, "请指定目标路径")
+	targetPath, err := sanitizeFileDistributionTargetPath(c.PostForm("targetPath"))
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1568,14 +1856,16 @@ func (h *Handler) DistributeFiles(c *gin.Context) {
 		response.ErrorCode(c, http.StatusBadRequest, "请选择至少一台目标主机")
 		return
 	}
-
-	// 从context获取当前用户ID
-	var createdBy uint = 1
-	if userID, exists := c.Get("user_id"); exists {
-		if uid, ok := userID.(uint); ok {
-			createdBy = uid
-		}
+	if len(hostIDs) > fileDistributionMaxHosts {
+		response.ErrorCode(c, http.StatusBadRequest, fmt.Sprintf("单次最多分发到 %d 台主机", fileDistributionMaxHosts))
+		return
 	}
+
+	hostIDs, ok := h.authorizeFileDistributionHosts(c, hostIDs)
+	if !ok {
+		return
+	}
+	createdBy := rbacservice.GetUserID(c)
 
 	ctx := c.Request.Context()
 
@@ -1635,6 +1925,66 @@ func (h *Handler) DistributeFiles(c *gin.Context) {
 	})
 }
 
+func (h *Handler) authorizeFileDistributionHosts(c *gin.Context, hostIDs []uint) ([]uint, bool) {
+	return h.authorizeTaskTargets(c, hostIDs, rbacbiz.PermissionFile)
+}
+
+func (h *Handler) authorizeTaskTargets(c *gin.Context, hostIDs []uint, permission uint) ([]uint, bool) {
+	userID := rbacservice.GetUserID(c)
+	if userID == 0 {
+		response.ErrorCode(c, http.StatusUnauthorized, "无法识别当前用户")
+		return nil, false
+	}
+	if h.assetPermissionRepo == nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "资产权限检查未初始化")
+		return nil, false
+	}
+
+	if len(hostIDs) == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "请选择目标主机")
+		return nil, false
+	}
+	deduplicated := make([]uint, 0, len(hostIDs))
+	seen := make(map[uint]struct{}, len(hostIDs))
+	for _, hostID := range hostIDs {
+		if hostID == 0 {
+			response.ErrorCode(c, http.StatusBadRequest, "主机ID无效")
+			return nil, false
+		}
+		if _, exists := seen[hostID]; exists {
+			continue
+		}
+		seen[hostID] = struct{}{}
+
+		allowed, err := h.assetPermissionRepo.CheckHostOperationPermission(c.Request.Context(), userID, hostID, permission)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "校验目标主机权限失败")
+			return nil, false
+		}
+		if !allowed {
+			response.ErrorCode(c, http.StatusForbidden, "权限不足：未获授权访问全部目标主机")
+			return nil, false
+		}
+		deduplicated = append(deduplicated, hostID)
+	}
+	return deduplicated, true
+}
+
+func sanitizeFileDistributionTargetPath(targetPath string) (string, error) {
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
+		return "", fmt.Errorf("请指定目标路径")
+	}
+	if len([]byte(targetPath)) > 4096 || strings.ContainsRune(targetPath, '\x00') || strings.Contains(targetPath, `\`) {
+		return "", fmt.Errorf("目标路径无效")
+	}
+	cleaned := pathpkg.Clean(targetPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("目标路径必须是 Linux 绝对路径")
+	}
+	return cleaned, nil
+}
+
 // distributeToHost 分发文件到单个主机
 func (h *Handler) distributeToHost(ctx context.Context, hostID uint, files []*multipart.FileHeader, targetPath string) FileDistributionResult {
 	result := FileDistributionResult{
@@ -1658,20 +2008,14 @@ func (h *Handler) distributeToHost(ctx context.Context, hostID uint, files []*mu
 		return result
 	}
 
-	var credential assetbiz.Credential
-	if err := h.db.WithContext(ctx).Where("id = ? AND deleted_at IS NULL", host.CredentialID).First(&credential).Error; err != nil {
+	credential, err := assetdata.NewCredentialRepo(h.db).GetByIDDecrypted(ctx, host.CredentialID)
+	if err != nil {
 		result.Error = fmt.Sprintf("获取凭证失败: %v", err)
 		return result
 	}
 
-	// 解密凭证
-	if err := h.decryptCredential(&credential); err != nil {
-		result.Error = fmt.Sprintf("解密凭证失败: %v", err)
-		return result
-	}
-
 	// 建立SSH连接
-	sshClient, err := h.createSSHClient(&host, &credential)
+	sshClient, err := h.createSSHClient(&host, credential)
 	if err != nil {
 		result.Error = fmt.Sprintf("SSH连接失败: %v", err)
 		return result
@@ -1688,31 +2032,40 @@ func (h *Handler) distributeToHost(ctx context.Context, hostID uint, files []*mu
 
 	// 确保目标目录存在
 	if err := sftpClient.MkdirAll(targetPath); err != nil {
-		// 目录可能已存在，忽略错误
+		result.Error = fmt.Sprintf("创建目标目录 %s 失败: %v", targetPath, err)
+		return result
+	}
+	targetInfo, err := sftpClient.Stat(targetPath)
+	if err != nil {
+		result.Error = fmt.Sprintf("检查目标目录 %s 失败: %v", targetPath, err)
+		return result
+	}
+	if !targetInfo.IsDir() {
+		result.Error = fmt.Sprintf("目标路径不是目录: %s", targetPath)
+		return result
 	}
 
 	// 上传每个文件
 	for _, fileHeader := range files {
+		safeName, err := assetbiz.SanitizeHostUploadFilename(fileHeader.Filename)
+		if err != nil {
+			result.Error = err.Error()
+			return result
+		}
 		srcFile, err := fileHeader.Open()
 		if err != nil {
-			result.Error = fmt.Sprintf("打开文件 %s 失败: %v", fileHeader.Filename, err)
+			result.Error = fmt.Sprintf("打开文件 %s 失败: %v", safeName, err)
 			return result
 		}
 
-		remotePath := targetPath + "/" + fileHeader.Filename
-		dstFile, err := sftpClient.Create(remotePath)
+		_, err = assetbiz.UploadSFTPFileAtomic(ctx, sftpClient, srcFile, targetPath, safeName, assetbiz.HostFileConflictPolicyOverwrite)
+		closeErr := srcFile.Close()
 		if err != nil {
-			srcFile.Close()
-			result.Error = fmt.Sprintf("创建远程文件 %s 失败: %v", remotePath, err)
+			result.Error = fmt.Sprintf("传输文件 %s 失败: %v", safeName, err)
 			return result
 		}
-
-		_, err = io.Copy(dstFile, srcFile)
-		srcFile.Close()
-		dstFile.Close()
-
-		if err != nil {
-			result.Error = fmt.Sprintf("传输文件 %s 失败: %v", fileHeader.Filename, err)
+		if closeErr != nil {
+			result.Error = fmt.Sprintf("关闭上传文件 %s 失败: %v", safeName, closeErr)
 			return result
 		}
 	}

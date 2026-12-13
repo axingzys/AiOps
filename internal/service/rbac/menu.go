@@ -22,6 +22,7 @@ package rbac
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/internal/biz/rbac"
@@ -230,19 +231,16 @@ func (s *MenuService) GetUserMenu(c *gin.Context) {
 	}
 
 	// 检查是否是超级管理员（admin角色）
-	isSuperAdmin := false
-	for _, role := range roles {
-		if role.Code == "admin" {
-			isSuperAdmin = true
-			break
-		}
-	}
+	isSuperAdmin := rbac.HasPlatformAction(roles, rbac.ActionPlatformAdminister)
 
 	var tree []*rbac.SysMenu
 
-	// 如果是超级管理员，返回所有菜单
+	// 如果是超级管理员，返回所有已启用且可见的导航菜单
 	if isSuperAdmin {
 		tree, err = s.menuUseCase.GetTree(c.Request.Context())
+		if err == nil {
+			tree = filterVisibleNavigationMenus(tree)
+		}
 	} else {
 		// 普通用户根据角色权限获取菜单
 		tree, err = s.menuUseCase.GetByUserID(c.Request.Context(), userID)
@@ -253,5 +251,38 @@ func (s *MenuService) GetUserMenu(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, tree)
+	response.Success(c, withoutRetiredMessageQueueMenus(tree))
+}
+
+func filterVisibleNavigationMenus(menus []*rbac.SysMenu) []*rbac.SysMenu {
+	if menus == nil {
+		return nil
+	}
+	visible := make([]*rbac.SysMenu, 0, len(menus))
+	for _, menu := range menus {
+		if menu.Status != 1 || menu.Visible != 1 || menu.Type == 3 {
+			continue
+		}
+		clone := *menu
+		clone.Children = filterVisibleNavigationMenus(menu.Children)
+		visible = append(visible, &clone)
+	}
+	return visible
+}
+
+// Hide the retired route in navigation while retaining the stored role grants.
+func withoutRetiredMessageQueueMenus(menus []*rbac.SysMenu) []*rbac.SysMenu {
+	if menus == nil {
+		return nil
+	}
+	available := make([]*rbac.SysMenu, 0, len(menus))
+	for _, menu := range menus {
+		if menu.Code == "asset_message_queues" || strings.HasPrefix(menu.Code, "messagequeue:") ||
+			menu.Path == "/asset/message-queues" || strings.HasPrefix(menu.Path, "/asset/message-queues/") {
+			continue
+		}
+		menu.Children = withoutRetiredMessageQueueMenus(menu.Children)
+		available = append(available, menu)
+	}
+	return available
 }

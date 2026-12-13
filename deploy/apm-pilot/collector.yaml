@@ -1,0 +1,158 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  bearertokenauth:
+    filename: /run/apm/ingest.token
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        tls: &ingest_tls { cert_file: /run/apm/server.crt, key_file: /run/apm/server.key }
+        auth: &ingest_auth { authenticator: bearertokenauth }
+      http:
+        endpoint: 0.0.0.0:4318
+        tls: *ingest_tls
+        auth: *ingest_auth
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 240
+    spike_limit_mib: 48
+  # The token belongs exclusively to this one source and service. Reject
+  # conflicting claims before filling absent scope attributes on both paths.
+  filter/identity:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "${env:APM_SERVICE}"'
+        - 'resource.attributes["k8s.cluster.uid"] != nil and resource.attributes["k8s.cluster.uid"] != "${env:APM_CLUSTER_UID}"'
+        - 'resource.attributes["k8s.namespace.name"] != nil and resource.attributes["k8s.namespace.name"] != "${env:APM_NAMESPACE}"'
+  resource/bind:
+    attributes:
+      - { key: k8s.cluster.uid, value: "${env:APM_CLUSTER_UID}", action: upsert }
+      - { key: k8s.namespace.name, value: "${env:APM_NAMESPACE}", action: upsert }
+  filter/ingress:
+    error_mode: propagate
+    traces:
+      span:
+        - 'kind != SPAN_KIND_SERVER and kind != SPAN_KIND_CONSUMER'
+        - 'kind == SPAN_KIND_CONSUMER and parent_span_id == SpanID(0x0000000000000000) and (attributes["messaging.operation.type"] == "receive" or attributes["messaging.operation"] == "receive")'
+        # OTLP bits 8 and 9 describe whether parent remoteness is known
+        # and whether the parent is remote. Older SDKs can leave both unset.
+        - 'kind == SPAN_KIND_SERVER and parent_span_id != SpanID(0x0000000000000000) and flags >= 256 and flags < 512'
+  transform/dimensions:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["cluster_uid"], resource.attributes["k8s.cluster.uid"])
+          - set(attributes["namespace"], resource.attributes["k8s.namespace.name"])
+          - set(attributes["service"], resource.attributes["service.name"])
+          - set(attributes["service_group"], "")
+          - set(attributes["service_group"], resource.attributes["service.namespace"]) where IsString(resource.attributes["service.namespace"])
+          - delete_key(attributes, "service_instance")
+          - set(attributes["service_instance"], resource.attributes["service.instance.id"]) where IsString(resource.attributes["service.instance.id"])
+          - set(attributes["outcome"], "ok")
+          - set(attributes["outcome"], "error") where status.code == STATUS_CODE_ERROR
+          - set(attributes["outcome"], "error") where attributes["http.response.status_code"] != nil and Int(attributes["http.response.status_code"]) >= 400
+          - set(attributes["outcome"], "error") where attributes["http.status_code"] != nil and Int(attributes["http.status_code"]) >= 400
+          - set(attributes["endpoint"], "(other)")
+          - set(attributes["endpoint"], name) where kind == SPAN_KIND_CONSUMER and IsMatch(name, "^[a-zA-Z0-9_.:-]{1,128} (process|receive)$") and not IsMatch(name, "[0-9]{5}|[0-9a-fA-F]{12}")
+          - set(attributes["endpoint"], Concat([attributes["rpc.service"], attributes["rpc.method"]], "/")) where IsString(attributes["rpc.service"]) and IsString(attributes["rpc.method"])
+          - set(cache["method"], attributes["http.request.method"]) where IsString(attributes["http.request.method"])
+          - set(cache["method"], attributes["http.method"]) where cache["method"] == nil and IsString(attributes["http.method"])
+          - set(attributes["endpoint"], Concat([cache["method"], attributes["http.route"]], " ")) where cache["method"] != nil and IsString(attributes["http.route"]) and Len(attributes["http.route"]) <= 180 and not IsMatch(attributes["http.route"], "[?#]|/[0-9]{5,}|[0-9a-fA-F]{12}")
+  transform/metric_resource:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements:
+          - keep_keys(attributes, ["service.name", "service.namespace", "k8s.cluster.uid", "k8s.namespace.name"])
+  filter/has_instance:
+    error_mode: propagate
+    traces:
+      span:
+        - 'attributes["service_instance"] == nil or attributes["service_instance"] == ""'
+  attributes/service:
+    actions: [{key: scope, value: service, action: upsert}]
+  attributes/endpoint:
+    actions: [{key: scope, value: endpoint, action: upsert}]
+  attributes/instance:
+    actions: [{key: scope, value: instance, action: upsert}]
+
+connectors:
+  forward/metrics: {}
+  forward/scopes: {}
+  spanmetrics/service: &spanmetrics
+    namespace: opshub.apm
+    aggregation_temporality: AGGREGATION_TEMPORALITY_CUMULATIVE
+    histogram:
+      unit: ms
+      explicit:
+        buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 2500ms, 5s, 10s, 30s, 60s]
+    metrics_flush_interval: 5s
+    metrics_expiration: 25h
+    aggregation_cardinality_limit: 4096
+    exclude_dimensions: [service.name, span.name, span.kind, status.code]
+    dimensions:
+      - {name: scope}
+      - {name: cluster_uid}
+      - {name: namespace}
+      - {name: service}
+      - {name: service_group, default: ""}
+      - {name: outcome}
+  spanmetrics/endpoint:
+    <<: *spanmetrics
+    calls_dimensions: [{name: endpoint}]
+    histogram:
+      unit: ms
+      explicit: {buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 2500ms, 5s, 10s, 30s, 60s]}
+      dimensions: [{name: endpoint}]
+  spanmetrics/instance:
+    <<: *spanmetrics
+    calls_dimensions: [{name: service_instance}]
+    histogram:
+      unit: ms
+      explicit: {buckets: [500ms, 2s]}
+      dimensions: [{name: service_instance}]
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    metric_expiration: 25h
+  otlp/tempo:
+    endpoint: ${env:APM_TEMPO_INGEST}:${env:APM_TEMPO_PORT}
+    tls: {insecure: true}
+    sending_queue: {enabled: true, queue_size: 128, num_consumers: 2}
+    retry_on_failure: {enabled: true, initial_interval: 1s, max_interval: 5s, max_elapsed_time: 60s}
+    timeout: 5s
+
+service:
+  extensions: [bearertokenauth, health_check]
+  pipelines:
+    traces/ingest:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/identity, resource/bind]
+      exporters: [forward/metrics, otlp/tempo]
+    traces/normalize:
+      receivers: [forward/metrics]
+      processors: [filter/ingress, transform/dimensions, transform/metric_resource]
+      exporters: [forward/scopes]
+    traces/service:
+      receivers: [forward/scopes]
+      processors: [attributes/service]
+      exporters: [spanmetrics/service]
+    traces/endpoint:
+      receivers: [forward/scopes]
+      processors: [attributes/endpoint]
+      exporters: [spanmetrics/endpoint]
+    traces/instance:
+      receivers: [forward/scopes]
+      processors: [filter/has_instance, attributes/instance]
+      exporters: [spanmetrics/instance]
+    metrics:
+      receivers: [spanmetrics/service, spanmetrics/endpoint, spanmetrics/instance]
+      exporters: [prometheus]

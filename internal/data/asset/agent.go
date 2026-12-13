@@ -7,6 +7,7 @@ import (
 
 	"github.com/ydcloud-dy/opshub/internal/biz/asset"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type assetAgentRepo struct {
@@ -41,37 +42,126 @@ func (r *assetAgentRepo) GetByAgentID(ctx context.Context, agentID string) (*ass
 	return &item, nil
 }
 
-func (r *assetAgentRepo) List(ctx context.Context, page, pageSize int, keyword string, accessibleHostIDs []uint, status string) ([]*asset.AssetAgent, int64, error) {
+func (r *assetAgentRepo) List(ctx context.Context, filter asset.AgentListQuery) ([]*asset.AssetAgent, int64, error) {
 	var (
 		list  []*asset.AssetAgent
 		total int64
 	)
 
-	query := r.db.WithContext(ctx).Model(&asset.AssetAgent{})
-	if keyword != "" {
-		query = query.Joins("JOIN hosts ON hosts.id = asset_agents.host_id AND hosts.deleted_at IS NULL").
-			Where(
-				"hosts.name LIKE ? OR hosts.ip LIKE ? OR hosts.primary_private_ip LIKE ? OR hosts.primary_public_ip LIKE ? OR asset_agents.agent_id LIKE ?",
-				"%"+keyword+"%", "%"+keyword+"%", "%"+keyword+"%", "%"+keyword+"%", "%"+keyword+"%",
-			)
+	query := r.db.WithContext(ctx).Model(&asset.AssetAgent{}).
+		Joins("JOIN hosts ON hosts.id = asset_agents.host_id AND hosts.deleted_at IS NULL")
+	if filter.Keyword != "" {
+		keyword := "%" + filter.Keyword + "%"
+		query = query.Where(
+			"hosts.name LIKE ? OR hosts.ip LIKE ? OR hosts.primary_private_ip LIKE ? OR hosts.primary_public_ip LIKE ? OR asset_agents.agent_id LIKE ?",
+			keyword, keyword, keyword, keyword, keyword,
+		)
 	}
-	if accessibleHostIDs != nil {
-		if len(accessibleHostIDs) == 0 {
+	if filter.AccessibleHostIDs != nil {
+		if len(filter.AccessibleHostIDs) == 0 {
 			return []*asset.AssetAgent{}, 0, nil
 		}
-		query = query.Where("host_id IN ?", accessibleHostIDs)
+		query = query.Where("asset_agents.host_id IN ?", filter.AccessibleHostIDs)
 	}
-	if status != "" {
-		query = query.Where("status = ?", status)
+	if filter.Status != "" {
+		switch filter.Status {
+		case asset.AgentStatusRunning:
+			query = query.Where("asset_agents.status = ? AND asset_agents.last_heartbeat_at IS NOT NULL AND asset_agents.last_heartbeat_at >= ?", asset.AgentStatusRunning, filter.HeartbeatCutoff)
+		case asset.AgentStatusOffline:
+			query = query.Where("asset_agents.status = ? OR (asset_agents.status = ? AND (asset_agents.last_heartbeat_at IS NULL OR asset_agents.last_heartbeat_at < ?))", asset.AgentStatusOffline, asset.AgentStatusRunning, filter.HeartbeatCutoff)
+		default:
+			query = query.Where("asset_agents.status = ?", filter.Status)
+		}
+	}
+	if filter.VersionStatus != "" {
+		// Use the same version precedence and case-sensitive comparison as Agent governance.
+		const version = "CAST(COALESCE(NULLIF(TRIM(asset_agents.version), ''), TRIM(hosts.agent_version), '') AS BINARY)"
+		switch filter.VersionStatus {
+		case asset.AgentVersionStatusCurrent:
+			query = query.Where(version+" = ?", filter.CurrentVersion)
+		case asset.AgentVersionStatusOutdated:
+			query = query.Where(version+" <> '' AND "+version+" <> ?", filter.CurrentVersion)
+		case asset.AgentVersionStatusUnknown:
+			query = query.Where(version + " = ''")
+		}
+	}
+	if filter.HeartbeatStatus != "" {
+		switch filter.HeartbeatStatus {
+		case asset.AgentHeartbeatStatusFresh:
+			query = query.Where("asset_agents.last_heartbeat_at IS NOT NULL AND asset_agents.last_heartbeat_at >= ?", filter.HeartbeatCutoff)
+		case asset.AgentHeartbeatStatusStale:
+			query = query.Where("asset_agents.last_heartbeat_at IS NOT NULL AND asset_agents.last_heartbeat_at < ?", filter.HeartbeatCutoff)
+		case asset.AgentHeartbeatStatusMissing:
+			query = query.Where("asset_agents.last_heartbeat_at IS NULL")
+		}
 	}
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	if err := query.Order("id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&list).Error; err != nil {
+	page := filter.Page
+	if page < 1 {
+		page = 1
+	}
+	pageSize := filter.PageSize
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if err := query.Order("asset_agents.id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&list).Error; err != nil {
 		return nil, 0, err
 	}
 	return list, total, nil
+}
+
+func (r *assetAgentRepo) ListGovernance(ctx context.Context, accessibleHostIDs []uint) ([]*asset.AgentGovernanceRecord, error) {
+	list := make([]*asset.AgentGovernanceRecord, 0)
+	query := r.db.WithContext(ctx).
+		Table("hosts AS h").
+		Select(`h.id AS host_id,
+			h.name AS host_name,
+			h.status AS host_status,
+			h.os_type AS os_type,
+			h.ssh_user AS ssh_user,
+			h.credential_id AS credential_id,
+			h.management_mode AS management_mode,
+			h.management_credential_id AS management_credential_id,
+			h.winrm_credential_id AS winrm_credential_id,
+			h.agent_id AS host_agent_id,
+			h.agent_version AS host_agent_version,
+			COALESCE(a.id, 0) AS agent_record_id,
+			COALESCE(a.agent_id, '') AS agent_id,
+			COALESCE(a.version, '') AS agent_version,
+			COALESCE(a.status, '') AS agent_status,
+			a.last_heartbeat_at AS last_heartbeat_at`).
+		Joins("LEFT JOIN asset_agents AS a ON a.host_id = h.id AND a.deleted_at IS NULL").
+		Where("h.deleted_at IS NULL")
+
+	if accessibleHostIDs != nil {
+		if len(accessibleHostIDs) == 0 {
+			return list, nil
+		}
+		query = query.Where("h.id IN ?", accessibleHostIDs)
+	}
+
+	if err := query.Order("h.id ASC").Scan(&list).Error; err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (r *assetAgentRepo) ListUnconfirmedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]*asset.AssetAgent, error) {
+	var list []*asset.AssetAgent
+	query := r.db.WithContext(ctx).
+		Where("status IN ? AND deployed_at IS NOT NULL AND deployed_at < ?", []string{asset.AgentStatusRunning, asset.AgentStatusWaiting}, cutoff).
+		Where("last_heartbeat_at IS NULL AND last_report_at IS NULL").
+		Order("deployed_at ASC, id ASC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if err := query.Find(&list).Error; err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 func (r *assetAgentRepo) DeleteByHostID(ctx context.Context, hostID uint) error {
@@ -93,12 +183,20 @@ func (r *hostInventoryRepo) Upsert(ctx context.Context, inventory *asset.AssetHo
 		inventory.ID = existing.ID
 		inventory.CreatedAt = existing.CreatedAt
 		inventory.DeletedAt = existing.DeletedAt
-		return r.db.WithContext(ctx).Save(inventory).Error
+		return r.db.WithContext(ctx).Omit("ProcessSnapshotJSON").Save(inventory).Error
 	}
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return err
 	}
 	return r.db.WithContext(ctx).Create(inventory).Error
+}
+
+// Periodic Top-N inventory updates must not replace the on-demand full scan.
+func (r *hostInventoryRepo) SaveProcessSnapshot(ctx context.Context, hostID uint, raw string) error {
+	return r.db.WithContext(ctx).Select("HostID", "ProcessSnapshotJSON", "CreatedAt", "UpdatedAt").Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "host_id"}},
+		DoUpdates: clause.Assignments(map[string]any{"process_snapshot_json": raw, "updated_at": time.Now()}),
+	}).Create(&asset.AssetHostInventory{HostID: hostID, ProcessSnapshotJSON: raw}).Error
 }
 
 func (r *hostInventoryRepo) GetByHostID(ctx context.Context, hostID uint) (*asset.AssetHostInventory, error) {
@@ -215,4 +313,18 @@ func (r *assetAgentJobRepo) GetLatestByHostID(ctx context.Context, hostID uint) 
 		return nil, err
 	}
 	return &item, nil
+}
+
+func (r *assetAgentJobRepo) ListRunningOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]*asset.AssetAgentJob, error) {
+	var list []*asset.AssetAgentJob
+	query := r.db.WithContext(ctx).
+		Where("status = ? AND started_at IS NOT NULL AND started_at < ?", asset.AgentJobStatusRunning, cutoff).
+		Order("started_at ASC, id ASC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if err := query.Find(&list).Error; err != nil {
+		return nil, err
+	}
+	return list, nil
 }

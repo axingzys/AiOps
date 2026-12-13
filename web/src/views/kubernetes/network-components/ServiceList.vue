@@ -98,6 +98,7 @@
         <el-table-column label="操作" width="160" fixed="right" align="center">
           <template #default="{ row }">
             <div class="action-buttons">
+              <el-button link class="action-btn" @click="openTemporaryAccess(row)">访问</el-button>
               <el-tooltip content="编辑 YAML" placement="top">
                 <el-button link class="action-btn" @click="handleEditYAML(row)">
                   <el-icon :size="18"><Document /></el-icon>
@@ -190,10 +191,13 @@
       @terminal="handleTerminal"
       @logs="handleLogs"
     />
+    <ServiceAccessDialog v-model="accessVisible" :target="accessTarget" />
   </div>
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Connection, Document, Edit, Delete } from '@element-plus/icons-vue'
@@ -201,9 +205,12 @@ import { load, dump } from 'js-yaml'
 import { getServices, getServiceYAML, updateServiceYAML, createServiceYAML, deleteService, getNamespaces, type ServiceInfo } from '@/api/kubernetes'
 import ServiceEditDialog from './ServiceEditDialog.vue'
 import ServiceDetailDialog from './ServiceDetailDialog.vue'
+import ServiceAccessDialog from '../components/ServiceAccessDialog.vue'
+import type { ResourceRef } from '@/api/resourceExplorer'
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
   namespace?: string
 }>()
 
@@ -218,6 +225,7 @@ const filterType = ref('')
 const filterNamespace = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
+const pagePreferences = useKubernetesPreferences({ page: 'network-ServiceList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }), filterType, pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 }) }, active: () => props.preferenceActive !== false })
 const yamlDialogVisible = ref(false)
 const yamlContent = ref('')
 const selectedService = ref<ServiceInfo | null>(null)
@@ -225,6 +233,19 @@ const yamlTextarea = ref<HTMLTextAreaElement | null>(null)
 const originalJsonData = ref<any>(null) // 保存原始 JSON 数据
 const editDialogRef = ref<any>(null)
 const detailDialogRef = ref<any>(null)
+const accessVisible = ref(false), accessTarget = ref<ResourceRef | null>(null)
+async function openTemporaryAccess(service: ServiceInfo) {
+  const clusterId = props.clusterId
+  if (!clusterId) return
+  try {
+    const result = await getServiceYAML(clusterId, service.namespace, service.name)
+    if (props.clusterId !== clusterId) return
+    const metadata = result.items?.metadata
+    if (!metadata?.uid) throw new Error('Service 身份不可读取，请刷新后重试')
+    accessTarget.value = { clusterId, apiGroup: '', version: 'v1', resource: 'services', kind: 'Service', namespace: service.namespace, name: service.name, uid: metadata.uid, resourceVersion: metadata.resourceVersion }
+    accessVisible.value = true
+  } catch (error: any) { ElMessage.error(error.response?.data?.message || error.message || '读取 Service 失败') }
+}
 
 // YAML 创建相关
 const createYamlDialogVisible = ref(false)
@@ -263,19 +284,24 @@ const paginatedServices = computed(() => {
   return filteredServices.value.slice(start, end)
 })
 
+let preferenceRequest = 0
 const loadServices = async (showSuccess = false) => {
   if (!props.clusterId) return
+  const request = ++preferenceRequest, clusterId = props.clusterId, namespace = filterNamespace.value
   loading.value = true
   try {
-    const data = await getServices(props.clusterId, props.namespace || undefined)
+    const data = await getServices(clusterId, namespace || undefined)
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
     serviceList.value = data || []
     if (showSuccess) {
       ElMessage.success('刷新成功')
     }
   } catch (error) {
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
+    serviceList.value = []
     ElMessage.error('获取服务列表失败')
   } finally {
-    loading.value = false
+    if (request === preferenceRequest) loading.value = false
   }
 }
 
@@ -284,6 +310,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -335,7 +362,11 @@ const handleEditSuccess = () => {
 }
 
 const handleEditYAML = async (service: ServiceInfo) => {
-  if (!props.clusterId) return
+  if (props.clusterId) {
+    emit('yaml', service)
+    return
+  }
+
   selectedService.value = service
   try {
     const response = await getServiceYAML(props.clusterId, service.namespace, service.name)
@@ -488,6 +519,8 @@ watch(() => props.clusterId, () => {
   loadServices()
   loadNamespaces()
 })
+
+watch(filterNamespace, () => { if (props.preferenceActive !== false) void loadServices() })
 
 watch(() => props.namespace, () => {
   filterNamespace.value = props.namespace || ''

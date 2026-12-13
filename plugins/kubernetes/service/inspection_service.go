@@ -54,12 +54,14 @@ func NewInspectionService(db *gorm.DB, clusterService *ClusterService) *Inspecti
 func (s *InspectionService) StartInspection(ctx context.Context, req *model.StartInspectionRequest) (*model.ClusterInspection, error) {
 	startTime := time.Now()
 
-	// 获取第一个集群信息（目前单集群巡检）
-	if len(req.ClusterIDs) == 0 {
-		return nil, fmt.Errorf("未选择集群")
+	// Batch execution is not implemented; never silently discard extra IDs.
+	if req == nil || len(req.ClusterIDs) != 1 || req.ClusterIDs[0] == 0 {
+		return nil, ErrInspectionSingleCluster
 	}
-
 	clusterID := req.ClusterIDs[0]
+	if err := NewClusterAccessService(s.db).Check(ctx, clusterID, uint(req.UserID), ClusterGovernanceRead); err != nil {
+		return nil, err
+	}
 	cluster, err := s.clusterService.GetCluster(ctx, uint(clusterID))
 	if err != nil {
 		return nil, fmt.Errorf("获取集群信息失败: %w", err)
@@ -73,7 +75,7 @@ func (s *InspectionService) StartInspection(ctx context.Context, req *model.Star
 		UserID:      req.UserID,
 		StartTime:   startTime,
 	}
-	if err := s.db.Create(inspection).Error; err != nil {
+	if err := s.db.WithContext(ctx).Create(inspection).Error; err != nil {
 		return nil, fmt.Errorf("创建巡检记录失败: %w", err)
 	}
 
@@ -84,14 +86,15 @@ func (s *InspectionService) StartInspection(ctx context.Context, req *model.Star
 }
 
 // runInspection 执行巡检
-func (s *InspectionService) runInspection(ctx context.Context, inspection *model.ClusterInspection, options model.InspectionOptions) {
+func (s *InspectionService) runInspection(ctx context.Context, inspection *model.ClusterInspection, options model.InspectionOptions) error {
 	startTime := time.Now()
 
-	// 获取clientset
-	clientset, err := s.clusterService.GetCachedClientset(ctx, uint(inspection.ClusterID))
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	clientset, err := s.inspectionClient(ctx, inspection)
 	if err != nil {
 		s.updateInspectionFailed(inspection, err)
-		return
+		return err
 	}
 
 	result := &model.InspectionResult{
@@ -239,13 +242,21 @@ func (s *InspectionService) runInspection(ctx context.Context, inspection *model
 	}
 
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		s.updateInspectionFailed(inspection, err)
+		return err
+	}
 
 	// 汇总结果
 	result.Summary = s.summarizeResults(result)
 	result.Score = s.calculateScore(result)
 
-	// 保存结果
-	s.saveInspectionResult(inspection, result, startTime)
+	// Revalidate before publishing a report when grants changed during the scan.
+	if err := NewClusterAccessService(s.db).Check(ctx, inspection.ClusterID, uint(inspection.UserID), ClusterGovernanceRead); err != nil {
+		s.updateInspectionFailed(inspection, err)
+		return err
+	}
+	return s.saveInspectionResult(inspection, result, startTime)
 }
 
 // checkClusterInfo 检查集群信息
@@ -1377,7 +1388,7 @@ func (s *InspectionService) calculateScore(result *model.InspectionResult) int {
 }
 
 // saveInspectionResult 保存巡检结果
-func (s *InspectionService) saveInspectionResult(inspection *model.ClusterInspection, result *model.InspectionResult, startTime time.Time) {
+func (s *InspectionService) saveInspectionResult(inspection *model.ClusterInspection, result *model.InspectionResult, startTime time.Time) error {
 	endTime := time.Now()
 	duration := int(endTime.Sub(startTime).Seconds())
 
@@ -1393,7 +1404,7 @@ func (s *InspectionService) saveInspectionResult(inspection *model.ClusterInspec
 	inspection.ReportData = string(reportData)
 	inspection.EndTime = &endTime
 
-	s.db.Save(inspection)
+	return s.db.Save(inspection).Error
 }
 
 // updateInspectionFailed 更新巡检失败状态
@@ -1401,14 +1412,18 @@ func (s *InspectionService) updateInspectionFailed(inspection *model.ClusterInsp
 	endTime := time.Now()
 	inspection.Status = model.InspectionStatusFailed
 	inspection.EndTime = &endTime
-	inspection.ReportData = fmt.Sprintf(`{"error": "%s"}`, err.Error())
+	payload, _ := json.Marshal(map[string]string{"error": err.Error()})
+	inspection.ReportData = string(payload)
 	s.db.Save(inspection)
 }
 
 // GetInspectionProgress 获取巡检进度
-func (s *InspectionService) GetInspectionProgress(ctx context.Context, inspectionID uint64) (*model.InspectionProgress, error) {
+func (s *InspectionService) GetInspectionProgress(ctx context.Context, inspectionID uint64, userID uint) (*model.InspectionProgress, error) {
+	if err := s.authorizeInspection(ctx, inspectionID, userID, ClusterGovernanceRead); err != nil {
+		return nil, err
+	}
 	var inspection model.ClusterInspection
-	if err := s.db.First(&inspection, inspectionID).Error; err != nil {
+	if err := s.db.WithContext(ctx).First(&inspection, inspectionID).Error; err != nil {
 		return nil, err
 	}
 
@@ -1433,9 +1448,12 @@ func (s *InspectionService) GetInspectionProgress(ctx context.Context, inspectio
 }
 
 // GetInspectionResult 获取巡检结果
-func (s *InspectionService) GetInspectionResult(ctx context.Context, inspectionID uint64) (*model.ClusterInspection, *model.InspectionResult, error) {
+func (s *InspectionService) GetInspectionResult(ctx context.Context, inspectionID uint64, userID uint) (*model.ClusterInspection, *model.InspectionResult, error) {
+	if err := s.authorizeInspection(ctx, inspectionID, userID, ClusterGovernanceRead); err != nil {
+		return nil, nil, err
+	}
 	var inspection model.ClusterInspection
-	if err := s.db.First(&inspection, inspectionID).Error; err != nil {
+	if err := s.db.WithContext(ctx).First(&inspection, inspectionID).Error; err != nil {
 		return nil, nil, err
 	}
 
@@ -1450,13 +1468,28 @@ func (s *InspectionService) GetInspectionResult(ctx context.Context, inspectionI
 }
 
 // GetInspectionHistory 获取巡检历史
-func (s *InspectionService) GetInspectionHistory(ctx context.Context, clusterID uint64, page, pageSize int) ([]model.InspectionHistoryItem, int64, error) {
-	var total int64
-	query := s.db.Model(&model.ClusterInspection{})
+func (s *InspectionService) GetInspectionHistory(ctx context.Context, clusterID uint64, page, pageSize int, userID uint) ([]model.InspectionHistoryItem, int64, error) {
+	access := NewClusterAccessService(s.db)
+	query := s.db.WithContext(ctx).Model(&model.ClusterInspection{})
 	if clusterID > 0 {
+		if err := access.Check(ctx, clusterID, userID, ClusterGovernanceRead); err != nil {
+			return nil, 0, err
+		}
 		query = query.Where("cluster_id = ?", clusterID)
+	} else {
+		ids, err := access.AllowedClusterIDs(ctx, userID, ClusterGovernanceRead)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(ids) == 0 {
+			return []model.InspectionHistoryItem{}, 0, nil
+		}
+		query = query.Where("cluster_id IN ?", ids)
 	}
-	query.Count(&total)
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 
 	var inspections []model.ClusterInspection
 	offset := (page - 1) * pageSize
@@ -1485,8 +1518,11 @@ func (s *InspectionService) GetInspectionHistory(ctx context.Context, clusterID 
 }
 
 // DeleteInspection 删除巡检记录
-func (s *InspectionService) DeleteInspection(ctx context.Context, inspectionID uint64) error {
-	return s.db.Delete(&model.ClusterInspection{}, inspectionID).Error
+func (s *InspectionService) DeleteInspection(ctx context.Context, inspectionID uint64, userID uint) error {
+	if err := s.authorizeInspection(ctx, inspectionID, userID, ClusterGovernanceManage); err != nil {
+		return err
+	}
+	return s.db.WithContext(ctx).Delete(&model.ClusterInspection{}, inspectionID).Error
 }
 
 // 辅助函数

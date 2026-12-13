@@ -1,0 +1,14 @@
+{
+  "scenario": "nginx_5xx_spike",
+  "sourceType": "nginx_log_query",
+  "sourceId": "nginx-prod-api",
+  "context": {
+    "sourceName": "prod-api-ingress",
+    "status5xx": 128,
+    "topUris": ["/api/orders", "/api/payments"]
+  },
+  "sanitizedLog": "2026-06-18T10:05:00Z GET /api/orders 502 upstream connect failed request_time=0.42",
+  "metadata": {
+    "window": "10m"
+  }
+}

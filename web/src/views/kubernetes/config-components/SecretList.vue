@@ -193,6 +193,7 @@
                     </el-button>
                   </div>
                 </div>
+                <el-alert v-if="isEditMode" title="现有数据和注解已隐藏。保留 &lt;redacted&gt; 可保留原值，填写新值可替换；删除数据行将删除对应键。" type="info" :closable="false" />
                 <el-table :data="formData.data" border class="form-table">
                   <el-table-column label="Key" width="200">
                     <template #default="{ row }">
@@ -297,11 +298,14 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Lock, Document, Delete, Plus, Upload, Edit } from '@element-plus/icons-vue'
 import { getNamespaces } from '@/api/kubernetes'
 import axios from 'axios'
+import { secretFormData } from './secretForm'
 import * as yaml from 'js-yaml'
 
 interface SecretInfo {
@@ -319,6 +323,7 @@ interface KeyValueRow {
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
 }>()
 
 const emit = defineEmits(['edit', 'yaml', 'refresh', 'count-update'])
@@ -335,6 +340,7 @@ const filterNamespace = ref('')
 // 分页
 const currentPage = ref(1)
 const pageSize = ref(10)
+const pagePreferences = useKubernetesPreferences({ page: 'config-SecretList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }), filterType, pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 }) }, active: () => props.preferenceActive !== false })
 
 // YAML 编辑
 const yamlDialogVisible = ref(false)
@@ -364,6 +370,8 @@ const formDialogTitle = computed(() => {
 // 表单创建
 const formDialogVisible = ref(false)
 const activeTab = ref('data')
+const originalSecretKeys = ref<string[]>([])
+const secretIdentity = ref({ uid: '', resourceVersion: '' })
 const formData = ref({
   name: '',
   namespace: '',
@@ -425,6 +433,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -474,6 +483,8 @@ data:
 
 // 表单创建
 const handleCreateForm = () => {
+  originalSecretKeys.value = []
+  secretIdentity.value = { uid: '', resourceVersion: '' }
   isEditMode.value = false
   formData.value = {
     name: '',
@@ -513,6 +524,8 @@ const handleEditForm = async (row: SecretInfo) => {
       return
     }
 
+    originalSecretKeys.value = Object.keys(secret.data || {})
+    secretIdentity.value = { uid: secret.metadata.uid, resourceVersion: secret.metadata.resourceVersion }
     // 填充表单数据
     formData.value = {
       name: secret.metadata?.name || '',
@@ -533,6 +546,11 @@ const handleEditForm = async (row: SecretInfo) => {
 
 // 编辑 YAML
 const handleEditYAML = async (row: SecretInfo) => {
+  if (props.clusterId) {
+    emit('yaml', row)
+    return
+  }
+
   selectedSecret.value = row
   isCreateMode.value = false
 
@@ -648,22 +666,8 @@ const handleSaveForm = async () => {
       data: {}
     }
 
-    // 添加数据 (Secret 的 data 需要是 Base64 编码)
-    formData.value.data.forEach(row => {
-      if (row.key && row.value) {
-        // 如果值不是 Base64 编码，则编码它
-        try {
-          // 检查是否已经是 Base64
-          if (!isBase64(row.value)) {
-            secretObj.data[row.key] = btoa(row.value)
-          } else {
-            secretObj.data[row.key] = row.value
-          }
-        } catch (e) {
-          secretObj.data[row.key] = btoa(row.value)
-        }
-      }
-    })
+    secretObj.data = secretFormData(formData.value.data, isEditMode.value ? originalSecretKeys.value : [])
+    if (isEditMode.value) Object.assign(secretObj.metadata, secretIdentity.value)
 
     // 添加标签
     if (formData.value.labels.length > 0) {
@@ -748,15 +752,6 @@ const handleDelete = async (row: SecretInfo) => {
     if (error !== 'cancel') {
       ElMessage.error(`删除失败: ${error.response?.data?.message || error.message}`)
     }
-  }
-}
-
-// 检查是否是 Base64
-const isBase64 = (str: string): boolean => {
-  try {
-    return btoa(atob(str)) === str
-  } catch (err) {
-    return false
   }
 }
 

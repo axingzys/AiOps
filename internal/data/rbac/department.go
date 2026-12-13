@@ -77,7 +77,7 @@ func (r *departmentRepo) GetTree(ctx context.Context) ([]*rbac.SysDepartment, er
 		Count        int64
 	}
 
-	err = r.db.WithContext(ctx).Table("sys_user").
+	err = r.db.WithContext(ctx).Model(&rbac.SysUser{}).
 		Select("department_id, COUNT(*) as count").
 		Where("department_id > 0").
 		Group("department_id").
@@ -98,17 +98,19 @@ func (r *departmentRepo) buildTreeWithUserCount(departments []*rbac.SysDepartmen
 	var tree []*rbac.SysDepartment
 	for _, dept := range departments {
 		if dept.ParentID == parentID {
+			directCount := userCounts[dept.ID]
+			dept.DirectUserCount = directCount
 			children := r.buildTreeWithUserCount(departments, dept.ID, userCounts)
 			if len(children) > 0 {
 				dept.Children = children
 				// 累加子部门的用户数量
-				totalUserCount := userCounts[dept.ID]
+				totalUserCount := directCount
 				for _, child := range children {
 					totalUserCount += child.UserCount
 				}
 				dept.UserCount = totalUserCount
 			} else {
-				dept.UserCount = userCounts[dept.ID]
+				dept.UserCount = directCount
 			}
 			tree = append(tree, dept)
 		}

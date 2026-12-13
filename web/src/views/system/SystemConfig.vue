@@ -12,7 +12,7 @@
         </div>
       </div>
       <div class="header-actions">
-        <el-button class="black-button" @click="handleSave" :loading="saving">
+        <el-button v-if="canSaveConfig" class="black-button" @click="handleSave" :loading="saving">
           <el-icon style="margin-right: 6px;"><Check /></el-icon>
           保存配置
         </el-button>
@@ -97,7 +97,7 @@
             <el-icon class="section-icon"><Lock /></el-icon>
             <span>安全配置</span>
           </div>
-          <el-form :model="config" label-width="140px" class="config-form">
+          <el-form :model="config" :disabled="!canWriteProtectedSettings" label-width="140px" class="config-form">
             <el-form-item label="密码最小长度">
               <el-input-number v-model="config.passwordMinLength" :min="6" :max="20" />
               <span class="form-tip">建议设置 8 位以上</span>
@@ -198,7 +198,7 @@
             <el-icon class="section-icon"><DataLine /></el-icon>
             <span>数据库配置</span>
           </div>
-          <el-form :model="databaseConfig" label-width="180px" class="config-form">
+          <el-form :model="databaseConfig" :disabled="!canWriteProtectedSettings" label-width="180px" class="config-form">
             <el-form-item label="写操作总开关">
               <el-switch
                 v-model="databaseConfig.writeEnabled"
@@ -264,23 +264,15 @@
               <span class="form-tip">开启后写操作必须填写原因，并随审计一起留痕。</span>
             </el-form-item>
             <el-form-item label="实例对象权限模式">
-              <el-select v-model="databaseConfig.instancePermissionMode" style="width: 260px;">
-                <el-option label="兼容模式" value="compat" />
-                <el-option label="白名单模式" value="whitelist" />
-              </el-select>
-              <span class="form-tip">白名单模式下，非 admin 用户默认不能访问未授权的数据库实例。</span>
+              <DatabasePermissionPolicy v-model="databaseConfig.instancePermissionMode" />
             </el-form-item>
             <el-form-item label="最大影响行数阈值">
               <el-input-number v-model="databaseConfig.maxAffectedRows" :min="1" :max="1000000" :step="100" />
               <span class="form-tip">执行结果超过阈值时会在结果页和审计中高亮提示。</span>
             </el-form-item>
-            <el-form-item label="默认备份保留天数">
-              <el-input-number v-model="databaseConfig.defaultBackupRetentionDays" :min="1" :max="3650" />
-              <span class="form-tip">后续备份任务默认继承该保留天数。</span>
-            </el-form-item>
-            <el-form-item label="本地备份目录">
-              <el-input v-model="databaseConfig.backupStoragePath" placeholder="/data/opshub/database-backups" />
-              <span class="form-tip">建议使用独立磁盘路径，并预留可观测的磁盘容量。</span>
+            <el-form-item label="数据库历史留存">
+              <el-button link type="primary" @click="activeNav = 4">前往数据保留配置</el-button>
+              <span class="form-tip">容量与复制历史统一在数据保留中管理；原复制清理调度已停用。</span>
             </el-form-item>
             <el-form-item>
               <el-alert
@@ -293,13 +285,14 @@
           </el-form>
         </div>
 
-        <!-- 日志策略 -->
+        <!-- 数据保留 -->
         <div v-show="activeNav === 4" class="config-section">
           <div class="section-header">
             <el-icon class="section-icon"><Document /></el-icon>
-            <span>日志策略</span>
+            <span>数据保留</span>
           </div>
-          <el-form :model="auditLogConfig" label-width="180px" class="config-form">
+          <h3 class="retention-subtitle">操作审计</h3>
+          <el-form :model="auditLogConfig" :disabled="!canWriteProtectedSettings" label-width="180px" class="config-form">
             <el-form-item label="操作日志记录">
               <el-switch
                 v-model="auditLogConfig.enabled"
@@ -314,12 +307,13 @@
                 active-text="开启"
                 inactive-text="关闭"
               />
-              <span class="form-tip">开启后后台定期清理超过保留期的操作日志。</span>
+              <span class="form-tip">仅设置清理计划；删除执行当前暂停，请先查看清理预览。</span>
             </el-form-item>
-            <el-form-item label="操作日志保留天数">
+            <el-form-item label="普通审计保留天数">
               <el-input-number v-model="auditLogConfig.retentionDays" :min="1" :max="3650" />
-              <span class="form-tip">默认保留 30 天。</span>
             </el-form-item>
+            <el-form-item label="关键审计保留天数"><el-input-number v-model="auditLogConfig.criticalRetentionDays" :min="auditLogConfig.retentionDays" :max="3650" /></el-form-item>
+            <el-form-item label="历史机器日志保留天数"><el-input-number v-model="auditLogConfig.transportRetentionDays" :min="1" :max="3650" /><span class="form-tip">仅匹配成功的自动传输和状态轮询，失败请求按关键审计保留。</span></el-form-item>
             <el-form-item label="排除路径前缀">
               <el-input
                 v-model="auditExcludedPrefixesText"
@@ -327,17 +321,10 @@
                 :rows="8"
                 placeholder="/metrics"
               />
-              <span class="form-tip">每行一个路径前缀，命中后不写入操作日志。</span>
-            </el-form-item>
-            <el-form-item>
-              <el-alert
-                title="建议排除 Prometheus、Agent 心跳、Runner checkpoint 等高频机器接口，避免操作日志表快速膨胀。"
-                type="info"
-                :closable="false"
-                show-icon
-              />
+              <span class="form-tip">每行一个路径前缀</span>
             </el-form-item>
           </el-form>
+          <DataRetentionPanel v-if="activeNav === 4" />
         </div>
 
         <!-- LDAP 配置 -->
@@ -347,7 +334,7 @@
             <span>LDAP 配置</span>
           </div>
 
-          <el-form :model="ldapConfig" label-width="160px" class="config-form">
+          <el-form :model="ldapConfig" :disabled="!canWriteProtectedSettings" label-width="160px" class="config-form">
             <!-- 启用开关 -->
             <el-form-item label="启用 LDAP 认证">
               <el-switch
@@ -457,6 +444,22 @@
             </el-form-item>
           </el-form>
         </div>
+
+        <!-- 智能运维配置 -->
+        <div v-if="activeNav === 6" class="config-section">
+          <div class="section-header">
+            <el-icon class="section-icon"><MagicStick /></el-icon>
+            <span>智能运维配置</span>
+          </div>
+          <el-alert
+            v-if="!canWriteProtectedSettings"
+            title="智能运维模型引擎配置仅平台管理员可查看与编辑"
+            type="warning"
+            :closable="false"
+            show-icon
+          />
+          <AIOpsSettings v-else ref="aiopsSettingsRef" />
+        </div>
       </div>
     </div>
   </div>
@@ -468,13 +471,14 @@ import { ElMessage } from 'element-plus'
 import {
   Setting, Check, HomeFilled, Lock,
   Edit, Plus, Delete, Connection, Monitor,
-  CircleCheckFilled, CircleCloseFilled, Key, DataLine, Document
+  CircleCheckFilled, CircleCloseFilled, Key, DataLine, Document, MagicStick
 } from '@element-plus/icons-vue'
 import request from '@/utils/request'
 import {
   getAllConfig,
   getAuditLogConfig,
   getDatabaseConfig,
+  normalizeDatabasePermissionMode,
   getMonitoringConfig,
   saveAuditLogConfig,
   saveBasicConfig,
@@ -491,19 +495,28 @@ import {
   type MonitoringConfig
 } from '@/api/system'
 import { useSystemStore } from '@/stores/system'
+import { usePermissionStore } from '@/stores/permission'
+import DataRetentionPanel from './DataRetentionPanel.vue'
+import DatabasePermissionPolicy from './DatabasePermissionPolicy.vue'
+import AIOpsSettings from './AIOpsSettings.vue'
 
 const systemStore = useSystemStore()
+const permissionStore = usePermissionStore()
 const saving = ref(false)
 const activeNav = ref(0)
+const canWriteProtectedSettings = computed(() => permissionStore.has('platform:administer'))
+const canSaveConfig = computed(() => activeNav.value === 0 || activeNav.value === 2 || canWriteProtectedSettings.value)
 
 const navItems = [
   { label: '基础配置', icon: 'HomeFilled' },
   { label: '安全配置', icon: 'Lock' },
   { label: '监控配置', icon: 'Monitor' },
   { label: '数据库配置', icon: 'DataLine' },
-  { label: '日志策略', icon: 'Document' },
-  { label: 'LDAP 配置', icon: 'Connection' }
+  { label: '数据保留', icon: 'Document' },
+  { label: 'LDAP 配置', icon: 'Connection' },
+  { label: '智能运维配置', icon: 'MagicStick' }
 ]
+const aiopsSettingsRef = ref<InstanceType<typeof AIOpsSettings> | null>(null)
 
 const config = reactive({
   // 基础配置
@@ -526,14 +539,14 @@ const config = reactive({
 })
 
 const monitoringConfig = reactive<MonitoringConfig>({
-  prometheusRetentionDays: 15,
+  prometheusRetentionDays: 30,
   prometheusBaseUrl: '',
   currentPrometheusRetention: ''
 })
 
 const auditLogConfig = reactive<AuditLogConfig>({
   enabled: true,
-  retentionDays: 30,
+  retentionDays: 30, criticalRetentionDays: 90, transportRetentionDays: 7,
   autoCleanupEnabled: true,
   excludedPathPrefixes: [
     '/metrics',
@@ -570,7 +583,11 @@ const databaseConfig = reactive<DatabaseConfig>({
   maxAffectedRows: 1000,
   defaultBackupRetentionDays: 7,
   backupStoragePath: '',
-  instancePermissionMode: 'compat'
+  instancePermissionMode: 'auto_compat',
+  replicationCheckCleanupEnabled: false,
+  replicationCheckRoutineRetentionDays: 3,
+  replicationCheckCleanupBatchSize: 500,
+  replicationCheckCleanupMaxBatches: 20
 })
 
 // LDAP 配置
@@ -667,7 +684,7 @@ const loadMonitoringConfig = async () => {
   try {
     const res: any = await getMonitoringConfig()
     if (res) {
-      monitoringConfig.prometheusRetentionDays = res.prometheusRetentionDays || 15
+      monitoringConfig.prometheusRetentionDays = res.prometheusRetentionDays || 30
       monitoringConfig.prometheusBaseUrl = res.prometheusBaseUrl || ''
       monitoringConfig.currentPrometheusRetention = res.currentPrometheusRetention || ''
     }
@@ -681,6 +698,8 @@ const loadAuditLogConfig = async () => {
     const res: any = await getAuditLogConfig()
     if (res) {
       auditLogConfig.enabled = res.enabled !== false
+      auditLogConfig.criticalRetentionDays = res.criticalRetentionDays || 90
+      auditLogConfig.transportRetentionDays = res.transportRetentionDays || 7
       auditLogConfig.retentionDays = res.retentionDays || 30
       auditLogConfig.autoCleanupEnabled = res.autoCleanupEnabled !== false
       auditLogConfig.excludedPathPrefixes = Array.isArray(res.excludedPathPrefixes) ? res.excludedPathPrefixes : []
@@ -705,7 +724,11 @@ const loadDatabaseConfig = async () => {
       databaseConfig.maxAffectedRows = res.maxAffectedRows || 1000
       databaseConfig.defaultBackupRetentionDays = res.defaultBackupRetentionDays || 7
       databaseConfig.backupStoragePath = res.backupStoragePath || ''
-      databaseConfig.instancePermissionMode = res.instancePermissionMode === 'whitelist' ? 'whitelist' : 'compat'
+      databaseConfig.instancePermissionMode = normalizeDatabasePermissionMode(res.instancePermissionMode)
+      databaseConfig.replicationCheckCleanupEnabled = res.replicationCheckCleanupEnabled === true
+      databaseConfig.replicationCheckRoutineRetentionDays = res.replicationCheckRoutineRetentionDays || 3
+      databaseConfig.replicationCheckCleanupBatchSize = res.replicationCheckCleanupBatchSize || 500
+      databaseConfig.replicationCheckCleanupMaxBatches = res.replicationCheckCleanupMaxBatches || 20
     }
   } catch (error) {
     console.error('加载数据库配置失败', error)
@@ -763,10 +786,12 @@ const loadConfig = async () => {
         config.mfaSkipDuration = res.security.mfaSkipDuration || 2592000
       }
       if (res.monitoring) {
-        monitoringConfig.prometheusRetentionDays = res.monitoring.prometheusRetentionDays || 15
+        monitoringConfig.prometheusRetentionDays = res.monitoring.prometheusRetentionDays || 30
       }
       if (res.auditLog) {
         auditLogConfig.enabled = res.auditLog.enabled !== false
+        auditLogConfig.criticalRetentionDays = res.auditLog.criticalRetentionDays || 90
+        auditLogConfig.transportRetentionDays = res.auditLog.transportRetentionDays || 7
         auditLogConfig.retentionDays = res.auditLog.retentionDays || 30
         auditLogConfig.autoCleanupEnabled = res.auditLog.autoCleanupEnabled !== false
         auditLogConfig.excludedPathPrefixes = Array.isArray(res.auditLog.excludedPathPrefixes) ? res.auditLog.excludedPathPrefixes : []
@@ -783,7 +808,11 @@ const loadConfig = async () => {
         databaseConfig.maxAffectedRows = res.database.maxAffectedRows || 1000
         databaseConfig.defaultBackupRetentionDays = res.database.defaultBackupRetentionDays || 7
         databaseConfig.backupStoragePath = res.database.backupStoragePath || ''
-        databaseConfig.instancePermissionMode = res.database.instancePermissionMode === 'whitelist' ? 'whitelist' : 'compat'
+        databaseConfig.instancePermissionMode = normalizeDatabasePermissionMode(res.database.instancePermissionMode)
+        databaseConfig.replicationCheckCleanupEnabled = res.database.replicationCheckCleanupEnabled === true
+        databaseConfig.replicationCheckRoutineRetentionDays = res.database.replicationCheckRoutineRetentionDays || 3
+        databaseConfig.replicationCheckCleanupBatchSize = res.database.replicationCheckCleanupBatchSize || 500
+        databaseConfig.replicationCheckCleanupMaxBatches = res.database.replicationCheckCleanupMaxBatches || 20
       }
     }
   } catch (error) {
@@ -792,6 +821,7 @@ const loadConfig = async () => {
 }
 
 const handleSave = async () => {
+  if (!canSaveConfig.value) return
   saving.value = true
   try {
     if (activeNav.value === 0) {
@@ -835,6 +865,10 @@ const handleSave = async () => {
     } else if (activeNav.value === 5) {
       // 保存LDAP配置
       await saveLDAPConfig({ ...ldapConfig })
+    } else if (activeNav.value === 6) {
+      if (aiopsSettingsRef.value) {
+        await aiopsSettingsRef.value.save()
+      }
     }
 
     ElMessage.success('配置保存成功')
@@ -1026,6 +1060,12 @@ onMounted(() => {
 
 .config-section {
   padding: 24px;
+}
+
+.retention-subtitle {
+  margin: 0 0 20px;
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .section-header {

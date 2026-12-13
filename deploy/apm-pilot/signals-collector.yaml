@@ -1,0 +1,167 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  bearertokenauth:
+    filename: /run/apm/ingest.token
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        tls: {cert_file: /run/apm/server.crt, key_file: /run/apm/server.key}
+        auth: {authenticator: bearertokenauth}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 480
+    spike_limit_mib: 96
+  filter/identity:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["k8s.namespace.name"] != "${env:APM_NAMESPACE}"'
+        - 'resource.attributes["k8s.cluster.uid"] != nil and resource.attributes["k8s.cluster.uid"] != "${env:APM_CLUSTER_UID}"'
+        - 'not IsString(resource.attributes["service.name"]) or resource.attributes["service.name"] == ""'
+  resource/cluster:
+    attributes:
+      - {key: k8s.cluster.uid, action: upsert, value: "${env:APM_CLUSTER_UID}"}
+  filter/browser:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["opshub.apm.signal"] != "browser"'
+        - 'resource.attributes["ids.telemetry.role"] != "browser"'
+        - 'kind != SPAN_KIND_CLIENT'
+        - 'instrumentation_scope.name != "@opentelemetry/instrumentation-fetch" and instrumentation_scope.name != "@opentelemetry/instrumentation-xml-http-request"'
+        - 'not IsString(attributes["http.request.method"]) and not IsString(attributes["http.method"])'
+  filter/graph:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["opshub.apm.signal"] != "graph"'
+        - 'kind != SPAN_KIND_CLIENT and kind != SPAN_KIND_SERVER and kind != SPAN_KIND_PRODUCER and kind != SPAN_KIND_CONSUMER'
+  transform/graph_peers:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        conditions:
+          - '(kind == SPAN_KIND_CLIENT or kind == SPAN_KIND_PRODUCER) and resource.attributes["ids.telemetry.role"] != "browser"'
+        statements:
+          - set(attributes["opshub.peer.host"], "")
+          - set(attributes["opshub.peer.host"], attributes["net.peer.name"]) where IsString(attributes["net.peer.name"]) and attributes["net.peer.name"] != ""
+          - set(attributes["opshub.peer.host"], attributes["network.peer.address"]) where attributes["opshub.peer.host"] == "" and IsString(attributes["network.peer.address"]) and attributes["network.peer.address"] != ""
+          - set(attributes["opshub.peer.host"], attributes["server.address"]) where IsString(attributes["server.address"]) and attributes["server.address"] != ""
+          - set(attributes["opshub.peer.port"], "")
+          - set(attributes["opshub.peer.port"], Concat([attributes["net.peer.port"]], "")) where attributes["net.peer.port"] != nil
+          - set(attributes["opshub.peer.port"], Concat([attributes["network.peer.port"]], "")) where attributes["opshub.peer.port"] == "" and attributes["network.peer.port"] != nil
+          - set(attributes["opshub.peer.port"], Concat([attributes["server.port"]], "")) where attributes["server.port"] != nil
+          - set(attributes["opshub.peer.conn"], "")
+          - set(attributes["opshub.peer.conn"], attributes["db.connection_string"]) where IsString(attributes["db.connection_string"]) and attributes["db.connection_string"] != ""
+          - set(attributes["opshub.peer.conn"], attributes["url.full"]) where attributes["opshub.peer.conn"] == "" and IsString(attributes["url.full"]) and attributes["url.full"] != ""
+          - set(attributes["opshub.peer.conn"], attributes["http.url"]) where attributes["opshub.peer.conn"] == "" and IsString(attributes["http.url"]) and attributes["http.url"] != ""
+          - set(attributes["opshub.peer.host"], attributes["opshub.peer.conn"]) where attributes["opshub.peer.host"] == "" and IsMatch(attributes["opshub.peer.conn"], "^[a-zA-Z0-9+.-]+://[^/:?#]+")
+          - replace_pattern(attributes["opshub.peer.host"], "^[a-zA-Z0-9+.-]+://([^/:?#]+).*$", "$$1") where IsMatch(attributes["opshub.peer.host"], "^[a-zA-Z0-9+.-]+://")
+          - set(attributes["opshub.peer.port"], attributes["opshub.peer.conn"]) where attributes["opshub.peer.port"] == "" and IsMatch(attributes["opshub.peer.conn"], "^[a-zA-Z0-9+.-]+://[^/:?#]+:[0-9]+")
+          - replace_pattern(attributes["opshub.peer.port"], "^[a-zA-Z0-9+.-]+://[^/:?#]+:([0-9]+).*$", "$$1") where IsMatch(attributes["opshub.peer.port"], "^[a-zA-Z0-9+.-]+://")
+          - set(attributes["opshub.peer.is_internal"], false)
+          - set(attributes["opshub.peer.is_internal"], true) where IsMatch(attributes["opshub.peer.host"], "^(172\\.20\\.|127\\.|localhost$)") or attributes["opshub.peer.host"] == "ids-dev.ks.telewave.tech"
+          - set(attributes["opshub.peer.type"], "")
+          - set(attributes["opshub.peer.type"], attributes["db.system"]) where IsString(attributes["db.system"]) and attributes["db.system"] != ""
+          - set(attributes["opshub.peer.type"], attributes["messaging.system"]) where attributes["opshub.peer.type"] == "" and IsString(attributes["messaging.system"]) and attributes["messaging.system"] != ""
+          - set(attributes["opshub.peer.type"], "minio") where attributes["opshub.peer.type"] == "" and (attributes["rpc.system"] == "aws-api" or attributes["aws.service"] == "S3" or attributes["opshub.peer.port"] == "9000")
+          - set(attributes["opshub.peer.type"], "elasticsearch") where attributes["opshub.peer.type"] == "" and attributes["opshub.peer.port"] == "9200"
+          - set(attributes["opshub.peer.type"], "rabbitmq") where attributes["opshub.peer.type"] == "" and (attributes["opshub.peer.port"] == "5672" or attributes["opshub.peer.port"] == "15672")
+          - set(attributes["opshub.peer.type"], "postgresql") where attributes["opshub.peer.type"] == "" and (attributes["opshub.peer.port"] == "5432" or attributes["opshub.peer.port"] == "54321")
+          - set(attributes["opshub.peer.type"], "redis") where attributes["opshub.peer.type"] == "" and IsMatch(attributes["opshub.peer.port"], "^(6379|700[0-9])$")
+          - set(attributes["opshub.peer.type"], "http") where attributes["opshub.peer.type"] == "" and attributes["opshub.peer.host"] != "" and attributes["opshub.peer.is_internal"] == false
+          - set(attributes["opshub.peer.target"], Concat([attributes["opshub.peer.type"], "@", attributes["opshub.peer.host"]], "")) where attributes["opshub.peer.type"] != "" and attributes["opshub.peer.host"] != "" and (attributes["opshub.peer.type"] == "redis" or attributes["opshub.peer.port"] == "")
+          - set(attributes["opshub.peer.target"], Concat([attributes["opshub.peer.type"], "@", attributes["opshub.peer.host"], ":", attributes["opshub.peer.port"]], "")) where attributes["opshub.peer.type"] != "" and attributes["opshub.peer.type"] != "redis" and attributes["opshub.peer.host"] != "" and attributes["opshub.peer.port"] != ""
+          - delete_key(attributes, "db.name")
+          - set(attributes["db.name"], attributes["opshub.peer.target"]) where IsString(attributes["db.system"]) and attributes["db.system"] != "" and IsString(attributes["opshub.peer.target"])
+          - delete_key(attributes, "opshub.peer.host")
+          - delete_key(attributes, "opshub.peer.port")
+          - delete_key(attributes, "opshub.peer.conn")
+          - delete_key(attributes, "opshub.peer.is_internal")
+          - delete_key(attributes, "opshub.peer.type")
+  transform/http_status:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - set(status.code, STATUS_CODE_ERROR) where attributes["http.response.status_code"] != nil and Int(attributes["http.response.status_code"]) >= 400
+          - set(status.code, STATUS_CODE_ERROR) where attributes["http.status_code"] != nil and Int(attributes["http.status_code"]) >= 400
+  transform/browser:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["scope"], "browser")
+          - set(attributes["cluster_uid"], resource.attributes["k8s.cluster.uid"])
+          - set(attributes["namespace"], resource.attributes["k8s.namespace.name"])
+          - set(attributes["service"], resource.attributes["service.name"])
+          - set(attributes["service_group"], "")
+          - set(attributes["service_group"], resource.attributes["service.namespace"]) where IsString(resource.attributes["service.namespace"])
+          - set(attributes["outcome"], "ok")
+          - set(attributes["outcome"], "error") where status.code == STATUS_CODE_ERROR
+          - keep_keys(attributes, ["scope", "cluster_uid", "namespace", "service", "service_group", "outcome"])
+      - context: resource
+        statements:
+          - keep_keys(attributes, ["service.name", "service.namespace", "k8s.cluster.uid", "k8s.namespace.name"])
+
+connectors:
+  forward/signals: {}
+  spanmetrics/browser:
+    namespace: opshub.apm
+    aggregation_temporality: AGGREGATION_TEMPORALITY_CUMULATIVE
+    histogram:
+      unit: ms
+      explicit: {buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 2500ms, 5s, 10s, 30s, 60s]}
+    metrics_flush_interval: 5s
+    metrics_expiration: 25h
+    aggregation_cardinality_limit: 512
+    exclude_dimensions: [service.name, span.name, span.kind, status.code]
+    dimensions:
+      - {name: scope}
+      - {name: cluster_uid}
+      - {name: namespace}
+      - {name: service}
+      - {name: service_group, default: ""}
+      - {name: outcome}
+  servicegraph:
+    dimensions: [k8s.cluster.uid, k8s.namespace.name, service.namespace]
+    virtual_node_peer_attributes: [opshub.peer.target, peer.service]
+    latency_histogram_buckets: [2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s, 15s]
+    metrics_flush_interval: 5s
+    store: {ttl: 15s, max_items: 12000}
+
+exporters:
+  prometheus/browser:
+    endpoint: 0.0.0.0:9464
+    metric_expiration: 25h
+  prometheus/graph:
+    endpoint: 0.0.0.0:9465
+    metric_expiration: 25h
+
+service:
+  extensions: [bearertokenauth, health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/identity, resource/cluster, transform/http_status]
+      exporters: [forward/signals]
+    traces/browser:
+      receivers: [forward/signals]
+      processors: [filter/browser, transform/browser]
+      exporters: [spanmetrics/browser]
+    traces/graph:
+      receivers: [forward/signals]
+      processors: [filter/graph, transform/graph_peers]
+      exporters: [servicegraph]
+    metrics/browser:
+      receivers: [spanmetrics/browser]
+      exporters: [prometheus/browser]
+    metrics/graph:
+      receivers: [servicegraph]
+      exporters: [prometheus/graph]

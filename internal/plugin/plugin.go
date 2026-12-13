@@ -22,10 +22,12 @@ package plugin
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Plugin 插件接口
@@ -80,7 +82,7 @@ type MenuConfig struct {
 	// Parent menu path (if this is a submenu)
 	ParentPath string `json:"parentPath"`
 
-	// Permission identifier (optional, for access control)
+	// Permission seeds a hidden action when Path is empty and names its stable code.
 	Permission string `json:"permission"`
 }
 
@@ -100,8 +102,10 @@ func (PluginState) TableName() string {
 
 // Manager Plugin manager
 type Manager struct {
-	plugins map[string]Plugin
-	db      *gorm.DB
+	plugins   map[string]Plugin
+	db        *gorm.DB
+	lifecycle sync.Mutex
+	running   sync.Map
 }
 
 // NewManager Create plugin manager
@@ -117,93 +121,108 @@ func NewManager(db *gorm.DB) *Manager {
 	return mgr
 }
 
-// Register 注册插件
-func (m *Manager) Register(plugin Plugin) error {
-	name := plugin.Name()
-
-	// Check if plugin already registered
+// Register stores the default for new installations and keeps an existing choice.
+func (m *Manager) Register(p Plugin) error {
+	name := p.Name()
 	if _, exists := m.plugins[name]; exists {
 		return fmt.Errorf("plugin %s already registered", name)
 	}
+	state := PluginState{Name: name, Enabled: true}
+	if err := m.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&state).Error; err != nil {
+		return fmt.Errorf("initialize plugin %s state: %w", name, err)
+	}
+	m.plugins[name] = p
+	return nil
+}
 
-	// Register plugin
-	m.plugins[name] = plugin
+// StartConfigured starts the plugin only when its saved state is enabled.
+func (m *Manager) StartConfigured(name string) error {
+	enabled, err := m.configuredEnabled(name)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		p, ok := m.plugins[name]
+		if !ok {
+			return fmt.Errorf("plugin %s not found", name)
+		}
+		return m.db.Transaction(func(tx *gorm.DB) error {
+			return syncPluginMenus(tx, name, p.GetMenus(), false)
+		})
+	}
+	return m.Enable(name)
+}
 
-	// 初始化插件状态（如果不存在）
+func (m *Manager) configuredEnabled(name string) (bool, error) {
 	var state PluginState
-	if err := m.db.Where("name = ?", name).First(&state).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			// 插件状态不存在，创建新记录（默认禁用）
-			state = PluginState{
-				Name:    name,
-				Enabled: false,
-			}
-			if err := m.db.Create(&state).Error; err != nil {
-				return fmt.Errorf("failed to create plugin state: %w", err)
-			}
+	err := m.db.Where("name = ?", name).First(&state).Error
+	return state.Enabled, err
+}
+
+// Enable starts the runtime before exposing its routes.
+func (m *Manager) Enable(name string) error {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	p, exists := m.plugins[name]
+	if !exists {
+		return fmt.Errorf("plugin %s not found", name)
+	}
+	_, wasRunning := m.running.Load(name)
+	if !wasRunning {
+		if err := p.Enable(m.db); err != nil {
+			return err
 		}
 	}
-
-	return nil
-}
-
-// Enable 启用插件
-func (m *Manager) Enable(name string) error {
-	plugin, exists := m.plugins[name]
-	if !exists {
-		return fmt.Errorf("plugin %s not found", name)
-	}
-
-	// Execute plugin Enable method
-	if err := plugin.Enable(m.db); err != nil {
+	if err := m.db.Transaction(func(tx *gorm.DB) error {
+		if err := syncPluginMenus(tx, name, p.GetMenus(), true); err != nil {
+			return err
+		}
+		return tx.Model(&PluginState{}).Where("name = ?", name).Update("enabled", true).Error
+	}); err != nil {
+		if !wasRunning {
+			if stopErr := p.Disable(m.db); stopErr != nil {
+				return fmt.Errorf("enable plugin %s: %w (stop failed: %v)", name, err, stopErr)
+			}
+		}
 		return err
 	}
-
-	// 同步插件菜单到数据库
-	if err := m.syncPluginMenus(name, plugin.GetMenus()); err != nil {
-		return fmt.Errorf("failed to sync plugin menus: %w", err)
-	}
-
-	// 更新插件状态为已启用
-	if err := m.db.Model(&PluginState{}).Where("name = ?", name).Update("enabled", true).Error; err != nil {
-		return fmt.Errorf("failed to update plugin state: %w", err)
-	}
-
+	m.running.Store(name, struct{}{})
 	return nil
 }
 
-// Disable 禁用插件
+// Disable closes the routes before stopping workers and hides the navigation.
 func (m *Manager) Disable(name string) error {
-	plugin, exists := m.plugins[name]
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	p, exists := m.plugins[name]
 	if !exists {
 		return fmt.Errorf("plugin %s not found", name)
 	}
-
-	// Execute plugin Disable method
-	if err := plugin.Disable(m.db); err != nil {
+	if err := m.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&PluginState{}).Where("name = ?", name).Update("enabled", false).Error; err != nil {
+			return err
+		}
+		return syncPluginMenus(tx, name, p.GetMenus(), false)
+	}); err != nil {
 		return err
 	}
-
-	// 从数据库移除插件菜单
-	if err := m.removePluginMenus(name); err != nil {
-		return fmt.Errorf("failed to remove plugin menus: %w", err)
+	if _, running := m.running.Load(name); !running {
+		return nil
 	}
-
-	// 更新插件状态为已禁用
-	if err := m.db.Model(&PluginState{}).Where("name = ?", name).Update("enabled", false).Error; err != nil {
-		return fmt.Errorf("failed to update plugin state: %w", err)
+	if err := p.Disable(m.db); err != nil {
+		return err
 	}
-
+	m.running.Delete(name)
 	return nil
 }
 
-// IsEnabled 检查插件是否已启用
+// IsEnabled requires a started runtime and a current persisted enable flag.
 func (m *Manager) IsEnabled(name string) bool {
-	var state PluginState
-	if err := m.db.Where("name = ?", name).First(&state).Error; err != nil {
+	if _, running := m.running.Load(name); !running {
 		return false
 	}
-	return state.Enabled
+	enabled, err := m.configuredEnabled(name)
+	return err == nil && enabled
 }
 
 // GetPlugin Get plugin
@@ -221,14 +240,18 @@ func (m *Manager) GetAllPlugins() []Plugin {
 	return plugins
 }
 
-// RegisterAllRoutes Register all plugin routes
+// RegisterAllRoutes registers every plugin once, before the HTTP server starts.
 func (m *Manager) RegisterAllRoutes(router *gin.RouterGroup) {
-	for _, plugin := range m.plugins {
-		// 只有启用的插件才注册路由
-		if m.IsEnabled(plugin.Name()) {
-			// 直接将 router 传给插件，让插件自己决定路径前缀
-			plugin.RegisterRoutes(router, m.db)
-		}
+	for name, p := range m.plugins {
+		group := router.Group("")
+		group.Use(func(c *gin.Context) {
+			if !m.IsEnabled(name) {
+				c.AbortWithStatusJSON(503, gin.H{"code": 503, "message": "插件未启用"})
+				return
+			}
+			c.Next()
+		})
+		p.RegisterRoutes(group, m.db)
 	}
 }
 
@@ -247,7 +270,7 @@ func (m *Manager) GetAllMenus() []MenuConfig {
 
 // pluginSysMenu 插件菜单数据库模型（本地定义，避免循环引用）
 type pluginSysMenu struct {
-	ID        uint           `gorm:"primarykey"`
+	ID        uint `gorm:"primarykey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	DeletedAt gorm.DeletedAt `gorm:"index"`
@@ -267,174 +290,229 @@ func (pluginSysMenu) TableName() string {
 	return "sys_menu"
 }
 
-// syncPluginMenus 同步插件菜单到数据库
-func (m *Manager) syncPluginMenus(pluginName string, menus []MenuConfig) error {
-	if len(menus) == 0 {
+// syncPluginMenus preserves existing row IDs so role grants survive a restart.
+func syncPluginMenus(tx *gorm.DB, pluginName string, menus []MenuConfig, enabled bool) error {
+	prefix := "_" + strings.ReplaceAll(pluginName, "-", "_")
+	legacyPrefix := "_" + pluginName
+	idsByPath := make(map[string]uint, len(menus))
+	var ids []uint
+	var createdMonitorOverviewID uint
+	pending := append([]MenuConfig(nil), menus...)
+	for len(pending) != 0 {
+		var next []MenuConfig
+		for _, menu := range pending {
+			parentID := idsByPath[menu.ParentPath]
+			if menu.ParentPath != "" && parentID == 0 {
+				// Resolve external parents in the DB, but wait for parents declared by this plugin.
+				declared := false
+				for _, candidate := range menus {
+					if candidate.Path == menu.ParentPath {
+						declared = true
+						break
+					}
+				}
+				if declared {
+					next = append(next, menu)
+					continue
+				}
+				var parent pluginSysMenu
+				if err := tx.Where("path = ?", menu.ParentPath).First(&parent).Error; err != nil {
+					return fmt.Errorf("find parent menu %s: %w", menu.ParentPath, err)
+				}
+				parentID = parent.ID
+			}
+			menuType := 1
+			code := prefix
+			legacyCode := legacyPrefix
+			switch {
+			case menu.Permission != "" && menu.Path == "":
+				menuType, code, legacyCode = 3, menu.Permission, ""
+			case menu.ParentPath != "":
+				menuType = 2
+				code += pathToCode(menu.Path)
+				legacyCode += pathToCode(menu.Path)
+			}
+			visible := 0
+			if enabled && !menu.Hidden && menuType != 3 {
+				visible = 1
+			} else if !enabled && pluginName == "monitor" && menuType == 1 && menu.Path == "/monitor" {
+				var coreChildren int64
+				if err := tx.Table("sys_menu").
+					Where("path IN ? AND status = 1 AND visible = 1 AND deleted_at IS NULL", []string{"/monitor/databases", "/monitor/network-devices"}).
+					Count(&coreChildren).Error; err == nil && coreChildren > 0 {
+					visible = 1
+				}
+			}
+			id, created, err := upsertPluginMenu(tx, code, legacyCode, menu, menuType, visible, parentID)
+			if err != nil {
+				return fmt.Errorf("sync plugin menu %s: %w", code, err)
+			}
+			if created && pluginName == "monitor" && code == "_monitor_monitor_overview" {
+				createdMonitorOverviewID = id
+			}
+			if menu.Path != "" {
+				idsByPath[menu.Path] = id
+			}
+			ids = append(ids, id)
+		}
+		if len(next) == len(pending) {
+			return fmt.Errorf("cyclic parent dependencies for plugin %s", pluginName)
+		}
+		pending = next
+	}
+	if createdMonitorOverviewID != 0 && idsByPath["/monitor"] != 0 {
+		if err := inheritSiblingMonitorMenuGrants(tx, createdMonitorOverviewID, idsByPath["/monitor"]); err != nil {
+			return fmt.Errorf("inherit monitor overview menu grants: %w", err)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var admin struct{ ID uint }
+	err := tx.Table("sys_role").Select("id").Where("code = ? AND deleted_at IS NULL", "admin").First(&admin).Error
+	if err == gorm.ErrRecordNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	grants := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		grants = append(grants, map[string]any{"role_id": admin.ID, "menu_id": id})
+	}
+	roleID := clause.Column{Name: "role_id"}
+	return tx.Table("sys_role_menu").Clauses(clause.OnConflict{
+		DoUpdates: clause.Set{{Column: roleID, Value: roleID}},
+	}).Create(grants).Error
+}
+
+func inheritSiblingMonitorMenuGrants(tx *gorm.DB, overviewMenuID, monitorParentID uint) error {
+	if overviewMenuID == 0 || monitorParentID == 0 {
+		return nil
+	}
+	var siblingIDs []uint
+	if err := tx.Table("sys_menu").
+		Where("parent_id = ? AND id <> ? AND deleted_at IS NULL", monitorParentID, overviewMenuID).
+		Pluck("id", &siblingIDs).Error; err != nil {
+		return err
+	}
+	if len(siblingIDs) == 0 {
 		return nil
 	}
 
-	// 生成菜单code前缀（将连字符替换为下划线）
-	codePrefix := "_" + strings.ReplaceAll(pluginName, "-", "_")
-	// 原始前缀（保留连字符，用于清理旧格式记录）
-	originalPrefix := "_" + pluginName
-
-	// 第一步：收集所有菜单路径
-	allPaths := make([]string, 0, len(menus))
-	for _, menu := range menus {
-		allPaths = append(allPaths, menu.Path)
+	var roleIDs []uint
+	if err := tx.Table("sys_role_menu").
+		Distinct("role_id").
+		Where("menu_id IN ?", siblingIDs).
+		Pluck("role_id", &roleIDs).Error; err != nil {
+		return err
 	}
-
-	// 第二步：删除这些菜单的角色权限关联（先删除关联，再删除菜单）
-	if err := m.db.Exec("DELETE FROM sys_role_menu WHERE menu_id IN (SELECT id FROM sys_menu WHERE path IN ?)", allPaths).Error; err != nil {
-		return fmt.Errorf("failed to clean role_menu relations by path: %w", err)
-	}
-
-	// 第三步：硬删除所有已存在的同路径菜单（使用原生SQL确保完全删除）
-	if err := m.db.Exec("DELETE FROM sys_menu WHERE path IN ?", allPaths).Error; err != nil {
-		return fmt.Errorf("failed to clean existing menus by path: %w", err)
-	}
-
-	// 第四步：删除插件code前缀菜单的角色权限关联
-	if err := m.db.Exec("DELETE FROM sys_role_menu WHERE menu_id IN (SELECT id FROM sys_menu WHERE code = ? OR code LIKE ?)", codePrefix, codePrefix+"_%").Error; err != nil {
-		return fmt.Errorf("failed to clean role_menu relations by code prefix: %w", err)
-	}
-
-	// 第五步：硬删除所有以此插件code前缀开头的菜单
-	if err := m.db.Exec("DELETE FROM sys_menu WHERE code = ? OR code LIKE ?", codePrefix, codePrefix+"_%").Error; err != nil {
-		return fmt.Errorf("failed to clean existing menus by code prefix: %w", err)
-	}
-
-	// 第六步：如果插件名包含连字符，也删除旧格式（如 _ssl-cert）
-	if codePrefix != originalPrefix {
-		if err := m.db.Exec("DELETE FROM sys_role_menu WHERE menu_id IN (SELECT id FROM sys_menu WHERE code = ? OR code LIKE ?)", originalPrefix, originalPrefix+"_%").Error; err != nil {
-			return fmt.Errorf("failed to clean role_menu relations by original prefix: %w", err)
-		}
-		if err := m.db.Exec("DELETE FROM sys_menu WHERE code = ? OR code LIKE ?", originalPrefix, originalPrefix+"_%").Error; err != nil {
-			return fmt.Errorf("failed to clean existing menus by original prefix: %w", err)
-		}
-	}
-
-	// 第七步：找出所有父菜单（ParentPath为空的）和子菜单
-	parentMenus := make([]MenuConfig, 0)
-	childMenus := make([]MenuConfig, 0)
-	for _, menu := range menus {
-		if menu.ParentPath == "" {
-			parentMenus = append(parentMenus, menu)
-		} else {
-			childMenus = append(childMenus, menu)
-		}
-	}
-
-	// 第八步：创建父菜单，建立 path -> id 映射
-	pathToID := make(map[string]uint)
-	// 收集所有创建的菜单ID，用于分配权限
-	allMenuIDs := make([]uint, 0)
-
-	for _, menu := range parentMenus {
-		// 简化code生成：直接用 _pluginName 作为父菜单code
-		menuCode := codePrefix
-		visible := 1
-		if menu.Hidden {
-			visible = 0
-		}
-
-		newMenu := pluginSysMenu{
-			Name:     menu.Name,
-			Code:     menuCode,
-			Type:     1, // 目录
-			ParentID: 0,
-			Path:     menu.Path,
-			Icon:     menu.Icon,
-			Sort:     menu.Sort,
-			Visible:  visible,
-			Status:   1,
-		}
-		if err := m.db.Create(&newMenu).Error; err != nil {
-			return fmt.Errorf("failed to create parent menu %s: %w", menu.Path, err)
-		}
-		pathToID[menu.Path] = newMenu.ID
-		allMenuIDs = append(allMenuIDs, newMenu.ID)
-	}
-
-	// 第九步：创建子菜单
-	for _, menu := range childMenus {
-		// 简化code生成：_pluginName_childPath
-		menuCode := codePrefix + pathToCode(menu.Path)
-		visible := 1
-		if menu.Hidden {
-			visible = 0
-		}
-
-		// 获取父菜单ID
-		parentID, ok := pathToID[menu.ParentPath]
-		if !ok {
-			// 父菜单可能是系统菜单，尝试从数据库查找
-			var parentMenu pluginSysMenu
-			if err := m.db.Where("path = ?", menu.ParentPath).First(&parentMenu).Error; err != nil {
-				return fmt.Errorf("parent menu %s not found for child %s: %w", menu.ParentPath, menu.Path, err)
+	if len(roleIDs) > 0 {
+		grants := make([]map[string]any, 0, len(roleIDs))
+		for _, rid := range roleIDs {
+			if rid != 0 {
+				grants = append(grants, map[string]any{"role_id": rid, "menu_id": overviewMenuID})
 			}
-			parentID = parentMenu.ID
 		}
-
-		newMenu := pluginSysMenu{
-			Name:     menu.Name,
-			Code:     menuCode,
-			Type:     2, // 菜单
-			ParentID: parentID,
-			Path:     menu.Path,
-			Icon:     menu.Icon,
-			Sort:     menu.Sort,
-			Visible:  visible,
-			Status:   1,
-		}
-		if err := m.db.Create(&newMenu).Error; err != nil {
-			return fmt.Errorf("failed to create child menu %s: %w", menu.Path, err)
-		}
-		allMenuIDs = append(allMenuIDs, newMenu.ID)
-	}
-
-	// 第十步：为管理员角色（code='admin'）分配所有插件菜单权限
-	if len(allMenuIDs) > 0 {
-		// 获取管理员角色ID
-		var adminRole struct {
-			ID uint
-		}
-		if err := m.db.Table("sys_role").Select("id").Where("code = ?", "admin").First(&adminRole).Error; err != nil {
-			// 如果找不到管理员角色，记录警告但不返回错误（可能角色还未创建）
-			fmt.Printf("warning: admin role not found, skip assigning plugin menu permissions: %v\n", err)
-			return nil
-		}
-
-		// 批量插入角色菜单关联
-		for _, menuID := range allMenuIDs {
-			// 使用 ON DUPLICATE KEY UPDATE 避免重复插入
-			if err := m.db.Exec("INSERT INTO sys_role_menu (role_id, menu_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE role_id = role_id", adminRole.ID, menuID).Error; err != nil {
-				fmt.Printf("warning: failed to assign menu %d to admin role: %v\n", menuID, err)
+		if len(grants) > 0 {
+			roleCol := clause.Column{Name: "role_id"}
+			if err := tx.Table("sys_role_menu").Clauses(clause.OnConflict{
+				DoUpdates: clause.Set{{Column: roleCol, Value: roleCol}},
+			}).Create(grants).Error; err != nil {
+				return err
 			}
 		}
 	}
 
+	if tx.Migrator().HasTable("sys_user_menu") {
+		now := time.Now()
+		type userGrantRow struct {
+			UserID    uint
+			ExpiresAt *time.Time
+		}
+		var rows []userGrantRow
+		if err := tx.Table("sys_user_menu").
+			Select("user_id, expires_at").
+			Where("menu_id IN ? AND (expires_at IS NULL OR expires_at > ?)", siblingIDs, now).
+			Find(&rows).Error; err != nil {
+			return err
+		}
+		bestByUser := make(map[uint]*time.Time)
+		seenUser := make(map[uint]bool)
+		for _, r := range rows {
+			if r.UserID == 0 {
+				continue
+			}
+			if !seenUser[r.UserID] {
+				seenUser[r.UserID] = true
+				bestByUser[r.UserID] = r.ExpiresAt
+				continue
+			}
+			cur := bestByUser[r.UserID]
+			if cur == nil {
+				continue
+			}
+			if r.ExpiresAt == nil || r.ExpiresAt.After(*cur) {
+				bestByUser[r.UserID] = r.ExpiresAt
+			}
+		}
+		for uid, exp := range bestByUser {
+			var existing int64
+			if err := tx.Table("sys_user_menu").
+				Where("user_id = ? AND menu_id = ?", uid, overviewMenuID).
+				Count(&existing).Error; err != nil {
+				return err
+			}
+			if existing > 0 {
+				continue
+			}
+			record := map[string]any{
+				"user_id":    uid,
+				"menu_id":    overviewMenuID,
+				"expires_at": exp,
+				"created_at": now,
+				"updated_at": now,
+			}
+			if err := tx.Table("sys_user_menu").Create(record).Error; err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-// removePluginMenus 从数据库移除插件菜单
-func (m *Manager) removePluginMenus(pluginName string) error {
-	codePrefix := "_" + strings.ReplaceAll(pluginName, "-", "_")
-	originalPrefix := "_" + pluginName
-
-	// 硬删除所有以此前缀开头的菜单
-	if err := m.db.Exec("DELETE FROM sys_menu WHERE code = ? OR code LIKE ?", codePrefix, codePrefix+"_%").Error; err != nil {
-		return fmt.Errorf("failed to remove plugin menus: %w", err)
+func upsertPluginMenu(tx *gorm.DB, code, legacyCode string, menu MenuConfig, menuType, visible int, parentID uint) (uint, bool, error) {
+	var current pluginSysMenu
+	err := tx.Unscoped().Where("code = ?", code).First(&current).Error
+	if err == gorm.ErrRecordNotFound && legacyCode != "" && legacyCode != code {
+		err = tx.Unscoped().Where("code = ?", legacyCode).First(&current).Error
 	}
-
-	// 如果插件名包含连字符，也删除旧格式
-	if codePrefix != originalPrefix {
-		if err := m.db.Exec("DELETE FROM sys_menu WHERE code = ? OR code LIKE ?", originalPrefix, originalPrefix+"_%").Error; err != nil {
-			return fmt.Errorf("failed to remove plugin menus with original prefix: %w", err)
+	fields := map[string]any{
+		"name": menu.Name, "code": code, "type": menuType, "path": menu.Path,
+		"icon": menu.Icon, "sort": menu.Sort, "visible": visible, "parent_id": parentID,
+	}
+	now := time.Now()
+	fields["updated_at"] = now
+	if err == gorm.ErrRecordNotFound {
+		fields["status"] = 1
+		fields["created_at"] = now
+		update := clause.AssignmentColumns([]string{"name", "type", "path", "icon", "sort", "visible", "parent_id", "updated_at"})
+		if err := tx.Table("sys_menu").Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "code"}}, DoUpdates: update,
+		}).Create(fields).Error; err != nil {
+			return 0, false, err
 		}
+		err = tx.Unscoped().Where("code = ?", code).First(&current).Error
+		return current.ID, true, err
 	}
-
-	return nil
+	if err != nil {
+		return 0, false, err
+	}
+	if current.DeletedAt.Valid {
+		fields["deleted_at"] = nil
+	}
+	err = tx.Unscoped().Model(&pluginSysMenu{}).Where("id = ?", current.ID).Updates(fields).Error
+	return current.ID, false, err
 }
 
 // pathToCode 将路径转换为菜单code

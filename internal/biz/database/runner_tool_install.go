@@ -24,6 +24,7 @@ const (
 	defaultRunnerToolOfflinePackageDir = "data/database-backups/runner-tool-offline-packages"
 	runnerToolInstallStepMarker        = "OPSHUB_RUNNER_TOOL_STEP="
 	runnerToolInstallResultMarker      = "OPSHUB_RUNNER_TOOL_RESULT="
+	runnerToolInstallStaleGrace        = 5 * time.Minute
 )
 
 type DatabaseRunnerToolInstallRequest struct {
@@ -150,6 +151,15 @@ func (uc *UseCase) InstallRunnerTools(ctx context.Context, runnerHostID uint, re
 	}
 	if profile.OSFamily == "centos" && strings.HasPrefix(profile.OSVersion, "7") && !normalized.DryRun && !normalized.AllowRiskyOS {
 		return nil, fmt.Errorf("CentOS 7.x Runner 默认禁止直接安装数据库备份工具，请更换 Runner 或显式允许风险系统")
+	}
+	if active, err := uc.activeRunnerToolInstallJob(ctx, host); err != nil {
+		return nil, err
+	} else if active != nil {
+		return nil, fmt.Errorf("Runner「%s」已有工具安装任务 #%d 处于%s状态，请等待完成或处理该任务后重试",
+			host.Name,
+			active.ID,
+			RunnerJobStatusText(active.Status),
+		)
 	}
 	var offlinePackage *DatabaseRunnerToolOfflinePackage
 	if normalized.InstallMode == "offline" && normalizeToolExecutionMode(normalized.ExecutionMode) != DatabaseToolExecutionModeContainer {
@@ -340,7 +350,7 @@ func (uc *UseCase) executeRunnerToolInstall(ctx context.Context, runnerHostID, j
 	host.LastTestAt = &finished
 	if err != nil {
 		job.Status = DatabaseRunnerJobStatusFailed
-		job.ErrorMessage = trimText(err.Error(), 1000)
+		job.ErrorMessage = trimText(summarizeRunnerToolInstallError(err, result), 1000)
 		host.Status = DatabaseRunnerHostStatusFailed
 		host.LastError = job.ErrorMessage
 	} else {
@@ -351,6 +361,96 @@ func (uc *UseCase) executeRunnerToolInstall(ctx context.Context, runnerHostID, j
 	}
 	_ = uc.runnerJobRepo.Update(ctx, job)
 	_ = uc.runnerHostRepo.Update(ctx, host)
+}
+
+func (uc *UseCase) activeRunnerToolInstallJob(ctx context.Context, host *DatabaseRunnerHost) (*DatabaseRunnerJob, error) {
+	if uc == nil || uc.runnerJobRepo == nil || host == nil || host.ID == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	for _, status := range []string{DatabaseRunnerJobStatusRunning, DatabaseRunnerJobStatusQueued} {
+		items, _, err := uc.runnerJobRepo.List(ctx, &DatabaseRunnerJobListRequest{
+			Page:         1,
+			PageSize:     5,
+			RunnerHostID: host.ID,
+			JobType:      DatabaseRunnerJobTypeToolInstall,
+			Status:       status,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("检查 Runner 工具安装互斥失败: %w", err)
+		}
+		for _, item := range items {
+			if item != nil {
+				released, err := uc.releaseStaleRunnerToolInstallJob(ctx, host, item, now)
+				if err != nil {
+					return nil, err
+				}
+				if released {
+					continue
+				}
+				return item, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (uc *UseCase) releaseStaleRunnerToolInstallJob(ctx context.Context, host *DatabaseRunnerHost, job *DatabaseRunnerJob, now time.Time) (bool, error) {
+	if uc == nil || uc.runnerJobRepo == nil || host == nil || job == nil {
+		return false, nil
+	}
+	if job.JobType != DatabaseRunnerJobTypeToolInstall {
+		return false, nil
+	}
+	if job.Status != DatabaseRunnerJobStatusRunning && job.Status != DatabaseRunnerJobStatusQueued {
+		return false, nil
+	}
+	staleAfter := runnerToolInstallStaleAfter(host)
+	lastActive := job.CreatedAt
+	if job.Status == DatabaseRunnerJobStatusRunning {
+		if job.HeartbeatAt != nil && !job.HeartbeatAt.IsZero() {
+			lastActive = *job.HeartbeatAt
+		} else if job.StartedAt != nil && !job.StartedAt.IsZero() {
+			lastActive = *job.StartedAt
+		}
+	}
+	if lastActive.IsZero() || now.Sub(lastActive) <= staleAfter {
+		return false, nil
+	}
+	job.Status = DatabaseRunnerJobStatusFailed
+	job.ExitCode = 124
+	job.FinishedAt = &now
+	job.HeartbeatAt = &now
+	if job.StartedAt != nil && !job.StartedAt.IsZero() {
+		job.DurationMs = now.Sub(*job.StartedAt).Milliseconds()
+	} else if !job.CreatedAt.IsZero() {
+		job.DurationMs = now.Sub(job.CreatedAt).Milliseconds()
+	}
+	job.ErrorMessage = trimText(fmt.Sprintf("Runner 工具安装任务超过 %s 未更新心跳，已自动标记失败以释放互斥；如远端包管理仍在执行，新任务会等待 apt/dpkg 锁。", formatDurationForMessage(staleAfter)), 1000)
+	if err := uc.runnerJobRepo.Update(ctx, job); err != nil {
+		return false, fmt.Errorf("释放超时 Runner 工具安装任务 #%d 失败: %w", job.ID, err)
+	}
+	return true, nil
+}
+
+func runnerToolInstallStaleAfter(host *DatabaseRunnerHost) time.Duration {
+	timeoutMinutes := defaultRunnerTimeoutMinutes
+	if host != nil {
+		timeoutMinutes = normalizeRunnerTimeoutMinutes(host.TimeoutMinutes)
+	}
+	staleAfter := time.Duration(timeoutMinutes)*time.Minute + runnerToolInstallStaleGrace
+	if staleAfter < 15*time.Minute {
+		return 15 * time.Minute
+	}
+	return staleAfter
+}
+
+func formatDurationForMessage(value time.Duration) string {
+	value = value.Round(time.Second)
+	if value%time.Minute == 0 {
+		return fmt.Sprintf("%d分钟", int(value/time.Minute))
+	}
+	return value.String()
 }
 
 func (uc *UseCase) runRunnerToolInstallCommand(ctx context.Context, host *DatabaseRunnerHost, jobID uint, req *DatabaseRunnerToolInstallRequest) (string, string, int, error) {
@@ -404,6 +504,9 @@ func normalizeRunnerToolInstallRequest(req *DatabaseRunnerToolInstallRequest) (*
 	profiles := normalizeRunnerToolProfiles(req.Profiles)
 	if len(profiles) == 0 {
 		return nil, fmt.Errorf("请至少选择一个工具 Profile")
+	}
+	if err := validateRunnerToolProfilesTargetVersions(profiles, req.TargetDBVersions); err != nil {
+		return nil, err
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.InstallMode))
 	if mode == "" {
@@ -515,6 +618,10 @@ func buildRunnerToolInstallExecutionScript(host *DatabaseRunnerHost, profile *Da
 		": > \"$LOG_PATH\"",
 		`emit_step() { name="$1"; status="$2"; shift 2; printf '` + runnerToolInstallStepMarker + `%s|%s|%s\n' "$name" "$status" "$*"; }`,
 		`emit_result() { RESULT_JSON="{\"logPath\":\"$LOG_PATH\",\"manifestPath\":\"$MANIFEST_PATH\"}"; RESULT_B64="$(printf '%s' "$RESULT_JSON" | base64 | tr -d '\n')"; printf '` + runnerToolInstallResultMarker + `%s\n' "$RESULT_B64"; }`,
+		`log_tail_summary() { tail -n 20 "$LOG_PATH" 2>/dev/null | tr '\n' '; ' | cut -c1-700; }`,
+		`apt_lock_pids() { { if command -v lslocks >/dev/null 2>&1; then lslocks -n -o PID,PATH 2>/dev/null | awk '$2=="/var/lib/dpkg/lock-frontend" || $2=="/var/lib/dpkg/lock" || $2=="/var/cache/apt/archives/lock" {print $1}'; fi; ps -eo pid=,comm= 2>/dev/null | awk '$2 ~ /^(apt|apt-get|dpkg|dpkg-preconfigure|unattended-upgrade|percona-release)$/ {print $1}'; } | awk 'NF {print $1}' | sort -u | tr '\n' ' '; }`,
+		`apt_lock_summary() { pids="$(apt_lock_pids)"; [ -n "$pids" ] || { printf 'no apt/dpkg lock holder'; return; }; ps -o pid=,ppid=,etime=,cmd= -p "$(printf '%s' "$pids" | tr ' ' ',' | sed 's/,$//')" 2>/dev/null | head -n 8 | tr '\n' '; ' | cut -c1-900; }`,
+		`wait_for_apt_lock() { max_wait="${OPSHUB_APT_LOCK_WAIT_SECONDS:-300}"; waited=0; while true; do holders="$(apt_lock_pids)"; [ -z "$holders" ] && return 0; summary="$(apt_lock_summary)"; if [ "$waited" -eq 0 ]; then emit_step wait_apt_lock running "apt/dpkg lock held: $summary"; printf 'apt/dpkg lock held: %s\n' "$summary" >>"$LOG_PATH"; fi; if [ "$waited" -ge "$max_wait" ]; then emit_step wait_apt_lock failed "apt/dpkg 被占用超过 ${max_wait}s: $summary"; printf 'apt/dpkg lock timeout after %ss: %s\n' "$max_wait" "$summary" >>"$LOG_PATH"; emit_result; exit 30; fi; sleep 5; waited=$((waited+5)); done; }`,
 		"emit_step detect_os running detect runner os",
 		`OS_ID=""; OS_VERSION=""; [ -r /etc/os-release ] && . /etc/os-release && OS_ID="${ID:-}" && OS_VERSION="${VERSION_ID:-}"`,
 		`emit_step detect_os success "${OS_ID:-unknown} ${OS_VERSION:-}"`,
@@ -546,9 +653,12 @@ func buildRunnerToolInstallExecutionScript(host *DatabaseRunnerHost, profile *Da
 			`if [ "$DRY_RUN" = "1" ]; then`,
 			`  emit_step install_packages skipped "dry-run: script only, package install skipped"`,
 			`else`,
+			`  emit_step wait_apt_lock running "checking apt/dpkg lock"`,
+			`  wait_for_apt_lock`,
+			`  emit_step wait_apt_lock success "apt/dpkg lock available"`,
 			`  bash "$INSTALL_SCRIPT" >>"$LOG_PATH" 2>&1`,
 			`  INSTALL_EXIT=$?`,
-			`  if [ "$INSTALL_EXIT" != "0" ]; then emit_step install_packages failed "install script exit $INSTALL_EXIT"; emit_result; exit "$INSTALL_EXIT"; fi`,
+			`  if [ "$INSTALL_EXIT" != "0" ]; then emit_step install_packages failed "install script exit $INSTALL_EXIT; $(log_tail_summary)"; emit_result; exit "$INSTALL_EXIT"; fi`,
 			`  emit_step install_packages success "online install script finished"`,
 			`fi`,
 		)
@@ -557,7 +667,7 @@ func buildRunnerToolInstallExecutionScript(host *DatabaseRunnerHost, profile *Da
 		"emit_step verify_tools running verify tool commands",
 		requiredChecks,
 		"VERIFY_EXIT=$?",
-		`if [ "$VERIFY_EXIT" != "0" ]; then emit_step verify_tools failed "tool verification failed"; emit_result; exit "$VERIFY_EXIT"; fi`,
+		`if [ "$VERIFY_EXIT" != "0" ]; then emit_step verify_tools failed "tool verification failed; $(log_tail_summary)"; emit_result; exit "$VERIFY_EXIT"; fi`,
 		`emit_step verify_tools success "tool verification ok"`,
 		"emit_step compatibility_check running check profile compatibility",
 		"emit_step compatibility_check success compatibility check finished",
@@ -662,7 +772,7 @@ func buildRunnerToolRequiredCheckScript(profiles []string, dryRun bool) string {
 		lines = append(lines, `check_any mysqlbinlog mysqlbinlog mariadb-binlog`, `check_any mysql_client mysql mariadb`)
 	}
 	if hasAnyProfile(profiles, "postgres_barman") {
-		lines = append(lines, `check_any barman barman`, `check_any psql psql`)
+		lines = append(lines, `check_any barman barman`, `check_any psql psql`, `check_any pg_receivewal pg_receivewal`)
 	}
 	if hasAnyProfile(profiles, "postgres_native_pg_basebackup") {
 		lines = append(lines, `check_any pg_basebackup pg_basebackup`, `check_any psql psql`)
@@ -699,6 +809,9 @@ func runnerToolProfilesRequireDatadir(profiles []string) bool {
 }
 
 func buildRunnerToolInstallResult(host *DatabaseRunnerHost, req *DatabaseRunnerToolInstallRequest, started, finished time.Time, stdout, stderr string, exitCode int) runnerToolInstallResult {
+	if req == nil {
+		req = &DatabaseRunnerToolInstallRequest{}
+	}
 	result := runnerToolInstallResult{
 		RunnerHostID:  host.ID,
 		RunnerID:      runnerIDForHost(host),
@@ -727,6 +840,45 @@ func buildRunnerToolInstallResult(host *DatabaseRunnerHost, req *DatabaseRunnerT
 		}
 	}
 	return result
+}
+
+func summarizeRunnerToolInstallError(runErr error, result runnerToolInstallResult) string {
+	for i := len(result.Steps) - 1; i >= 0; i-- {
+		step := result.Steps[i]
+		if step.Status != "failed" {
+			continue
+		}
+		message := strings.TrimSpace(step.Message)
+		switch step.Name {
+		case "wait_apt_lock":
+			if message != "" {
+				return "Runner 工具安装被 apt/dpkg 锁阻塞: " + message
+			}
+			return "Runner 工具安装被 apt/dpkg 锁阻塞"
+		case "install_packages":
+			if message != "" {
+				return "Runner 工具安装包安装失败: " + message
+			}
+			return "Runner 工具安装包安装失败"
+		case "verify_tools":
+			if message != "" {
+				return "Runner 工具安装后校验失败: " + message
+			}
+			return "Runner 工具安装后校验失败"
+		default:
+			if message != "" {
+				return fmt.Sprintf("Runner 工具安装阶段 %s 失败: %s", step.Name, message)
+			}
+			return fmt.Sprintf("Runner 工具安装阶段 %s 失败", step.Name)
+		}
+	}
+	if strings.TrimSpace(result.Stderr) != "" {
+		return trimText(result.Stderr, 1000)
+	}
+	if runErr != nil {
+		return runErr.Error()
+	}
+	return "Runner 工具安装失败"
 }
 
 func parseRunnerToolInstallSteps(stdout string) []runnerToolInstallStep {

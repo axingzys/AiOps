@@ -79,35 +79,46 @@ func (s *DNSProviderService) ListAllDNSProviders(ctx context.Context) ([]model.D
 
 // UpdateDNSProvider 更新DNS服务商
 func (s *DNSProviderService) UpdateDNSProvider(ctx context.Context, id uint, updates map[string]interface{}) error {
-	provider, err := s.repo.GetByID(ctx, id)
-	if err != nil {
-		return err
-	}
-
-	if name, ok := updates["name"].(string); ok {
-		provider.Name = name
-	}
-	if enabled, ok := updates["enabled"].(bool); ok {
-		provider.Enabled = enabled
-	}
-	if email, ok := updates["email"].(string); ok {
-		provider.Email = email
-	}
-	if phone, ok := updates["phone"].(string); ok {
-		provider.Phone = phone
-	}
-	if config, ok := updates["config"]; ok && config != nil {
-		// 只有当config不为空时才更新
-		configJSON, err := json.Marshal(config)
-		if err != nil {
-			return fmt.Errorf("marshal config failed: %w", err)
+	return s.repo.Update(ctx, id, func(provider *model.DNSProvider) error {
+		if name, ok := updates["name"].(string); ok {
+			provider.Name = name
 		}
-		if string(configJSON) != "{}" && string(configJSON) != "null" {
+		if enabled, ok := updates["enabled"].(bool); ok {
+			provider.Enabled = enabled
+		}
+		if email, ok := updates["email"].(string); ok {
+			provider.Email = email
+		}
+		if phone, ok := updates["phone"].(string); ok {
+			provider.Phone = phone
+		}
+		if config, ok := updates["config"]; ok && config != nil {
+			patch, ok := config.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("DNS 配置必须是对象")
+			}
+			var saved map[string]interface{}
+			if err := json.Unmarshal([]byte(provider.Config), &saved); err != nil {
+				return fmt.Errorf("无法读取已保存的 DNS 配置")
+			}
+			if saved == nil {
+				saved = make(map[string]interface{})
+			}
+			for key, value := range patch {
+				if !publicDNSConfigField(key) && value == maskedDNSConfig {
+					continue
+				}
+				saved[key] = value
+			}
+			configJSON, err := json.Marshal(saved)
+			if err != nil {
+				return fmt.Errorf("无法保存 DNS 配置")
+			}
 			provider.Config = string(configJSON)
 		}
-	}
 
-	return s.repo.Update(ctx, provider)
+		return nil
+	})
 }
 
 // DeleteDNSProvider 删除DNS服务商
@@ -150,14 +161,7 @@ func (s *DNSProviderService) GetDNSProviderConfig(ctx context.Context, id uint) 
 		return nil, fmt.Errorf("unmarshal config failed: %w", err)
 	}
 
-	// 脱敏处理
-	for key := range config {
-		if isSecretKey(key) {
-			if val, ok := config[key].(string); ok && len(val) > 4 {
-				config[key] = val[:4] + "****"
-			}
-		}
-	}
+	maskDNSConfig(config)
 
 	return config, nil
 }
@@ -187,6 +191,7 @@ func (s *DNSProviderService) GetDNSProviderDetail(ctx context.Context, id uint) 
 		return nil, fmt.Errorf("unmarshal config failed: %w", err)
 	}
 
+	maskDNSConfig(config)
 	return &DNSProviderDetailResponse{
 		ID:         provider.ID,
 		Name:       provider.Name,
@@ -200,25 +205,21 @@ func (s *DNSProviderService) GetDNSProviderDetail(ctx context.Context, id uint) 
 	}, nil
 }
 
-// isSecretKey 判断是否是敏感字段
-func isSecretKey(key string) bool {
-	secretKeys := []string{
-		"secret", "password", "key", "token", "credential",
-		"access_key_secret", "secret_key", "api_key", "secret_access_key",
+const maskedDNSConfig = "******"
+
+func publicDNSConfigField(key string) bool {
+	switch key {
+	case "region", "region_id", "email":
+		return true
+	default:
+		return false
 	}
-	for _, sk := range secretKeys {
-		if key == sk || containsSubstring(key, sk) {
-			return true
-		}
-	}
-	return false
 }
 
-func containsSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
+func maskDNSConfig(config map[string]interface{}) {
+	for key, value := range config {
+		if !publicDNSConfigField(key) && value != nil && value != "" {
+			config[key] = maskedDNSConfig
 		}
 	}
-	return false
 }

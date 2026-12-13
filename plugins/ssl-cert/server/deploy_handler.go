@@ -1,10 +1,13 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	rbacservice "github.com/ydcloud-dy/opshub/internal/service/rbac"
+	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/deployer"
 	"github.com/ydcloud-dy/opshub/plugins/ssl-cert/service"
 )
 
@@ -33,9 +36,9 @@ func (h *DeployHandler) List(c *gin.Context) {
 		filters["deploy_type"] = deployType
 	}
 
-	configs, total, err := h.svc.ListDeployConfigs(c.Request.Context(), page, pageSize, filters)
+	configs, total, err := h.svc.ListDeployConfigs(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), page, pageSize, filters)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+		writeDeployError(c, err)
 		return
 	}
 
@@ -59,9 +62,9 @@ func (h *DeployHandler) Get(c *gin.Context) {
 		return
 	}
 
-	config, err := h.svc.GetDeployConfig(c.Request.Context(), uint(id))
+	config, err := h.svc.GetDeployConfig(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), uint(id))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+		writeDeployError(c, err)
 		return
 	}
 
@@ -80,9 +83,9 @@ func (h *DeployHandler) Create(c *gin.Context) {
 		return
 	}
 
-	config, err := h.svc.CreateDeployConfig(c.Request.Context(), &req)
+	config, err := h.svc.CreateDeployConfig(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), &req)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+		writeDeployError(c, err)
 		return
 	}
 
@@ -107,8 +110,8 @@ func (h *DeployHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.UpdateDeployConfig(c.Request.Context(), uint(id), updates); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+	if err := h.svc.UpdateDeployConfig(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), uint(id), updates); err != nil {
+		writeDeployError(c, err)
 		return
 	}
 
@@ -126,8 +129,8 @@ func (h *DeployHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.DeleteDeployConfig(c.Request.Context(), uint(id)); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+	if err := h.svc.DeleteDeployConfig(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), uint(id)); err != nil {
+		writeDeployError(c, err)
 		return
 	}
 
@@ -145,8 +148,8 @@ func (h *DeployHandler) Deploy(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.ExecuteDeploy(c.Request.Context(), uint(id)); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+	if err := h.svc.ExecuteDeploy(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), uint(id)); err != nil {
+		writeDeployError(c, err)
 		return
 	}
 
@@ -164,8 +167,8 @@ func (h *DeployHandler) Test(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.TestDeployConfig(c.Request.Context(), uint(id)); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
+	if err := h.svc.TestDeployConfig(deployer.WithDeploymentActor(c.Request.Context(), rbacservice.GetUserID(c)), uint(id)); err != nil {
+		writeDeployError(c, err)
 		return
 	}
 
@@ -173,4 +176,12 @@ func (h *DeployHandler) Test(c *gin.Context) {
 		"code":    0,
 		"message": "success",
 	})
+}
+
+func writeDeployError(c *gin.Context, err error) {
+	if errors.Is(err, service.ErrDeploymentAccessDenied) {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": service.ErrDeploymentAccessDenied.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 500, "message": err.Error()})
 }

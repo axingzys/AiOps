@@ -2,26 +2,46 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 const (
-	overviewStatusSuccess = "success"
-	overviewStatusInfo    = "info"
-	overviewStatusWarning = "warning"
-	overviewStatusDanger  = "danger"
+	overviewStatusSuccess        = "success"
+	overviewStatusInfo           = "info"
+	overviewStatusWarning        = "warning"
+	overviewStatusDanger         = "danger"
+	overviewPageSize             = 500
+	overviewTodoPerCategoryLimit = 5
+	overviewTodoTotalLimit       = 20
+
+	DatabaseOverviewSectionInstances   = "instances"
+	DatabaseOverviewSectionPermissions = "permissions"
+	DatabaseOverviewSectionSQLRisk     = "sqlRisk"
+	DatabaseOverviewSectionBackup      = "backup"
+	DatabaseOverviewSectionInspection  = "inspection"
+	DatabaseOverviewSectionCapacity    = "capacity"
 )
 
+type DatabaseOverviewSectionScope struct {
+	Allowed            bool
+	RestrictToAllowed  bool
+	AllowedInstanceIDs []uint
+}
+
 type DatabaseOverviewRequest struct {
-	Environment            string `form:"environment"`
-	RestrictToAllowed      bool   `form:"-" json:"-"`
-	AllowedInstanceIDs     []uint `form:"-" json:"-"`
-	PermissionMode         string `form:"-" json:"-"`
-	PermissionRulesEnabled bool   `form:"-" json:"-"`
-	PermissionModeEnforced bool   `form:"-" json:"-"`
+	Environment            string                                  `form:"environment"`
+	RestrictToAllowed      bool                                    `form:"-" json:"-"`
+	AllowedInstanceIDs     []uint                                  `form:"-" json:"-"`
+	PermissionMode         string                                  `form:"-" json:"-"`
+	PermissionRulesEnabled bool                                    `form:"-" json:"-"`
+	PermissionModeEnforced bool                                    `form:"-" json:"-"`
+	SectionScopes          map[string]DatabaseOverviewSectionScope `form:"-" json:"-"`
 }
 
 type DatabaseOverviewMetric struct {
@@ -46,15 +66,22 @@ type DatabaseOverviewTodoItem struct {
 }
 
 type DatabaseOverviewVO struct {
-	GeneratedAt        string                      `json:"generatedAt"`
-	PermissionMode     string                      `json:"permissionMode"`
-	PermissionModeText string                      `json:"permissionModeText"`
-	InstanceSummary    []*DatabaseOverviewMetric   `json:"instanceSummary"`
-	PermissionSummary  []*DatabaseOverviewMetric   `json:"permissionSummary"`
-	SQLRiskSummary     []*DatabaseOverviewMetric   `json:"sqlRiskSummary"`
-	BackupSummary      []*DatabaseOverviewMetric   `json:"backupSummary"`
-	InspectionSummary  []*DatabaseOverviewMetric   `json:"inspectionSummary"`
-	TodoItems          []*DatabaseOverviewTodoItem `json:"todoItems"`
+	GeneratedAt            string                      `json:"generatedAt"`
+	Environment            string                      `json:"environment"`
+	PermissionMode         string                      `json:"permissionMode"`
+	PermissionModeText     string                      `json:"permissionModeText"`
+	PermissionRulesEnabled bool                        `json:"permissionRulesEnabled"`
+	PermissionModeEnforced bool                        `json:"permissionModeEnforced"`
+	SectionAccess          map[string]bool             `json:"sectionAccess"`
+	Available              map[string]bool             `json:"available"`
+	UnavailableReasons     map[string]string           `json:"unavailableReasons,omitempty"`
+	InstanceSummary        []*DatabaseOverviewMetric   `json:"instanceSummary"`
+	PermissionSummary      []*DatabaseOverviewMetric   `json:"permissionSummary"`
+	SQLRiskSummary         []*DatabaseOverviewMetric   `json:"sqlRiskSummary"`
+	BackupSummary          []*DatabaseOverviewMetric   `json:"backupSummary"`
+	InspectionSummary      []*DatabaseOverviewMetric   `json:"inspectionSummary"`
+	CapacitySummary        []*DatabaseOverviewMetric   `json:"capacitySummary"`
+	TodoItems              []*DatabaseOverviewTodoItem `json:"todoItems"`
 }
 
 func (uc *UseCase) GetOverview(ctx context.Context, req *DatabaseOverviewRequest) (*DatabaseOverviewVO, error) {
@@ -68,93 +95,330 @@ func (uc *UseCase) GetOverview(ctx context.Context, req *DatabaseOverviewRequest
 	req.PermissionMode = normalizeOverviewPermissionMode(req.PermissionMode)
 
 	now := time.Now()
-	instances, _, err := uc.instanceRepo.List(ctx, &DatabaseInstanceListRequest{
-		Page:              1,
-		PageSize:          10000,
-		Environment:       req.Environment,
-		RestrictToAllowed: req.RestrictToAllowed,
-		AllowedIDs:        req.AllowedInstanceIDs,
-	})
+	instances, err := uc.listOverviewInstances(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("查询数据库实例概览失败: %w", err)
 	}
 
-	audits, _ := uc.listOverviewAudits(ctx, req, now.Add(-24*time.Hour))
-	backupTasks, _ := uc.listOverviewBackupTasks(ctx, req)
-	backupRecords, _ := uc.listOverviewBackupRecords(ctx, req, now.AddDate(0, 0, -30))
-	inspectionReports, _ := uc.listOverviewInspectionReports(ctx, req)
+	sectionAccess := overviewSectionAccess(req)
+	available := map[string]bool{
+		DatabaseOverviewSectionInstances:   true,
+		DatabaseOverviewSectionPermissions: sectionAccess[DatabaseOverviewSectionPermissions],
+		DatabaseOverviewSectionSQLRisk:     sectionAccess[DatabaseOverviewSectionSQLRisk] && uc.auditRepo != nil,
+		DatabaseOverviewSectionBackup:      sectionAccess[DatabaseOverviewSectionBackup] && uc.backupTaskRepo != nil && uc.backupRecordRepo != nil,
+		DatabaseOverviewSectionInspection:  sectionAccess[DatabaseOverviewSectionInspection] && uc.inspectionReportRepo != nil,
+		DatabaseOverviewSectionCapacity:    sectionAccess[DatabaseOverviewSectionCapacity] && uc.capacitySnapshotRepo != nil,
+	}
+	unavailableReasons := make(map[string]string)
+	for section, ok := range available {
+		if !ok && sectionAccess[section] {
+			unavailableReasons[section] = "数据仓库未配置"
+		}
+	}
+
+	// The environment filter is resolved against instances first. Every
+	// downstream repository is then constrained to exactly those instance IDs,
+	// so cross-environment records can never bleed into an overview.
+	visibleInstanceIDs := overviewInstanceIDs(instances)
+
+	var audits []*DatabaseQueryAudit
+	if available[DatabaseOverviewSectionSQLRisk] {
+		scopedReq := overviewScopedRequest(req, DatabaseOverviewSectionSQLRisk, visibleInstanceIDs)
+		audits, err = uc.listOverviewAudits(ctx, &scopedReq, now.Add(-24*time.Hour))
+		if err != nil {
+			return nil, fmt.Errorf("查询 SQL 风险概览失败: %w", err)
+		}
+	}
+	var backupTasks []*DatabaseBackupTask
+	var backupRecords []*DatabaseBackupRecord
+	backupInstances := []*DatabaseInstance(nil)
+	if available[DatabaseOverviewSectionBackup] {
+		backupInstances = overviewScopedInstances(instances, overviewSectionScope(req, DatabaseOverviewSectionBackup))
+		scopedReq := overviewScopedRequest(req, DatabaseOverviewSectionBackup, visibleInstanceIDs)
+		backupTasks, err = uc.listOverviewBackupTasks(ctx, &scopedReq)
+		if err != nil {
+			return nil, fmt.Errorf("查询备份任务概览失败: %w", err)
+		}
+		backupRecords, err = uc.listOverviewBackupRecords(ctx, &scopedReq, now.AddDate(0, 0, -30))
+		if err != nil {
+			return nil, fmt.Errorf("查询备份记录概览失败: %w", err)
+		}
+	}
+	var inspectionReports []*DatabaseInspectionReport
+	inspectionInstances := []*DatabaseInstance(nil)
+	if available[DatabaseOverviewSectionInspection] {
+		inspectionInstances = overviewScopedInstances(instances, overviewSectionScope(req, DatabaseOverviewSectionInspection))
+		scopedReq := overviewScopedRequest(req, DatabaseOverviewSectionInspection, visibleInstanceIDs)
+		inspectionReports, err = uc.listOverviewInspectionReports(ctx, &scopedReq)
+		if err != nil {
+			return nil, fmt.Errorf("查询巡检概览失败: %w", err)
+		}
+	}
+	var capacityStats overviewCapacityStats
+	if available[DatabaseOverviewSectionCapacity] {
+		capacityInstances := overviewScopedInstances(instances, overviewSectionScope(req, DatabaseOverviewSectionCapacity))
+		capacityStats, err = uc.loadOverviewCapacityStats(ctx, capacityInstances, now)
+		if err != nil {
+			return nil, fmt.Errorf("查询容量概览失败: %w", err)
+		}
+	}
 
 	instanceStats := buildOverviewInstanceStats(instances, now)
-	backupStats := buildOverviewBackupStats(instances, backupTasks, backupRecords, now)
+	backupStats := buildOverviewBackupStats(backupInstances, backupTasks, backupRecords, now)
 	sqlStats := buildOverviewSQLStats(audits)
-	inspectionStats := buildOverviewInspectionStats(instances, inspectionReports)
+	inspectionStats := buildOverviewInspectionStats(inspectionInstances, inspectionReports)
 
 	overview := &DatabaseOverviewVO{
-		GeneratedAt:        now.Format("2006-01-02 15:04:05"),
-		PermissionMode:     req.PermissionMode,
-		PermissionModeText: overviewPermissionModeText(req.PermissionMode),
-		InstanceSummary:    buildOverviewInstanceMetrics(instanceStats),
-		PermissionSummary:  buildOverviewPermissionMetrics(req),
-		SQLRiskSummary:     buildOverviewSQLMetrics(sqlStats),
-		BackupSummary:      buildOverviewBackupMetrics(backupStats),
-		InspectionSummary:  buildOverviewInspectionMetrics(inspectionStats),
+		GeneratedAt:            now.Format("2006-01-02 15:04:05"),
+		Environment:            req.Environment,
+		PermissionMode:         req.PermissionMode,
+		PermissionModeText:     overviewPermissionModeText(req.PermissionMode),
+		PermissionRulesEnabled: req.PermissionRulesEnabled,
+		PermissionModeEnforced: req.PermissionModeEnforced,
+		SectionAccess:          sectionAccess,
+		Available:              available,
+		UnavailableReasons:     unavailableReasons,
+		InstanceSummary:        buildOverviewInstanceMetrics(instanceStats),
 	}
-	overview.TodoItems = buildOverviewTodoItems(req, instanceStats, sqlStats, backupStats, inspectionStats)
+	if available[DatabaseOverviewSectionPermissions] {
+		overview.PermissionSummary = buildOverviewPermissionMetrics(req)
+	}
+	if available[DatabaseOverviewSectionSQLRisk] {
+		overview.SQLRiskSummary = buildOverviewSQLMetrics(sqlStats)
+	}
+	if available[DatabaseOverviewSectionBackup] {
+		overview.BackupSummary = buildOverviewBackupMetrics(backupStats)
+	}
+	if available[DatabaseOverviewSectionInspection] {
+		overview.InspectionSummary = buildOverviewInspectionMetrics(inspectionStats)
+	}
+	if available[DatabaseOverviewSectionCapacity] {
+		overview.CapacitySummary = buildOverviewCapacityMetrics(capacityStats)
+	}
+	overview.TodoItems = buildOverviewTodoItems(req, now, instances, sqlStats, backupInstances, backupTasks, backupRecords, backupStats, inspectionInstances, inspectionReports, capacityStats, available)
 	return overview, nil
+}
+
+func overviewSectionAccess(req *DatabaseOverviewRequest) map[string]bool {
+	result := map[string]bool{
+		DatabaseOverviewSectionInstances:   true,
+		DatabaseOverviewSectionPermissions: true,
+		DatabaseOverviewSectionSQLRisk:     true,
+		DatabaseOverviewSectionBackup:      true,
+		DatabaseOverviewSectionInspection:  true,
+		DatabaseOverviewSectionCapacity:    true,
+	}
+	if req == nil || req.SectionScopes == nil {
+		return result
+	}
+	for _, section := range []string{
+		DatabaseOverviewSectionPermissions,
+		DatabaseOverviewSectionSQLRisk,
+		DatabaseOverviewSectionBackup,
+		DatabaseOverviewSectionInspection,
+		DatabaseOverviewSectionCapacity,
+	} {
+		scope, ok := req.SectionScopes[section]
+		result[section] = ok && scope.Allowed
+	}
+	return result
+}
+
+func overviewSectionScope(req *DatabaseOverviewRequest, section string) DatabaseOverviewSectionScope {
+	if req == nil || req.SectionScopes == nil {
+		return DatabaseOverviewSectionScope{Allowed: true}
+	}
+	return req.SectionScopes[section]
+}
+
+func overviewScopedRequest(req *DatabaseOverviewRequest, section string, visibleInstanceIDs []uint) DatabaseOverviewRequest {
+	result := *req
+	result.RestrictToAllowed = true
+	result.AllowedInstanceIDs = append([]uint(nil), visibleInstanceIDs...)
+	scope := overviewSectionScope(req, section)
+	if scope.RestrictToAllowed {
+		result.AllowedInstanceIDs = intersectOverviewInstanceIDs(result.AllowedInstanceIDs, scope.AllowedInstanceIDs)
+	}
+	return result
+}
+
+func overviewScopedInstances(instances []*DatabaseInstance, scope DatabaseOverviewSectionScope) []*DatabaseInstance {
+	if !scope.RestrictToAllowed {
+		return instances
+	}
+	allowed := make(map[uint]struct{}, len(scope.AllowedInstanceIDs))
+	for _, id := range scope.AllowedInstanceIDs {
+		allowed[id] = struct{}{}
+	}
+	result := make([]*DatabaseInstance, 0, len(instances))
+	seen := make(map[uint]struct{}, len(instances))
+	for _, item := range instances {
+		if item == nil {
+			continue
+		}
+		if _, ok := allowed[item.ID]; !ok {
+			continue
+		}
+		if _, duplicate := seen[item.ID]; duplicate {
+			continue
+		}
+		seen[item.ID] = struct{}{}
+		result = append(result, item)
+	}
+	return result
+}
+
+func intersectOverviewInstanceIDs(left, right []uint) []uint {
+	rightSet := make(map[uint]struct{}, len(right))
+	for _, id := range right {
+		rightSet[id] = struct{}{}
+	}
+	result := make([]uint, 0, len(left))
+	for _, id := range left {
+		if _, ok := rightSet[id]; ok {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+
+func overviewInstanceIDs(instances []*DatabaseInstance) []uint {
+	ids := make([]uint, 0, len(instances))
+	for _, item := range instances {
+		if item != nil && item.ID > 0 {
+			ids = append(ids, item.ID)
+		}
+	}
+	return ids
+}
+
+func (uc *UseCase) listOverviewInstances(ctx context.Context, req *DatabaseOverviewRequest) ([]*DatabaseInstance, error) {
+	result := make([]*DatabaseInstance, 0)
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, total, err := uc.instanceRepo.List(ctx, &DatabaseInstanceListRequest{
+			Page:              page,
+			PageSize:          overviewPageSize,
+			Environment:       req.Environment,
+			RestrictToAllowed: req.RestrictToAllowed,
+			AllowedIDs:        req.AllowedInstanceIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, items...)
+		if overviewPageComplete(len(result), len(items), total) {
+			return result, nil
+		}
+	}
 }
 
 func (uc *UseCase) listOverviewAudits(ctx context.Context, req *DatabaseOverviewRequest, since time.Time) ([]*DatabaseQueryAudit, error) {
 	if uc == nil || uc.auditRepo == nil {
 		return nil, nil
 	}
-	items, _, err := uc.auditRepo.List(ctx, &DatabaseQueryAuditListRequest{
-		Page:               1,
-		PageSize:           5000,
-		StartTime:          since.Format("2006-01-02 15:04:05"),
-		RestrictToAllowed:  req.RestrictToAllowed,
-		AllowedInstanceIDs: req.AllowedInstanceIDs,
-	})
-	return items, err
+	result := make([]*DatabaseQueryAudit, 0)
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, total, err := uc.auditRepo.List(ctx, &DatabaseQueryAuditListRequest{
+			Page:               page,
+			PageSize:           overviewPageSize,
+			StartTime:          since.Format("2006-01-02 15:04:05"),
+			RestrictToAllowed:  req.RestrictToAllowed,
+			AllowedInstanceIDs: req.AllowedInstanceIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, items...)
+		if overviewPageComplete(len(result), len(items), total) {
+			return result, nil
+		}
+	}
 }
 
 func (uc *UseCase) listOverviewBackupTasks(ctx context.Context, req *DatabaseOverviewRequest) ([]*DatabaseBackupTask, error) {
 	if uc == nil || uc.backupTaskRepo == nil {
 		return nil, nil
 	}
-	items, _, err := uc.backupTaskRepo.List(ctx, &DatabaseBackupTaskListRequest{
-		Page:               1,
-		PageSize:           5000,
-		RestrictToAllowed:  req.RestrictToAllowed,
-		AllowedInstanceIDs: req.AllowedInstanceIDs,
-	})
-	return items, err
+	result := make([]*DatabaseBackupTask, 0)
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, total, err := uc.backupTaskRepo.List(ctx, &DatabaseBackupTaskListRequest{
+			Page:               page,
+			PageSize:           overviewPageSize,
+			RestrictToAllowed:  req.RestrictToAllowed,
+			AllowedInstanceIDs: req.AllowedInstanceIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, items...)
+		if overviewPageComplete(len(result), len(items), total) {
+			return result, nil
+		}
+	}
 }
 
 func (uc *UseCase) listOverviewBackupRecords(ctx context.Context, req *DatabaseOverviewRequest, since time.Time) ([]*DatabaseBackupRecord, error) {
 	if uc == nil || uc.backupRecordRepo == nil {
 		return nil, nil
 	}
-	items, _, err := uc.backupRecordRepo.List(ctx, &DatabaseBackupRecordListRequest{
-		Page:               1,
-		PageSize:           5000,
-		DateFrom:           since.Format("2006-01-02 15:04:05"),
-		RestrictToAllowed:  req.RestrictToAllowed,
-		AllowedInstanceIDs: req.AllowedInstanceIDs,
-	})
-	return items, err
+	result := make([]*DatabaseBackupRecord, 0)
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, total, err := uc.backupRecordRepo.List(ctx, &DatabaseBackupRecordListRequest{
+			Page:               page,
+			PageSize:           overviewPageSize,
+			DateFrom:           since.Format("2006-01-02 15:04:05"),
+			RestrictToAllowed:  req.RestrictToAllowed,
+			AllowedInstanceIDs: req.AllowedInstanceIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, items...)
+		if overviewPageComplete(len(result), len(items), total) {
+			return result, nil
+		}
+	}
 }
 
 func (uc *UseCase) listOverviewInspectionReports(ctx context.Context, req *DatabaseOverviewRequest) ([]*DatabaseInspectionReport, error) {
 	if uc == nil || uc.inspectionReportRepo == nil {
 		return nil, nil
 	}
-	items, _, err := uc.inspectionReportRepo.List(ctx, &DatabaseInspectionReportListRequest{
-		Page:               1,
-		PageSize:           5000,
-		RestrictToAllowed:  req.RestrictToAllowed,
-		AllowedInstanceIDs: req.AllowedInstanceIDs,
-	})
-	return items, err
+	result := make([]*DatabaseInspectionReport, 0)
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, total, err := uc.inspectionReportRepo.List(ctx, &DatabaseInspectionReportListRequest{
+			Page:               page,
+			PageSize:           overviewPageSize,
+			RestrictToAllowed:  req.RestrictToAllowed,
+			AllowedInstanceIDs: req.AllowedInstanceIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, items...)
+		if overviewPageComplete(len(result), len(items), total) {
+			return result, nil
+		}
+	}
+}
+
+func overviewPageComplete(loaded, pageItems int, total int64) bool {
+	return pageItems == 0 || int64(loaded) >= total
 }
 
 type overviewInstanceStats struct {
@@ -178,15 +442,15 @@ func buildOverviewInstanceStats(instances []*DatabaseInstance, now time.Time) ov
 			stats.disabled++
 		} else {
 			stats.enabled++
+			if item.LastSyncAt == nil || item.LastSyncAt.Before(cutoff) {
+				stats.staleSync++
+			}
+			if item.LastTestAt == nil {
+				stats.neverTested++
+			}
 		}
 		if isProductionEnvironment(item.Environment) {
 			stats.production++
-		}
-		if item.LastSyncAt == nil || item.LastSyncAt.Before(cutoff) {
-			stats.staleSync++
-		}
-		if item.LastTestAt == nil {
-			stats.neverTested++
 		}
 	}
 	return stats
@@ -309,6 +573,50 @@ type overviewInspectionStats struct {
 	instancesWithoutReport int64
 }
 
+type overviewCapacityStats struct {
+	trackedInstances int64
+	missingSnapshots int64
+	staleSnapshots   int64
+	totalSizeBytes   int64
+	missingItems     []*DatabaseInstance
+	staleItems       []*DatabaseInstance
+}
+
+func (uc *UseCase) loadOverviewCapacityStats(ctx context.Context, instances []*DatabaseInstance, now time.Time) (overviewCapacityStats, error) {
+	var stats overviewCapacityStats
+	staleBefore := now.Add(-24 * time.Hour)
+	// CapacitySnapshotRepo currently exposes only per-instance latest reads.
+	// Keep this bounded to the already environment/permission-scoped instance
+	// set and surface every repository error; a future aggregate query can
+	// replace this without changing the response contract.
+	for _, instance := range instances {
+		if instance == nil || instance.ID == 0 || strings.TrimSpace(instance.Status) == DatabaseInstanceStatusDisabled {
+			continue
+		}
+		latest, err := uc.capacitySnapshotRepo.LatestInstance(ctx, instance.ID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				stats.missingSnapshots++
+				stats.missingItems = append(stats.missingItems, instance)
+				continue
+			}
+			return overviewCapacityStats{}, err
+		}
+		if latest == nil {
+			stats.missingSnapshots++
+			stats.missingItems = append(stats.missingItems, instance)
+			continue
+		}
+		stats.trackedInstances++
+		stats.totalSizeBytes += latest.TotalSizeBytes
+		if latest.CollectedAt.IsZero() || latest.CollectedAt.Before(staleBefore) {
+			stats.staleSnapshots++
+			stats.staleItems = append(stats.staleItems, instance)
+		}
+	}
+	return stats, nil
+}
+
 func buildOverviewInspectionStats(instances []*DatabaseInstance, reports []*DatabaseInspectionReport) overviewInspectionStats {
 	latestByInstance := make(map[uint]*DatabaseInspectionReport)
 	var stats overviewInspectionStats
@@ -345,9 +653,9 @@ func buildOverviewInstanceMetrics(stats overviewInstanceStats) []*DatabaseOvervi
 	return []*DatabaseOverviewMetric{
 		overviewMetric("instance_total", "实例总数", stats.total, overviewStatusInfo, "当前可见数据库实例数", "instances"),
 		overviewMetric("instance_enabled", "启用实例", stats.enabled, overviewStatusSuccess, "处于启用状态的实例", "instances"),
-		overviewMetric("instance_prod", "生产实例", stats.production, overviewStatusWarning, "环境标记为生产的实例", "instances"),
-		overviewMetric("instance_stale_sync", "结构未同步", stats.staleSync, overviewCountStatus(stats.staleSync), "从未同步或超过 7 天未同步结构", "schemas"),
-		overviewMetric("instance_never_tested", "未测试连接", stats.neverTested, overviewCountStatus(stats.neverTested), "从未执行连接测试的实例", "instances"),
+		overviewMetric("instance_prod", "生产实例", stats.production, overviewStatusInfo, "环境标记为生产的实例（分类计数，不代表风险）", "instances"),
+		overviewMetric("instance_stale_sync", "结构未同步", stats.staleSync, overviewCountStatus(stats.staleSync), "启用实例中从未同步或超过 7 天未同步结构的数量", "schemas"),
+		overviewMetric("instance_never_tested", "未测试连接", stats.neverTested, overviewCountStatus(stats.neverTested), "启用实例中从未执行连接测试的数量", "instances"),
 	}
 }
 
@@ -411,38 +719,179 @@ func buildOverviewInspectionMetrics(stats overviewInspectionStats) []*DatabaseOv
 	}
 }
 
-func buildOverviewTodoItems(req *DatabaseOverviewRequest, instances overviewInstanceStats, sql overviewSQLStats, backup overviewBackupStats, inspection overviewInspectionStats) []*DatabaseOverviewTodoItem {
+func buildOverviewCapacityMetrics(stats overviewCapacityStats) []*DatabaseOverviewMetric {
+	return []*DatabaseOverviewMetric{
+		overviewTextMetricWithValue("capacity_total_bytes", "实例总容量", stats.totalSizeBytes, humanizeBytes(stats.totalSizeBytes), overviewStatusInfo, "当前可见实例最近一次容量采样之和", "capacity"),
+		overviewMetric("capacity_tracked_instances", "已采样实例", stats.trackedInstances, overviewStatusSuccess, "已生成容量采样的启用实例数", "capacity"),
+		overviewMetric("capacity_missing", "未采样实例", stats.missingSnapshots, overviewCountStatus(stats.missingSnapshots), "尚无容量采样的启用实例数", "capacity"),
+		overviewMetric("capacity_stale", "采样滞后", stats.staleSnapshots, overviewCountStatus(stats.staleSnapshots), "最近容量采样超过 24 小时的实例数", "capacity"),
+	}
+}
+
+func buildOverviewTodoItems(
+	req *DatabaseOverviewRequest,
+	now time.Time,
+	instances []*DatabaseInstance,
+	sql overviewSQLStats,
+	backupInstances []*DatabaseInstance,
+	backupTasks []*DatabaseBackupTask,
+	backupRecords []*DatabaseBackupRecord,
+	backup overviewBackupStats,
+	inspectionInstances []*DatabaseInstance,
+	inspectionReports []*DatabaseInspectionReport,
+	capacity overviewCapacityStats,
+	available map[string]bool,
+) []*DatabaseOverviewTodoItem {
 	items := make([]*DatabaseOverviewTodoItem, 0)
-	if req.PermissionMode != "whitelist" && !req.PermissionRulesEnabled {
-		items = append(items, overviewTodo("permission_not_enforced", DatabaseQueryRiskHigh, "实例权限未形成白名单收敛", "当前为兼容模式且没有授权规则，非 admin 用户不会按实例级权限收敛。", "permissions"))
+	if available[DatabaseOverviewSectionPermissions] && !req.PermissionModeEnforced {
+		items = append(items, overviewTodo("permission_not_enforced", DatabaseQueryRiskHigh, "实例权限未形成白名单收敛", "实例权限当前未按对象授权规则收敛，非 admin 用户可能拥有兼容模式的默认访问范围。", "permissions"))
 	}
-	if instances.staleSync > 0 {
-		items = append(items, overviewTodo("instance_stale_sync", DatabaseQueryRiskMedium, "处理结构同步滞后的实例", fmt.Sprintf("%d 个实例从未同步或超过 7 天未同步结构。", instances.staleSync), "schemas"))
+	items = append(items, buildOverviewInstanceFreshnessTodos(instances, now)...)
+	if available[DatabaseOverviewSectionBackup] {
+		items = append(items, buildOverviewBackupInstanceTodos(backupInstances, backupTasks, backupRecords, now)...)
 	}
-	if backup.instancesWithoutTask > 0 {
-		items = append(items, overviewTodo("backup_without_task", DatabaseQueryRiskHigh, "为可备份实例配置备份任务", fmt.Sprintf("%d 个启用实例已支持备份但尚未配置备份任务。", backup.instancesWithoutTask), "backup"))
-	}
-	if backup.noRecentSuccess > 0 {
-		items = append(items, overviewTodo("backup_no_recent_success", DatabaseQueryRiskHigh, "检查最近无成功备份的实例", fmt.Sprintf("%d 个实例最近 7 天没有成功备份记录。", backup.noRecentSuccess), "backup"))
-	}
-	if backup.recentFailedRecords > 0 || backup.verifyFailedRecords > 0 {
+	if available[DatabaseOverviewSectionBackup] && (backup.recentFailedRecords > 0 || backup.verifyFailedRecords > 0) {
 		items = append(items, overviewTodo("backup_failed", DatabaseQueryRiskHigh, "处理备份失败或校验失败记录", fmt.Sprintf("最近 7 天备份失败 %d 条，文件校验失败 %d 条。", backup.recentFailedRecords, backup.verifyFailedRecords), "backup"))
 	}
-	if backup.restoreUntestedRecords > 0 {
+	if available[DatabaseOverviewSectionBackup] && backup.restoreUntestedRecords > 0 {
 		items = append(items, overviewTodo("backup_restore_untested", DatabaseQueryRiskMedium, "补齐备份恢复演练", fmt.Sprintf("%d 条成功备份尚未恢复演练成功。", backup.restoreUntestedRecords), "backup"))
 	}
-	if sql.denied > 0 || sql.failed > 0 || sql.highRisk > 0 {
+	if available[DatabaseOverviewSectionSQLRisk] && (sql.denied > 0 || sql.failed > 0 || sql.highRisk > 0) {
 		items = append(items, overviewTodo("sql_risk_24h", DatabaseQueryRiskMedium, "复核最近 24 小时 SQL 风险", fmt.Sprintf("拦截 %d 条，失败 %d 条，高风险 %d 条。", sql.denied, sql.failed, sql.highRisk), "audit"))
 	}
-	if inspection.instancesWithoutReport > 0 {
-		items = append(items, overviewTodo("inspection_without_report", DatabaseQueryRiskMedium, "为启用实例生成巡检报告", fmt.Sprintf("%d 个启用实例尚未生成巡检报告。", inspection.instancesWithoutReport), "inspection"))
+	if available[DatabaseOverviewSectionInspection] {
+		items = append(items, buildOverviewInspectionInstanceTodos(inspectionInstances, inspectionReports)...)
 	}
-	if inspection.failedReports > 0 || inspection.highRiskReports > 0 || inspection.lowScoreReports > 0 {
-		items = append(items, overviewTodo("inspection_risk", DatabaseQueryRiskHigh, "处理巡检高风险项", fmt.Sprintf("失败报告 %d 份，高风险报告 %d 份，健康分低报告 %d 份。", inspection.failedReports, inspection.highRiskReports, inspection.lowScoreReports), "inspection"))
+	if available[DatabaseOverviewSectionCapacity] {
+		items = append(items, buildOverviewCapacityInstanceTodos(capacity)...)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		return overviewSeverityRank(items[i].Severity) > overviewSeverityRank(items[j].Severity)
 	})
+	if len(items) > overviewTodoTotalLimit {
+		items = items[:overviewTodoTotalLimit]
+	}
+	return items
+}
+
+func buildOverviewInstanceFreshnessTodos(instances []*DatabaseInstance, now time.Time) []*DatabaseOverviewTodoItem {
+	items := make([]*DatabaseOverviewTodoItem, 0, overviewTodoPerCategoryLimit*2)
+	staleCount, untestedCount := 0, 0
+	staleBefore := now.AddDate(0, 0, -7)
+	for _, instance := range instances {
+		if instance == nil || strings.TrimSpace(instance.Status) == DatabaseInstanceStatusDisabled {
+			continue
+		}
+		if staleCount < overviewTodoPerCategoryLimit && (instance.LastSyncAt == nil || instance.LastSyncAt.Before(staleBefore)) {
+			detail := "从未同步元数据"
+			if instance.LastSyncAt != nil {
+				detail = "最近同步于 " + instance.LastSyncAt.Format("2006-01-02 15:04:05")
+			}
+			items = append(items, overviewInstanceTodo("instance_stale_sync", instance, DatabaseQueryRiskMedium, "同步实例结构："+instance.Name, detail+"，请进入结构页执行同步。", "schemas"))
+			staleCount++
+		}
+		if untestedCount < overviewTodoPerCategoryLimit && instance.LastTestAt == nil {
+			items = append(items, overviewInstanceTodo("instance_never_tested", instance, DatabaseQueryRiskMedium, "测试实例连接："+instance.Name, "该实例从未完成连接测试，请在实例列表验证连接可用性。", "instances"))
+			untestedCount++
+		}
+	}
+	return items
+}
+
+func buildOverviewBackupInstanceTodos(instances []*DatabaseInstance, tasks []*DatabaseBackupTask, records []*DatabaseBackupRecord, now time.Time) []*DatabaseOverviewTodoItem {
+	taskInstanceIDs := make(map[uint]struct{})
+	recentSuccessInstanceIDs := make(map[uint]struct{})
+	for _, task := range tasks {
+		if task != nil {
+			taskInstanceIDs[task.InstanceID] = struct{}{}
+		}
+	}
+	recentBefore := now.AddDate(0, 0, -7)
+	for _, record := range records {
+		if record == nil || record.Status != DatabaseBackupStatusSuccess {
+			continue
+		}
+		if record.CreatedAt.After(recentBefore) || (record.FinishedAt != nil && record.FinishedAt.After(recentBefore)) {
+			recentSuccessInstanceIDs[record.InstanceID] = struct{}{}
+		}
+	}
+	items := make([]*DatabaseOverviewTodoItem, 0, overviewTodoPerCategoryLimit*2)
+	withoutTaskCount, noSuccessCount := 0, 0
+	for _, instance := range instances {
+		if instance == nil || strings.TrimSpace(instance.Status) == DatabaseInstanceStatusDisabled || !supportsBackupTask(instance.DBType) {
+			continue
+		}
+		if _, ok := taskInstanceIDs[instance.ID]; !ok {
+			if withoutTaskCount < overviewTodoPerCategoryLimit {
+				items = append(items, overviewInstanceTodo("backup_without_task", instance, DatabaseQueryRiskHigh, "配置实例备份："+instance.Name, "该实例已支持备份但尚未配置备份任务。", "backup"))
+				withoutTaskCount++
+			}
+			continue
+		}
+		if _, ok := recentSuccessInstanceIDs[instance.ID]; !ok && noSuccessCount < overviewTodoPerCategoryLimit {
+			items = append(items, overviewInstanceTodo("backup_no_recent_success", instance, DatabaseQueryRiskHigh, "检查实例备份："+instance.Name, "该实例最近 7 天没有成功备份记录。", "backup"))
+			noSuccessCount++
+		}
+	}
+	return items
+}
+
+func buildOverviewInspectionInstanceTodos(instances []*DatabaseInstance, reports []*DatabaseInspectionReport) []*DatabaseOverviewTodoItem {
+	latestByInstance := make(map[uint]*DatabaseInspectionReport)
+	for _, report := range reports {
+		if report == nil {
+			continue
+		}
+		if existing := latestByInstance[report.InstanceID]; existing == nil || report.CreatedAt.After(existing.CreatedAt) {
+			latestByInstance[report.InstanceID] = report
+		}
+	}
+	items := make([]*DatabaseOverviewTodoItem, 0, overviewTodoPerCategoryLimit*2)
+	missingCount, riskCount := 0, 0
+	for _, instance := range instances {
+		if instance == nil || strings.TrimSpace(instance.Status) == DatabaseInstanceStatusDisabled {
+			continue
+		}
+		report := latestByInstance[instance.ID]
+		if report == nil {
+			if missingCount < overviewTodoPerCategoryLimit {
+				items = append(items, overviewInstanceTodo("inspection_without_report", instance, DatabaseQueryRiskMedium, "生成实例巡检："+instance.Name, "该实例尚无巡检报告。", "inspection"))
+				missingCount++
+			}
+			continue
+		}
+		risky := report.Status == DatabaseBackupStatusFailed || isHighOverviewRisk(report.RiskLevel) || (report.Status == DatabaseBackupStatusSuccess && report.HealthScore > 0 && report.HealthScore < 80)
+		if !risky || riskCount >= overviewTodoPerCategoryLimit {
+			continue
+		}
+		severity := DatabaseQueryRiskMedium
+		if report.Status == DatabaseBackupStatusFailed || isHighOverviewRisk(report.RiskLevel) {
+			severity = DatabaseQueryRiskHigh
+		}
+		description := strings.TrimSpace(report.Summary)
+		if description == "" {
+			description = fmt.Sprintf("最新巡检状态 %s，健康分 %d，风险等级 %s。", BackupStatusText(report.Status), report.HealthScore, QueryRiskLevelText(report.RiskLevel))
+		}
+		items = append(items, overviewInstanceTodo("inspection_risk", instance, severity, "处理实例巡检风险："+instance.Name, description, "inspection"))
+		riskCount++
+	}
+	return items
+}
+
+func buildOverviewCapacityInstanceTodos(capacity overviewCapacityStats) []*DatabaseOverviewTodoItem {
+	items := make([]*DatabaseOverviewTodoItem, 0, overviewTodoPerCategoryLimit*2)
+	for index, instance := range capacity.missingItems {
+		if index >= overviewTodoPerCategoryLimit {
+			break
+		}
+		items = append(items, overviewInstanceTodo("capacity_missing", instance, DatabaseQueryRiskMedium, "采集实例容量："+instance.Name, "该实例尚无容量采样。", "capacity"))
+	}
+	for index, instance := range capacity.staleItems {
+		if index >= overviewTodoPerCategoryLimit {
+			break
+		}
+		items = append(items, overviewInstanceTodo("capacity_stale", instance, DatabaseQueryRiskMedium, "刷新实例容量："+instance.Name, "该实例最近容量采样已超过 24 小时。", "capacity"))
+	}
 	return items
 }
 
@@ -484,6 +933,17 @@ func overviewTodo(key, severity, title, description, link string) *DatabaseOverv
 	}
 }
 
+func overviewInstanceTodo(key string, instance *DatabaseInstance, severity, title, description, link string) *DatabaseOverviewTodoItem {
+	item := overviewTodo(key, severity, title, description, link)
+	if instance == nil {
+		return item
+	}
+	item.Key = fmt.Sprintf("%s:%d", key, instance.ID)
+	item.InstanceID = instance.ID
+	item.InstanceName = instance.Name
+	return item
+}
+
 func overviewCountStatus(value int64) string {
 	if value > 0 {
 		return overviewStatusWarning
@@ -501,19 +961,19 @@ func isHighOverviewRisk(riskLevel string) bool {
 }
 
 func normalizeOverviewPermissionMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "whitelist":
-		return "whitelist"
-	default:
-		return "compat"
-	}
+	normalized, _ := ParseDatabasePermissionMode(mode)
+	return normalized
 }
 
 func overviewPermissionModeText(mode string) string {
-	if normalizeOverviewPermissionMode(mode) == "whitelist" {
+	switch normalizeOverviewPermissionMode(mode) {
+	case DatabasePermissionModeWhitelist:
 		return "白名单模式"
+	case DatabasePermissionModeOpenCompat:
+		return "开放兼容模式"
+	default:
+		return "自动兼容模式"
 	}
-	return "兼容模式"
 }
 
 func overviewSeverityRank(severity string) int {

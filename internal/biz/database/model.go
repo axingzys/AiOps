@@ -206,6 +206,8 @@ const (
 	DatabaseRunnerJobTypePgBaseBackup                = "pg_basebackup"
 	DatabaseRunnerJobTypePgBaseBackupRestore         = "pg_basebackup_restore"
 	DatabaseRunnerJobTypeMySQLSyntheticFull          = "mysql_synthetic_full"
+	DatabaseRunnerJobTypeProtectionBootstrap         = "protection_bootstrap"
+	DatabaseRunnerJobTypePostgresSourceAccess        = "postgres_source_access"
 	DatabaseRunnerJobStatusQueued                    = "queued"
 	DatabaseRunnerJobStatusRunning                   = "running"
 	DatabaseRunnerJobStatusSuccess                   = "success"
@@ -229,8 +231,26 @@ const (
 	DatabaseRunnerAllowedCommandBarmanRestore        = "barman_restore"
 	DatabaseRunnerAllowedCommandPgBaseBackup         = "pg_basebackup"
 	DatabaseRunnerAllowedCommandPgBaseBackupRestore  = "pg_basebackup_restore"
+	DatabaseRunnerAllowedCommandPostgresSourceAccess = "postgres_source_access"
 	DatabaseRunnerAllowedCommandReplicaPauseApply    = "replica_pause_apply"
 	DatabaseRunnerAllowedCommandReplicaResumeApply   = "replica_resume_apply"
+
+	DatabaseProtectionBootstrapStatusPending  = "pending"
+	DatabaseProtectionBootstrapStatusRunning  = "running"
+	DatabaseProtectionBootstrapStatusReady    = "ready"
+	DatabaseProtectionBootstrapStatusBlocked  = "blocked"
+	DatabaseProtectionBootstrapStatusFailed   = "failed"
+	DatabaseProtectionBootstrapStatusCanceled = "canceled"
+
+	DatabaseProtectionBootstrapStepPrecheck          = "precheck"
+	DatabaseProtectionBootstrapStepApplyPolicy       = "apply_policy"
+	DatabaseProtectionBootstrapStepRunFull           = "run_full_backup"
+	DatabaseProtectionBootstrapStepCatchUpBinlog     = "catch_up_binlog"
+	DatabaseProtectionBootstrapStepBarmanCheck       = "barman_check"
+	DatabaseProtectionBootstrapStepSyncBarmanCatalog = "sync_barman_catalog"
+	DatabaseProtectionBootstrapStepSyncWAL           = "sync_wal"
+	DatabaseProtectionBootstrapStepRestorePlan       = "generate_restore_plan"
+	DatabaseProtectionBootstrapStepProfile           = "refresh_profile"
 
 	DatabaseBarmanServerStatusPending  = "pending"
 	DatabaseBarmanServerStatusHealthy  = "healthy"
@@ -245,6 +265,7 @@ const (
 	DatabaseBackupChainStatusUnsupported        = "unsupported"
 
 	DatabaseLogChainStatusComplete                 = "complete"
+	DatabaseLogChainStatusWaitingBaseBackup        = "waiting_base_backup"
 	DatabaseLogChainStatusMissingBinlog            = "missing_binlog"
 	DatabaseLogChainStatusMissingWAL               = "missing_wal"
 	DatabaseLogChainStatusTimelineGap              = "timeline_gap"
@@ -329,6 +350,17 @@ const (
 	DatabaseReplicationCheckTriggerBatch               = "batch"
 	DatabaseReplicationCheckTriggerScheduler           = "scheduler"
 	DatabaseReplicationCheckTriggerTopologyAutoRefresh = "topology_auto_refresh"
+	DatabaseReplicationCheckSchedulerOperatorName      = "system-replication-scheduler"
+	DatabaseReplicationCheckAuditSQLType               = "REPLICATION_CHECK"
+
+	// Replication check retention classes are assigned when a check is written.
+	// Existing rows deliberately default to legacy so an additive migration never
+	// makes historical evidence eligible for the short routine retention window.
+	DatabaseReplicationCheckRetentionRoutine     = "routine"
+	DatabaseReplicationCheckRetentionAbnormal    = "abnormal"
+	DatabaseReplicationCheckRetentionManual      = "manual"
+	DatabaseReplicationCheckRetentionStateChange = "state_change"
+	DatabaseReplicationCheckRetentionLegacy      = "legacy"
 
 	DatabaseReplicaApplyStateRunning = "running"
 	DatabaseReplicaApplyStatePaused  = "paused"
@@ -377,24 +409,29 @@ const (
 // DatabaseInstance 数据库实例资产
 type DatabaseInstance struct {
 	gorm.Model
-	Name             string     `gorm:"type:varchar(100);not null;comment:实例名称" json:"name"`
-	DBType           string     `gorm:"column:db_type;type:varchar(30);not null;index;comment:数据库类型" json:"dbType"`
-	Engine           string     `gorm:"type:varchar(50);comment:数据库引擎" json:"engine"`
-	Version          string     `gorm:"type:varchar(120);comment:数据库版本" json:"version"`
-	Host             string     `gorm:"type:varchar(255);not null;comment:主机地址" json:"host"`
-	Port             int        `gorm:"type:int;not null;comment:端口" json:"port"`
-	DefaultDatabase  string     `gorm:"column:default_database;type:varchar(120);comment:默认库" json:"defaultDatabase"`
-	CredentialID     uint       `gorm:"column:credential_id;not null;index;comment:凭据ID" json:"credentialId"`
-	TLSEnabled       bool       `gorm:"column:tls_enabled;default:false;comment:是否启用TLS" json:"tlsEnabled"`
-	ConnectionParams string     `gorm:"column:connection_params;type:text;comment:连接参数JSON" json:"connectionParams"`
-	Status           string     `gorm:"type:varchar(20);default:'enabled';index;comment:状态 enabled/disabled" json:"status"`
-	Environment      string     `gorm:"type:varchar(50);index;comment:环境" json:"environment"`
-	BusinessSystem   string     `gorm:"column:business_system;type:varchar(100);comment:业务系统" json:"businessSystem"`
-	Owner            string     `gorm:"type:varchar(100);comment:负责人" json:"owner"`
-	Tags             string     `gorm:"type:varchar(500);comment:标签，逗号分隔" json:"tags"`
-	Remark           string     `gorm:"type:varchar(500);comment:备注" json:"remark"`
-	LastTestAt       *time.Time `gorm:"column:last_test_at;comment:最近测试时间" json:"lastTestAt,omitempty"`
-	LastSyncAt       *time.Time `gorm:"column:last_sync_at;comment:最近同步时间" json:"lastSyncAt,omitempty"`
+	ShowAllDatabases         bool       `gorm:"not null;default:false" json:"showAllDatabases"`
+	ShowTemplateDatabases    bool       `gorm:"not null;default:false" json:"showTemplateDatabases"`
+	ShowUnavailableDatabases bool       `gorm:"not null;default:false" json:"showUnavailableDatabases"`
+	ConnectionDatabase       string     `gorm:"-" json:"-"`
+	Name                     string     `gorm:"type:varchar(100);not null;comment:实例名称" json:"name"`
+	DBType                   string     `gorm:"column:db_type;type:varchar(30);not null;index;comment:数据库类型" json:"dbType"`
+	Engine                   string     `gorm:"type:varchar(50);comment:数据库引擎" json:"engine"`
+	Version                  string     `gorm:"type:varchar(255);comment:数据库短版本" json:"version"`
+	VersionDetail            string     `gorm:"column:version_detail;type:text;comment:数据库完整版本信息" json:"versionDetail"`
+	Host                     string     `gorm:"type:varchar(255);not null;comment:主机地址" json:"host"`
+	Port                     int        `gorm:"type:int;not null;comment:端口" json:"port"`
+	DefaultDatabase          string     `gorm:"column:default_database;type:varchar(120);comment:默认库" json:"defaultDatabase"`
+	CredentialID             uint       `gorm:"column:credential_id;not null;index;comment:凭据ID" json:"credentialId"`
+	TLSEnabled               bool       `gorm:"column:tls_enabled;default:false;comment:是否启用TLS" json:"tlsEnabled"`
+	ConnectionParams         string     `gorm:"column:connection_params;type:text;comment:连接参数JSON" json:"connectionParams"`
+	Status                   string     `gorm:"type:varchar(20);default:'enabled';index;comment:状态 enabled/disabled" json:"status"`
+	Environment              string     `gorm:"type:varchar(50);index;comment:环境" json:"environment"`
+	BusinessSystem           string     `gorm:"column:business_system;type:varchar(100);comment:业务系统" json:"businessSystem"`
+	Owner                    string     `gorm:"type:varchar(100);comment:负责人" json:"owner"`
+	Tags                     string     `gorm:"type:varchar(500);comment:标签，逗号分隔" json:"tags"`
+	Remark                   string     `gorm:"type:varchar(500);comment:备注" json:"remark"`
+	LastTestAt               *time.Time `gorm:"column:last_test_at;comment:最近测试时间" json:"lastTestAt,omitempty"`
+	LastSyncAt               *time.Time `gorm:"column:last_sync_at;comment:最近同步时间" json:"lastSyncAt,omitempty"`
 }
 
 func (DatabaseInstance) TableName() string {
@@ -448,11 +485,17 @@ type DatabaseReplicationCheck struct {
 	HealthStatus              string     `gorm:"column:health_status;type:varchar(30);index;default:'unknown';comment:健康状态" json:"healthStatus"`
 	RiskFlagsJSON             string     `gorm:"column:risk_flags_json;type:text;comment:风险标记JSON" json:"riskFlagsJson"`
 	RawStatusJSON             string     `gorm:"column:raw_status_json;type:text;comment:脱敏原始采集结果JSON" json:"rawStatusJson"`
-	CheckedAt                 *time.Time `gorm:"column:checked_at;index;comment:检查时间" json:"checkedAt,omitempty"`
+	CheckedAt                 *time.Time `gorm:"column:checked_at;index;index:idx_database_replication_checks_retention,priority:2;comment:检查时间" json:"checkedAt,omitempty"`
 	ErrorMessage              string     `gorm:"column:error_message;type:varchar(1000);comment:错误信息" json:"errorMessage"`
 	TriggerSource             string     `gorm:"column:trigger_source;type:varchar(40);index;default:'manual';comment:触发来源" json:"triggerSource"`
 	OperatorID                uint       `gorm:"column:operator_id;index;comment:操作人" json:"operatorId"`
 	OperatorName              string     `gorm:"column:operator_name;type:varchar(100);comment:操作人名称" json:"operatorName"`
+	RetentionClass            string     `gorm:"column:retention_class;type:varchar(24);default:'legacy';index:idx_database_replication_checks_retention,priority:1;comment:保留分层 routine/abnormal/manual/state_change/legacy" json:"retentionClass"`
+	StateChanged              bool       `gorm:"column:state_changed;default:false;comment:相对上次采集是否发生关键状态变化" json:"stateChanged"`
+	FirstCheckedAt            *time.Time `gorm:"type:datetime(3);comment:连续相同自动状态的首次检查时间" json:"firstCheckedAt,omitempty"`
+	FirstRawStatusJSON        string     `gorm:"type:text;comment:连续状态首次证据，最新证据仍在raw_status_json" json:"firstRawStatusJson,omitempty"`
+	RepeatCount               uint64     `gorm:"default:1;comment:连续相同自动状态的检查次数" json:"repeatCount"`
+	Merged                    bool       `gorm:"-" json:"-"`
 }
 
 func (DatabaseReplicationCheck) TableName() string {
@@ -525,9 +568,11 @@ func (DatabaseReplicaAction) TableName() string {
 // DatabaseInstancePermission 角色到数据库实例的对象级权限。
 type DatabaseInstancePermission struct {
 	gorm.Model
-	RoleID      uint `gorm:"column:role_id;not null;uniqueIndex:idx_database_instance_permission;comment:角色ID" json:"roleId"`
-	InstanceID  uint `gorm:"column:instance_id;not null;uniqueIndex:idx_database_instance_permission;index;comment:数据库实例ID" json:"instanceId"`
-	Permissions uint `gorm:"column:permissions;type:int unsigned;not null;default:1;comment:权限位图" json:"permissions"`
+	DatabaseScope string `gorm:"type:varchar(20);not null;default:default" json:"databaseScope"`
+	DatabaseNames string `gorm:"type:text" json:"databaseNames"`
+	RoleID        uint   `gorm:"column:role_id;not null;uniqueIndex:idx_database_instance_permission;comment:角色ID" json:"roleId"`
+	InstanceID    uint   `gorm:"column:instance_id;not null;uniqueIndex:idx_database_instance_permission;index;comment:数据库实例ID" json:"instanceId"`
+	Permissions   uint   `gorm:"column:permissions;type:int unsigned;not null;default:1;comment:权限位图" json:"permissions"`
 }
 
 func (DatabaseInstancePermission) TableName() string {
@@ -537,13 +582,14 @@ func (DatabaseInstancePermission) TableName() string {
 // DatabaseSchema 数据库或 Schema 元数据
 type DatabaseSchema struct {
 	gorm.Model
-	InstanceID uint       `gorm:"column:instance_id;not null;index:idx_database_schema,unique;comment:实例ID" json:"instanceId"`
-	SchemaName string     `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_schema,unique;comment:Schema名称" json:"schemaName"`
-	Charset    string     `gorm:"type:varchar(80);comment:字符集" json:"charset"`
-	Collation  string     `gorm:"type:varchar(120);comment:排序规则" json:"collation"`
-	SizeBytes  int64      `gorm:"column:size_bytes;type:bigint;default:0;comment:容量字节" json:"sizeBytes"`
-	TableCount int        `gorm:"column:table_count;type:int;default:0;comment:表数量" json:"tableCount"`
-	LastSyncAt *time.Time `gorm:"column:last_sync_at;comment:最近同步时间" json:"lastSyncAt,omitempty"`
+	DatabaseName string     `gorm:"column:database_name;type:varchar(150);not null;default:'';index:idx_database_schema_database,unique" json:"databaseName"`
+	InstanceID   uint       `gorm:"column:instance_id;not null;index:idx_database_schema_database,unique;comment:实例ID" json:"instanceId"`
+	SchemaName   string     `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_schema_database,unique;comment:Schema名称" json:"schemaName"`
+	Charset      string     `gorm:"type:varchar(80);comment:字符集" json:"charset"`
+	Collation    string     `gorm:"type:varchar(120);comment:排序规则" json:"collation"`
+	SizeBytes    int64      `gorm:"column:size_bytes;type:bigint;default:0;comment:容量字节" json:"sizeBytes"`
+	TableCount   int        `gorm:"column:table_count;type:int;default:0;comment:表数量" json:"tableCount"`
+	LastSyncAt   *time.Time `gorm:"column:last_sync_at;comment:最近同步时间" json:"lastSyncAt,omitempty"`
 }
 
 func (DatabaseSchema) TableName() string {
@@ -553,9 +599,10 @@ func (DatabaseSchema) TableName() string {
 // DatabaseTable 表和视图元数据
 type DatabaseTable struct {
 	gorm.Model
-	InstanceID     uint       `gorm:"column:instance_id;not null;index:idx_database_table,unique;comment:实例ID" json:"instanceId"`
-	SchemaName     string     `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_table,unique;comment:Schema名称" json:"schemaName"`
-	Name           string     `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_table,unique;comment:表名" json:"tableName"`
+	DatabaseName   string     `gorm:"column:database_name;type:varchar(150);not null;default:'';index:idx_database_table_database,unique" json:"databaseName"`
+	InstanceID     uint       `gorm:"column:instance_id;not null;index:idx_database_table_database,unique;comment:实例ID" json:"instanceId"`
+	SchemaName     string     `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_table_database,unique;comment:Schema名称" json:"schemaName"`
+	Name           string     `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_table_database,unique;comment:表名" json:"tableName"`
 	TableType      string     `gorm:"column:table_type;type:varchar(30);comment:表类型" json:"tableType"`
 	Engine         string     `gorm:"type:varchar(50);comment:引擎" json:"engine"`
 	RowCount       int64      `gorm:"column:row_count;type:bigint;default:0;comment:行数估算" json:"rowCount"`
@@ -572,10 +619,11 @@ func (DatabaseTable) TableName() string {
 // DatabaseColumn 字段元数据
 type DatabaseColumn struct {
 	gorm.Model
-	InstanceID      uint   `gorm:"column:instance_id;not null;index:idx_database_column,unique;comment:实例ID" json:"instanceId"`
-	SchemaName      string `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_column,unique;comment:Schema名称" json:"schemaName"`
-	Table           string `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_column,unique;comment:表名" json:"tableName"`
-	ColumnName      string `gorm:"column:column_name;type:varchar(150);not null;index:idx_database_column,unique;comment:字段名" json:"columnName"`
+	DatabaseName    string `gorm:"column:database_name;type:varchar(150);not null;default:'';index:idx_database_column_database,unique" json:"databaseName"`
+	InstanceID      uint   `gorm:"column:instance_id;not null;index:idx_database_column_database,unique;comment:实例ID" json:"instanceId"`
+	SchemaName      string `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_column_database,unique;comment:Schema名称" json:"schemaName"`
+	Table           string `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_column_database,unique;comment:表名" json:"tableName"`
+	ColumnName      string `gorm:"column:column_name;type:varchar(150);not null;index:idx_database_column_database,unique;comment:字段名" json:"columnName"`
 	OrdinalPosition int    `gorm:"column:ordinal_position;type:int;default:0;comment:字段序号" json:"ordinalPosition"`
 	DataType        string `gorm:"column:data_type;type:varchar(120);comment:字段类型" json:"dataType"`
 	IsNullable      bool   `gorm:"column:is_nullable;default:false;comment:是否可空" json:"isNullable"`
@@ -592,15 +640,16 @@ func (DatabaseColumn) TableName() string {
 // DatabaseIndex 索引元数据
 type DatabaseIndex struct {
 	gorm.Model
-	InstanceID  uint   `gorm:"column:instance_id;not null;index:idx_database_index,unique;comment:实例ID" json:"instanceId"`
-	SchemaName  string `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_index,unique;comment:Schema名称" json:"schemaName"`
-	Table       string `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_index,unique;comment:表名" json:"tableName"`
-	IndexName   string `gorm:"column:index_name;type:varchar(150);not null;index:idx_database_index,unique;comment:索引名" json:"indexName"`
-	IndexType   string `gorm:"column:index_type;type:varchar(50);comment:索引类型" json:"indexType"`
-	Columns     string `gorm:"type:varchar(500);comment:索引字段，逗号分隔" json:"columns"`
-	IsUnique    bool   `gorm:"column:is_unique;default:false;comment:是否唯一" json:"isUnique"`
-	Cardinality int64  `gorm:"type:bigint;default:0;comment:基数" json:"cardinality"`
-	Comment     string `gorm:"type:varchar(500);comment:注释" json:"comment"`
+	DatabaseName string `gorm:"column:database_name;type:varchar(150);not null;default:'';index:idx_database_index_database,unique" json:"databaseName"`
+	InstanceID   uint   `gorm:"column:instance_id;not null;index:idx_database_index_database,unique;comment:实例ID" json:"instanceId"`
+	SchemaName   string `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_index_database,unique;comment:Schema名称" json:"schemaName"`
+	Table        string `gorm:"column:table_name;type:varchar(150);not null;index:idx_database_index_database,unique;comment:表名" json:"tableName"`
+	IndexName    string `gorm:"column:index_name;type:varchar(150);not null;index:idx_database_index_database,unique;comment:索引名" json:"indexName"`
+	IndexType    string `gorm:"column:index_type;type:varchar(50);comment:索引类型" json:"indexType"`
+	Columns      string `gorm:"type:varchar(500);comment:索引字段，逗号分隔" json:"columns"`
+	IsUnique     bool   `gorm:"column:is_unique;default:false;comment:是否唯一" json:"isUnique"`
+	Cardinality  int64  `gorm:"type:bigint;default:0;comment:基数" json:"cardinality"`
+	Comment      string `gorm:"type:varchar(500);comment:注释" json:"comment"`
 }
 
 func (DatabaseIndex) TableName() string {
@@ -610,6 +659,7 @@ func (DatabaseIndex) TableName() string {
 // DatabaseTableRelation 保存表与表之间的外键或推断关系元数据。
 type DatabaseTableRelation struct {
 	gorm.Model
+	DatabaseName         string     `gorm:"column:database_name;type:varchar(150);not null;default:'';index" json:"databaseName"`
 	InstanceID           uint       `gorm:"column:instance_id;not null;index:idx_database_table_relation_source;index:idx_database_table_relation_target;uniqueIndex:uk_database_table_relation;comment:实例ID" json:"instanceId"`
 	RelationKey          string     `gorm:"column:relation_key;type:varchar(64);not null;uniqueIndex:uk_database_table_relation;comment:关系唯一键" json:"relationKey"`
 	SchemaName           string     `gorm:"column:schema_name;type:varchar(150);not null;index:idx_database_table_relation_source;comment:来源Schema" json:"schemaName"`
@@ -672,6 +722,7 @@ func (DatabaseRedisKeySample) TableName() string {
 // DatabaseSyncJob 元数据同步任务
 type DatabaseSyncJob struct {
 	gorm.Model
+	DatabaseName string     `gorm:"column:database_name;type:varchar(150);not null;default:'';index" json:"databaseName"`
 	InstanceID   uint       `gorm:"column:instance_id;not null;index;comment:实例ID" json:"instanceId"`
 	TriggerType  string     `gorm:"column:trigger_type;type:varchar(20);default:'manual';comment:触发方式" json:"triggerType"`
 	Status       string     `gorm:"type:varchar(20);default:'pending';comment:状态" json:"status"`
@@ -692,6 +743,7 @@ func (DatabaseSyncJob) TableName() string {
 // DatabaseQueryAudit SQL 查询审计
 type DatabaseQueryAudit struct {
 	gorm.Model
+	DatabaseName      string `gorm:"column:database_name;type:varchar(150);not null;default:'';index" json:"databaseName"`
 	InstanceID        uint   `gorm:"column:instance_id;not null;index;comment:实例ID" json:"instanceId"`
 	SchemaName        string `gorm:"column:schema_name;type:varchar(150);comment:Schema名称" json:"schemaName"`
 	OperatorID        uint   `gorm:"column:operator_id;index;comment:操作人ID" json:"operatorId"`
@@ -1205,6 +1257,49 @@ func (DatabaseSecretProfile) TableName() string {
 	return "database_secret_profiles"
 }
 
+// DatabaseRestoreRuntimeProfile 恢复演练隔离容器运行时配置，不保存数据库密码。
+type DatabaseRestoreRuntimeProfile struct {
+	gorm.Model
+	Name                string     `gorm:"type:varchar(120);not null;comment:名称" json:"name"`
+	Engine              string     `gorm:"type:varchar(30);not null;index;comment:mysql/mariadb/postgresql" json:"engine"`
+	VersionConstraint   string     `gorm:"column:version_constraint;type:varchar(120);comment:版本约束" json:"versionConstraint"`
+	ContainerImage      string     `gorm:"column:container_image;type:varchar(255);not null;comment:恢复容器镜像" json:"containerImage"`
+	DataDirMountPath    string     `gorm:"column:data_dir_mount_path;type:varchar(500);comment:容器内数据目录挂载路径" json:"dataDirMountPath"`
+	ListenContainerPort int        `gorm:"column:listen_container_port;type:int;default:0;comment:容器内监听端口" json:"listenContainerPort"`
+	EnvJSON             string     `gorm:"column:env_json;type:text;comment:非敏感环境变量JSON" json:"envJson"`
+	CommandArgsJSON     string     `gorm:"column:command_args_json;type:text;comment:启动参数JSON" json:"commandArgsJson"`
+	VolumeMountsJSON    string     `gorm:"column:volume_mounts_json;type:text;comment:额外挂载JSON" json:"volumeMountsJson"`
+	ReadinessProbeJSON  string     `gorm:"column:readiness_probe_json;type:text;comment:readiness检测JSON" json:"readinessProbeJson"`
+	ScopeInstanceID     uint       `gorm:"column:scope_instance_id;index;comment:绑定实例ID，0表示全局" json:"scopeInstanceId"`
+	RunnerHostID        uint       `gorm:"column:runner_host_id;index;comment:绑定Runner，0表示不限" json:"runnerHostId"`
+	CapabilityJSON      string     `gorm:"column:capability_json;type:text;comment:最近镜像能力JSON" json:"capabilityJson"`
+	Enabled             bool       `gorm:"default:true;index;comment:是否启用" json:"enabled"`
+	Status              string     `gorm:"type:varchar(30);default:'pending';index;comment:状态" json:"status"`
+	LastProbeAt         *time.Time `gorm:"column:last_probe_at;comment:最近检测时间" json:"lastProbeAt,omitempty"`
+	LastError           string     `gorm:"column:last_error;type:varchar(1000);comment:最近错误" json:"lastError"`
+}
+
+func (DatabaseRestoreRuntimeProfile) TableName() string {
+	return "database_restore_runtime_profiles"
+}
+
+// DatabaseInstanceRuntimeManifest 源库运行时指纹，用于恢复镜像兼容性判断。
+type DatabaseInstanceRuntimeManifest struct {
+	gorm.Model
+	InstanceID   uint       `gorm:"column:instance_id;not null;uniqueIndex;comment:实例ID" json:"instanceId"`
+	Engine       string     `gorm:"type:varchar(30);not null;index;comment:mysql/mariadb/postgresql" json:"engine"`
+	Version      string     `gorm:"type:varchar(255);comment:版本" json:"version"`
+	VersionMajor int        `gorm:"column:version_major;type:int;default:0;comment:主版本" json:"versionMajor"`
+	ManifestJSON string     `gorm:"column:manifest_json;type:longtext;comment:运行时指纹JSON" json:"manifestJson"`
+	Status       string     `gorm:"type:varchar(30);default:'pending';index;comment:状态" json:"status"`
+	LastProbeAt  *time.Time `gorm:"column:last_probe_at;comment:最近检测时间" json:"lastProbeAt,omitempty"`
+	LastError    string     `gorm:"column:last_error;type:varchar(1000);comment:最近错误" json:"lastError"`
+}
+
+func (DatabaseInstanceRuntimeManifest) TableName() string {
+	return "database_instance_runtime_manifests"
+}
+
 // DatabaseRunnerHost Runner 执行主机配置，不保存明文凭据
 type DatabaseRunnerHost struct {
 	gorm.Model
@@ -1288,30 +1383,80 @@ func (DatabaseRunnerToolOfflinePackage) TableName() string {
 // DatabaseRunnerJob Runner 长任务记录
 type DatabaseRunnerJob struct {
 	gorm.Model
-	JobType          string     `gorm:"column:job_type;type:varchar(60);not null;index;comment:任务类型" json:"jobType"`
-	RunnerHostID     uint       `gorm:"column:runner_host_id;index;comment:Runner主机ID" json:"runnerHostId"`
-	RunnerID         string     `gorm:"column:runner_id;type:varchar(120);index;comment:Runner标识" json:"runnerId"`
-	SourceInstanceID uint       `gorm:"column:source_instance_id;index;comment:来源实例ID" json:"sourceInstanceId"`
-	TargetInstanceID uint       `gorm:"column:target_instance_id;index;comment:目标实例ID" json:"targetInstanceId"`
-	Status           string     `gorm:"type:varchar(30);default:'queued';index;comment:状态" json:"status"`
-	AllowedCommand   string     `gorm:"column:allowed_command;type:varchar(120);comment:命令类别" json:"allowedCommand"`
-	CommandSummary   string     `gorm:"column:command_summary;type:varchar(500);comment:命令摘要" json:"commandSummary"`
-	WorkDir          string     `gorm:"column:work_dir;type:varchar(500);comment:工作目录" json:"workDir"`
-	LogPath          string     `gorm:"column:log_path;type:varchar(1000);comment:日志路径或URI" json:"logPath"`
-	ExitCode         int        `gorm:"column:exit_code;type:int;default:0;comment:退出码" json:"exitCode"`
-	OperatorID       uint       `gorm:"column:operator_id;index;comment:操作人ID" json:"operatorId"`
-	OperatorName     string     `gorm:"column:operator_name;type:varchar(120);comment:操作人" json:"operatorName"`
-	RequestJSON      string     `gorm:"column:request_json;type:text;comment:下发请求" json:"requestJson"`
-	ResultJSON       string     `gorm:"column:result_json;type:text;comment:回传结果" json:"resultJson"`
-	HeartbeatAt      *time.Time `gorm:"column:heartbeat_at;comment:最近心跳" json:"heartbeatAt,omitempty"`
-	StartedAt        *time.Time `gorm:"column:started_at;comment:开始时间" json:"startedAt,omitempty"`
-	FinishedAt       *time.Time `gorm:"column:finished_at;comment:结束时间" json:"finishedAt,omitempty"`
-	DurationMs       int64      `gorm:"column:duration_ms;type:bigint;default:0;comment:耗时毫秒" json:"durationMs"`
-	ErrorMessage     string     `gorm:"column:error_message;type:varchar(1000);comment:错误" json:"errorMessage"`
+	JobType           string     `gorm:"column:job_type;type:varchar(60);not null;index;comment:任务类型" json:"jobType"`
+	RunnerHostID      uint       `gorm:"column:runner_host_id;index;comment:Runner主机ID" json:"runnerHostId"`
+	RunnerID          string     `gorm:"column:runner_id;type:varchar(120);index;comment:Runner标识" json:"runnerId"`
+	SourceInstanceID  uint       `gorm:"column:source_instance_id;index;comment:来源实例ID" json:"sourceInstanceId"`
+	TargetInstanceID  uint       `gorm:"column:target_instance_id;index;comment:目标实例ID" json:"targetInstanceId"`
+	Status            string     `gorm:"type:varchar(30);default:'queued';index;comment:状态" json:"status"`
+	AllowedCommand    string     `gorm:"column:allowed_command;type:varchar(120);comment:命令类别" json:"allowedCommand"`
+	CommandSummary    string     `gorm:"column:command_summary;type:varchar(500);comment:命令摘要" json:"commandSummary"`
+	WorkDir           string     `gorm:"column:work_dir;type:varchar(500);comment:工作目录" json:"workDir"`
+	LogPath           string     `gorm:"column:log_path;type:varchar(1000);comment:日志路径或URI" json:"logPath"`
+	ExitCode          int        `gorm:"column:exit_code;type:int;default:0;comment:退出码" json:"exitCode"`
+	OperatorID        uint       `gorm:"column:operator_id;index;comment:操作人ID" json:"operatorId"`
+	OperatorName      string     `gorm:"column:operator_name;type:varchar(120);comment:操作人" json:"operatorName"`
+	PolicyID          uint       `gorm:"column:policy_id;index;comment:备份策略ID" json:"policyId"`
+	PolicyRevisionID  uint       `gorm:"column:policy_revision_id;index;comment:策略修订ID" json:"policyRevisionId"`
+	DriverID          string     `gorm:"column:driver_id;type:varchar(120);index;comment:执行驱动ID" json:"driverId"`
+	DriverVersion     string     `gorm:"column:driver_version;type:varchar(80);comment:执行驱动版本" json:"driverVersion"`
+	RequestHash       string     `gorm:"column:request_hash;type:varchar(64);index;comment:请求摘要" json:"requestHash"`
+	StepJSON          string     `gorm:"column:step_json;type:longtext;comment:步骤JSON" json:"stepJson"`
+	CurrentStep       string     `gorm:"column:current_step;type:varchar(120);index;comment:当前步骤" json:"currentStep"`
+	Attempt           int        `gorm:"column:attempt;type:int;default:0;comment:重试次数" json:"attempt"`
+	LeaseID           uint       `gorm:"column:lease_id;index;comment:租约ID" json:"leaseId"`
+	LeaseFencingToken uint       `gorm:"column:lease_fencing_token;index;default:0;comment:租约fencing token" json:"leaseFencingToken"`
+	RequestJSON       string     `gorm:"column:request_json;type:text;comment:下发请求" json:"requestJson"`
+	ResultJSON        string     `gorm:"column:result_json;type:text;comment:回传结果" json:"resultJson"`
+	HeartbeatAt       *time.Time `gorm:"column:heartbeat_at;comment:最近心跳" json:"heartbeatAt,omitempty"`
+	StartedAt         *time.Time `gorm:"column:started_at;comment:开始时间" json:"startedAt,omitempty"`
+	FinishedAt        *time.Time `gorm:"column:finished_at;comment:结束时间" json:"finishedAt,omitempty"`
+	DurationMs        int64      `gorm:"column:duration_ms;type:bigint;default:0;comment:耗时毫秒" json:"durationMs"`
+	ErrorMessage      string     `gorm:"column:error_message;type:varchar(1000);comment:错误" json:"errorMessage"`
 }
 
 func (DatabaseRunnerJob) TableName() string {
 	return "database_runner_jobs"
+}
+
+// DatabaseOperationLock 跨进程操作锁，避免多个 backend 同时执行同一保护链动作。
+type DatabaseOperationLock struct {
+	gorm.Model
+	LockKey   string     `gorm:"column:lock_key;type:varchar(180);not null;uniqueIndex;comment:锁key" json:"lockKey"`
+	Owner     string     `gorm:"column:owner;type:varchar(180);not null;index;comment:持有者" json:"owner"`
+	ExpiresAt *time.Time `gorm:"column:expires_at;index;comment:过期时间" json:"expiresAt,omitempty"`
+}
+
+func (DatabaseOperationLock) TableName() string {
+	return "database_operation_locks"
+}
+
+// DatabaseProtectionBootstrapJob 一键启用数据库 PITR 的编排任务。
+type DatabaseProtectionBootstrapJob struct {
+	gorm.Model
+	InstanceID         uint       `gorm:"column:instance_id;not null;index;comment:保护实例ID" json:"instanceId"`
+	SourceInstanceID   uint       `gorm:"column:source_instance_id;index;comment:实际源实例ID" json:"sourceInstanceId"`
+	RunnerHostID       uint       `gorm:"column:runner_host_id;index;comment:Runner主机ID" json:"runnerHostId"`
+	PolicyID           uint       `gorm:"column:policy_id;index;comment:备份策略ID" json:"policyId"`
+	LogArchiveStreamID uint       `gorm:"column:log_archive_stream_id;index;comment:日志归档流ID" json:"logArchiveStreamId"`
+	FullRunnerJobID    uint       `gorm:"column:full_runner_job_id;index;comment:首次Full Runner Job ID" json:"fullRunnerJobId"`
+	CatchUpRunnerJobID uint       `gorm:"column:catch_up_runner_job_id;index;comment:binlog追平 Runner Job ID" json:"catchUpRunnerJobId"`
+	RestorePlanID      uint       `gorm:"column:restore_plan_id;index;comment:恢复计划ID" json:"restorePlanId"`
+	Status             string     `gorm:"column:status;type:varchar(30);default:'pending';index;comment:状态" json:"status"`
+	CurrentStep        string     `gorm:"column:current_step;type:varchar(80);index;comment:当前步骤" json:"currentStep"`
+	RequestJSON        string     `gorm:"column:request_json;type:longtext;comment:请求JSON" json:"requestJson"`
+	StepJSON           string     `gorm:"column:step_json;type:longtext;comment:步骤JSON" json:"stepJson"`
+	ResultJSON         string     `gorm:"column:result_json;type:longtext;comment:结果JSON" json:"resultJson"`
+	ErrorMessage       string     `gorm:"column:error_message;type:varchar(1000);comment:错误信息" json:"errorMessage"`
+	OperatorID         uint       `gorm:"column:operator_id;index;comment:操作人ID" json:"operatorId"`
+	OperatorName       string     `gorm:"column:operator_name;type:varchar(120);comment:操作人" json:"operatorName"`
+	StartedAt          *time.Time `gorm:"column:started_at;comment:开始时间" json:"startedAt,omitempty"`
+	FinishedAt         *time.Time `gorm:"column:finished_at;comment:结束时间" json:"finishedAt,omitempty"`
+	DurationMs         int64      `gorm:"column:duration_ms;type:bigint;default:0;comment:耗时毫秒" json:"durationMs"`
+}
+
+func (DatabaseProtectionBootstrapJob) TableName() string {
+	return "database_protection_bootstrap_jobs"
 }
 
 // DatabaseRestoreJob 备份恢复演练记录
@@ -1334,6 +1479,9 @@ type DatabaseRestoreJob struct {
 	PreparedDatadir    string     `gorm:"column:prepared_datadir;type:varchar(1000);comment:prepare后datadir" json:"preparedDatadir"`
 	ContainerName      string     `gorm:"column:container_name;type:varchar(255);comment:隔离容器名" json:"containerName"`
 	ContainerImage     string     `gorm:"column:container_image;type:varchar(255);comment:隔离容器镜像" json:"containerImage"`
+	RuntimeProfileID   uint       `gorm:"column:runtime_profile_id;index;comment:恢复运行时Profile ID" json:"runtimeProfileId"`
+	RuntimeConfigJSON  string     `gorm:"column:runtime_config_json;type:text;comment:恢复运行时配置JSON" json:"runtimeConfigJson"`
+	RuntimeMatchJSON   string     `gorm:"column:runtime_match_json;type:text;comment:恢复运行时匹配结果JSON" json:"runtimeMatchJson"`
 	ListenHost         string     `gorm:"column:listen_host;type:varchar(255);comment:隔离实例监听地址" json:"listenHost"`
 	ListenPort         int        `gorm:"column:listen_port;type:int;default:0;comment:隔离实例监听端口" json:"listenPort"`
 	StepJSON           string     `gorm:"column:step_json;type:text;comment:步骤状态JSON" json:"stepJson"`
@@ -1356,8 +1504,11 @@ func (DatabaseRestoreJob) TableName() string {
 }
 
 // DatabaseCapacitySnapshot 容量采样快照
+// Retention index (object_type,collected_at) is managed online by
+// scripts/database-history-indexes.py rather than blocking startup migration.
 type DatabaseCapacitySnapshot struct {
 	gorm.Model
+	DatabaseName   string    `gorm:"column:database_name;type:varchar(150);not null;default:'';index" json:"databaseName"`
 	InstanceID     uint      `gorm:"column:instance_id;not null;index:idx_database_capacity_instance_time;comment:实例ID" json:"instanceId"`
 	ObjectType     string    `gorm:"column:object_type;type:varchar(30);not null;index;comment:对象类型 instance/schema/table" json:"objectType"`
 	SchemaName     string    `gorm:"column:schema_name;type:varchar(150);index;comment:Schema名称" json:"schemaName"`

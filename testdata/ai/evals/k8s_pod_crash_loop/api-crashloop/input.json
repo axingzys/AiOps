@@ -1,0 +1,15 @@
+{
+  "scenario": "k8s_pod_crash_loop",
+  "sourceType": "k8s_pod",
+  "sourceId": "1/default/api-0",
+  "context": {
+    "namespace": "default",
+    "pod": "api-0",
+    "restartCount": 6,
+    "reason": "CrashLoopBackOff"
+  },
+  "sanitizedLog": "event type=Warning reason=BackOff message=Back-off restarting failed container api restartCount=6",
+  "metadata": {
+    "cluster": "prod"
+  }
+}

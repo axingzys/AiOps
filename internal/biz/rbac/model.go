@@ -41,7 +41,25 @@ type SysUser struct {
 	Roles        []SysRole      `gorm:"many2many:sys_user_role;joinForeignKey:UserID;joinReferences:RoleID" json:"roles"`
 	Positions    []SysPosition  `gorm:"many2many:sys_user_position;joinForeignKey:UserID;joinReferences:PositionID" json:"positions,omitempty"`
 	Bio          string         `gorm:"type:text;comment:个人简介" json:"bio"`
+	TokenVersion uint64         `gorm:"not null;default:0" json:"-"`
 	LastLoginAt  *time.Time     `gorm:"comment:最后登录时间" json:"lastLoginAt,omitempty"`
+}
+
+type UserProfileUpdate struct {
+	RealName *string `json:"realName" binding:"omitempty,max=50"`
+	Email    *string `json:"email" binding:"omitempty,max=100"`
+	Phone    *string `json:"phone" binding:"omitempty,max=20"`
+	Bio      *string `json:"bio"`
+}
+
+// UserUpdate changes only the supplied account fields.
+type UserUpdate struct {
+	UserProfileUpdate
+	Username     *string `json:"username" binding:"omitempty,min=1,max=50"`
+	Status       *int    `json:"status" binding:"omitempty,oneof=0 1"`
+	DepartmentID *uint   `json:"departmentId"`
+	Avatar       *string `json:"avatar" binding:"omitempty,max=255"`
+	Source       *string `json:"-"`
 }
 
 // 用户来源常量
@@ -49,6 +67,38 @@ const (
 	UserSourceLocal = "local"
 	UserSourceLDAP  = "ldap"
 )
+
+// UserListFilter 用户列表治理筛选条件
+type UserListFilter struct {
+	Page         int
+	PageSize     int
+	Keyword      string
+	DepartmentID uint
+	DeptScope    string // "" | "subtree" | "direct" | "unassigned"
+	RoleID       uint
+	WithoutRole  bool
+	Status       string // "" | "active" | "disabled" | "locked"
+	Source       string // "" | "local" | "ldap"
+	MFA          string // "" | "enabled" | "disabled"
+	Inactive     string // "" | "30d"
+}
+
+// UserGovernanceFacets 用户安全与组织态势统计
+type UserGovernanceFacets struct {
+	Total             int64 `json:"total"`
+	Active            int64 `json:"active"`
+	Disabled          int64 `json:"disabled"`
+	Locked            int64 `json:"locked"`
+	UnassignedDept    int64 `json:"unassignedDept"`
+	WithoutRole       int64 `json:"withoutRole"`
+	MFAEnabled        int64 `json:"mfaEnabled"`
+	MFAUnenrolled     int64 `json:"mfaUnenrolled"`
+	Inactive30d       int64 `json:"inactive30d"`
+	LDAP              int64 `json:"ldap"`
+	MFAPolicyEnabled  bool  `json:"mfaPolicyEnabled"`
+	MFAPolicyEnforced bool  `json:"mfaPolicyEnforced"`
+	PasswordMinLength int   `json:"passwordMinLength"`
+}
 
 // SysRole 角色表
 type SysRole struct {
@@ -58,8 +108,13 @@ type SysRole struct {
 	Description string    `gorm:"type:varchar(200);comment:角色描述" json:"description"`
 	Sort        int       `gorm:"type:int;default:0;comment:排序" json:"sort"`
 	Status      int       `gorm:"type:tinyint;default:1;comment:状态 1:启用 0:禁用" json:"status"`
-	Users       []SysUser `gorm:"many2many:sys_user_role;joinForeignKey:RoleID;joinReferences:UserID" json:"-"`
-	Menus       []SysMenu `gorm:"many2many:sys_role_menu;joinForeignKey:RoleID;joinReferences:MenuID" json:"menus,omitempty"`
+	Users              []SysUser `gorm:"many2many:sys_user_role;joinForeignKey:RoleID;joinReferences:UserID" json:"-"`
+	Menus              []SysMenu `gorm:"many2many:sys_role_menu;joinForeignKey:RoleID;joinReferences:MenuID" json:"menus,omitempty"`
+	UserCount          int64     `gorm:"-" json:"userCount"`
+	MenuCount          int64     `gorm:"-" json:"menuCount"`
+	AssetGrantCount    int64     `gorm:"-" json:"assetGrantCount"`
+	DatabaseGrantCount int64     `gorm:"-" json:"databaseGrantCount"`
+	K8sGrantCount      int64     `gorm:"-" json:"k8sGrantCount"`
 }
 
 // SysDepartment 部门表
@@ -71,9 +126,10 @@ type SysDepartment struct {
 	Parent    *SysDepartment   `gorm:"-" json:"parent,omitempty"`
 	Children  []*SysDepartment `gorm:"-" json:"children,omitempty"`
 	DeptType  int              `gorm:"column:dept_type;type:tinyint;default:3;comment:部门类型 1:公司 2:中心 3:部门" json:"deptType"`
-	Sort      int              `gorm:"type:int;default:0;comment:排序" json:"sort"`
-	Status    int              `gorm:"type:tinyint;default:1;comment:状态 1:启用 0:禁用" json:"status"`
-	UserCount int              `gorm:"-" json:"userCount"` // 用户数量（仅用于API响应）
+	Sort            int              `gorm:"type:int;default:0;comment:排序" json:"sort"`
+	Status          int              `gorm:"type:tinyint;default:1;comment:状态 1:启用 0:禁用" json:"status"`
+	UserCount       int              `gorm:"-" json:"userCount"`       // 用户数量（含子部门，仅用于API响应）
+	DirectUserCount int              `gorm:"-" json:"directUserCount"` // 本部门直属用户数（仅用于API响应）
 }
 
 // DepartmentRequest 部门请求（前端使用）
@@ -108,9 +164,10 @@ type DepartmentInfoVO struct {
 	DeptName   string              `json:"deptName"`
 	Code       string              `json:"code"`
 	DeptStatus int                 `json:"deptStatus"`
-	CreateTime string              `json:"createTime"`
-	UserCount  int                 `json:"userCount"`
-	Children   []*DepartmentInfoVO `json:"children,omitempty"`
+	CreateTime      string              `json:"createTime"`
+	UserCount       int                 `json:"userCount"`
+	DirectUserCount int                 `json:"directUserCount"`
+	Children        []*DepartmentInfoVO `json:"children,omitempty"`
 }
 
 // DepartmentParentOptionVO 部门父级选项VO（用于级联选择器）

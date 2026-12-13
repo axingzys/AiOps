@@ -11,6 +11,21 @@
           <p class="page-subtitle">查看 Nginx 访问日志详细记录</p>
         </div>
       </div>
+      <div class="header-actions">
+
+        <el-button @click="openExportAudits">
+          <el-icon style="margin-right: 6px;"><Document /></el-icon>
+          导出审计
+        </el-button>
+        <el-button @click="exportLogs(false)" :loading="exporting">
+          <el-icon style="margin-right: 6px;"><Download /></el-icon>
+          脱敏导出
+        </el-button>
+        <el-button type="warning" plain @click="exportLogs(true)" :loading="exporting">
+          <el-icon style="margin-right: 6px;"><Download /></el-icon>
+          原始导出
+        </el-button>
+      </div>
     </div>
 
     <!-- 筛选条件 -->
@@ -45,6 +60,12 @@
           clearable
           class="search-input"
         />
+        <el-input
+          v-model="filterForm.host"
+          placeholder="域名/Host"
+          clearable
+          class="search-input-sm"
+        />
         <el-select v-model="filterForm.status" placeholder="状态码" clearable class="search-input-xs">
           <el-option label="2xx" :value="2" />
           <el-option label="3xx" :value="3" />
@@ -66,6 +87,15 @@
         <el-button class="reset-btn" @click="handleReset">重置</el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="showRequestTimingNotice"
+      class="timing-alert"
+      title="当前筛选范围未采集 request_time，耗时不可用"
+      type="warning"
+      show-icon
+      :closable="false"
+    />
 
     <!-- Top 统计 -->
     <div class="top-stats" v-if="filterForm.sourceId">
@@ -110,6 +140,12 @@
             <span class="ip-cell">{{ row.remoteAddr }}</span>
           </template>
         </el-table-column>
+        <el-table-column label="IP来源" prop="realIpSource" width="135" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-tag v-if="row.realIpSource" size="small" effect="plain">{{ row.realIpSource }}</el-tag>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
         <el-table-column label="方法" prop="method" width="75" align="center">
           <template #default="{ row }">
             <el-tag :type="getMethodTagType(row.method)" size="small" class="method-tag">{{ row.method }}</el-tag>
@@ -132,8 +168,8 @@
         </el-table-column>
         <el-table-column label="耗时" prop="requestTime" width="80" align="right">
           <template #default="{ row }">
-            <span :class="getResponseTimeClass(row.requestTime)">
-              {{ row.requestTime.toFixed(3) }}s
+            <span :class="getResponseTimeClass(row.requestTime, hasRecordedRequestTime(row))">
+              {{ formatRequestTime(row) }}
             </span>
           </template>
         </el-table-column>
@@ -165,25 +201,44 @@
     <div v-if="!filterForm.sourceId" class="empty-tip">
       <el-empty description="请先选择数据源" />
     </div>
+
+    <el-drawer v-model="exportAuditsVisible" title="导出审计" size="620px">
+      <el-table :data="exportAudits" v-loading="auditLoading" class="modern-table">
+        <el-table-column label="时间" prop="startedAt" width="170">
+          <template #default="{ row }">{{ formatTime(row.startedAt) }}</template>
+        </el-table-column>
+        <el-table-column label="用户" prop="username" width="110" show-overflow-tooltip />
+        <el-table-column label="类型" width="90">
+          <template #default="{ row }">{{ row.rawExport ? '原始' : '脱敏' }}</template>
+        </el-table-column>
+        <el-table-column label="行数" prop="rowCount" width="100" align="right" />
+        <el-table-column label="状态" prop="status" width="90" />
+        <el-table-column label="错误" prop="errorMessage" min-width="160" show-overflow-tooltip />
+      </el-table>
+    </el-drawer>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { List } from '@element-plus/icons-vue'
+import { computed, ref, onMounted, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Document, Download, List } from '@element-plus/icons-vue'
 import {
+  exportNginxAccessLogs,
   getNginxAccessLogs,
+  getNginxExportAudits,
   getNginxSources,
   getNginxTopURIs,
   getNginxTopIPs,
   type NginxAccessLog,
+  type NginxExportAudit,
   type NginxSource,
 } from '@/api/nginx'
 
 // sessionStorage key
 const STORAGE_KEY = 'nginx-access-logs-state'
 const STORAGE_DATA_KEY = 'nginx-access-logs-data'
+const STORAGE_DATA_VERSION = 2
 
 // 从 sessionStorage 恢复状态
 const restoreState = () => {
@@ -206,6 +261,7 @@ const saveState = () => {
       timeRange: filterForm.value.timeRange,
       remoteAddr: filterForm.value.remoteAddr,
       uri: filterForm.value.uri,
+      host: filterForm.value.host,
       status: filterForm.value.status,
       method: filterForm.value.method,
       page: pagination.value.page,
@@ -225,6 +281,9 @@ const restoreCachedData = () => {
     const saved = sessionStorage.getItem(key)
     if (saved) {
       const data = JSON.parse(saved)
+      if (data.version !== STORAGE_DATA_VERSION) {
+        return null
+      }
       // 检查缓存时间戳，24小时内有效
       if (data.timestamp && Date.now() - data.timestamp < 24 * 60 * 60 * 1000) {
         return data
@@ -242,11 +301,13 @@ const saveCachedData = () => {
     if (!filterForm.value.sourceId) return
     const key = `${STORAGE_DATA_KEY}-${filterForm.value.sourceId}`
     const data = {
+      version: STORAGE_DATA_VERSION,
       timestamp: Date.now(),
       tableData: tableData.value,
       topURIs: topURIs.value,
       topIPs: topIPs.value,
       total: pagination.value.total,
+      requestTimingAvailable: requestTimingAvailable.value,
     }
     sessionStorage.setItem(key, JSON.stringify(data))
   } catch (e) {
@@ -255,10 +316,15 @@ const saveCachedData = () => {
 }
 
 const loading = ref(false)
+const exporting = ref(false)
+const auditLoading = ref(false)
+const exportAuditsVisible = ref(false)
 const sources = ref<NginxSource[]>([])
 const tableData = ref<NginxAccessLog[]>([])
 const topURIs = ref<{ uri: string; count: number }[]>([])
 const topIPs = ref<{ ip: string; count: number }[]>([])
+const exportAudits = ref<NginxExportAudit[]>([])
+const requestTimingAvailable = ref(true)
 
 // 标记是否是初始化加载
 const isInitialLoad = ref(true)
@@ -280,6 +346,7 @@ const filterForm = ref({
   timeRange: getTodayRange(),  // 默认显示当天数据
   remoteAddr: '',
   uri: '',
+  host: '',
   status: undefined as number | undefined,
   method: '',
 })
@@ -288,6 +355,10 @@ const pagination = ref({
   page: 1,
   pageSize: 20,
   total: 0,
+})
+
+const showRequestTimingNotice = computed(() => {
+  return !!filterForm.value.sourceId && pagination.value.total > 0 && !requestTimingAvailable.value
 })
 
 // 格式化时间
@@ -338,8 +409,21 @@ const getStatusTagType = (status: number) => {
   return ''
 }
 
+// 格式化响应时间
+const hasRecordedRequestTime = (row: NginxAccessLog) => {
+  return requestTimingAvailable.value || Number(row.requestTime || 0) > 0
+}
+
+const formatRequestTime = (row: NginxAccessLog) => {
+  if (!hasRecordedRequestTime(row)) {
+    return '未记录'
+  }
+  return `${Number(row.requestTime || 0).toFixed(3)}s`
+}
+
 // 获取响应时间样式
-const getResponseTimeClass = (time: number) => {
+const getResponseTimeClass = (time: number, recorded = true) => {
+  if (!recorded) return 'response-missing'
   if (time < 0.1) return 'response-fast'
   if (time < 0.5) return 'response-normal'
   if (time < 1) return 'response-slow'
@@ -370,6 +454,9 @@ const loadSources = async () => {
       if (savedState.uri) {
         filterForm.value.uri = savedState.uri
       }
+      if (savedState.host) {
+        filterForm.value.host = savedState.host
+      }
       if (savedState.status) {
         filterForm.value.status = savedState.status
       }
@@ -393,6 +480,7 @@ const loadSources = async () => {
       topURIs.value = cachedData.topURIs || []
       topIPs.value = cachedData.topIPs || []
       pagination.value.total = cachedData.total || 0
+      requestTimingAvailable.value = cachedData.requestTimingAvailable !== false
       ElMessage.success('已加载缓存数据')
     }
     // 没有缓存时不自动加载，等用户点击查询
@@ -430,6 +518,9 @@ const loadData = async () => {
     if (filterForm.value.uri) {
       params.uri = filterForm.value.uri
     }
+    if (filterForm.value.host) {
+      params.host = filterForm.value.host
+    }
     if (filterForm.value.status) {
       // 将状态码类别转换为具体状态码范围
       params.status = filterForm.value.status * 100
@@ -438,9 +529,10 @@ const loadData = async () => {
       params.method = filterForm.value.method
     }
 
-    const res = await getNginxAccessLogs(params)
+    const res = await getNginxAccessLogs(params) as any
     tableData.value = res.list || []
     pagination.value.total = res.total || 0
+    requestTimingAvailable.value = res.requestTimingAvailable !== false
 
     // 同时加载 Top 统计
     await Promise.all([loadTopURIs(), loadTopIPs()])
@@ -499,11 +591,85 @@ const handleReset = () => {
     timeRange: getTodayRange(),  // 重置为当天
     remoteAddr: '',
     uri: '',
+    host: '',
     status: undefined,
     method: '',
   }
   pagination.value.page = 1
   loadData()
+}
+
+const buildExportParams = (raw: boolean) => {
+  const params: any = {
+    sourceId: filterForm.value.sourceId!,
+    raw,
+    limit: 50000,
+  }
+  if (filterForm.value.timeRange?.length === 2) {
+    params.startTime = filterForm.value.timeRange[0]
+    params.endTime = filterForm.value.timeRange[1]
+  }
+  if (filterForm.value.remoteAddr) params.remoteAddr = filterForm.value.remoteAddr
+  if (filterForm.value.uri) params.uri = filterForm.value.uri
+  if (filterForm.value.host) params.host = filterForm.value.host
+  if (filterForm.value.status) params.status = filterForm.value.status * 100
+  if (filterForm.value.method) params.method = filterForm.value.method
+  return params
+}
+
+const exportLogs = async (raw: boolean) => {
+  if (!filterForm.value.sourceId) {
+    ElMessage.warning('请先选择数据源')
+    return
+  }
+  if (raw) {
+    try {
+      await ElMessageBox.confirm('原始日志可能包含 IP、Token、手机号、URI query 和 Referer 等敏感信息，确认继续导出？', '原始日志导出确认', {
+        confirmButtonText: '继续导出',
+        cancelButtonText: '取消',
+        type: 'warning',
+      })
+    } catch (error) {
+      return
+    }
+  }
+  exporting.value = true
+  try {
+    const blob = await exportNginxAccessLogs(buildExportParams(raw))
+    const url = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `nginx_access_logs_${filterForm.value.sourceId}_${Date.now()}.csv`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(url)
+    ElMessage.success('导出任务完成')
+    if (exportAuditsVisible.value) loadExportAudits()
+  } catch (error) {
+    console.error('导出访问日志失败:', error)
+    ElMessage.error('导出访问日志失败')
+  } finally {
+    exporting.value = false
+  }
+}
+
+const openExportAudits = async () => {
+  exportAuditsVisible.value = true
+  await loadExportAudits()
+}
+
+const loadExportAudits = async () => {
+  auditLoading.value = true
+  try {
+    const res = await getNginxExportAudits({ sourceId: filterForm.value.sourceId, exportType: 'access_logs', page: 1, pageSize: 50 })
+    exportAudits.value = res?.list || []
+  } catch (error) {
+    console.error('获取导出审计失败:', error)
+    ElMessage.error('获取导出审计失败')
+  } finally {
+    auditLoading.value = false
+  }
 }
 
 // 监听数据源变化
@@ -529,6 +695,7 @@ watch(() => filterForm.value.sourceId, (newVal, oldVal) => {
     topURIs.value = []
     topIPs.value = []
     pagination.value.total = 0
+    requestTimingAvailable.value = true
     ElMessage.info('请点击查询按钮加载数据')
   }
 })
@@ -683,6 +850,11 @@ onMounted(async () => {
 .search-bar :deep(.el-input__wrapper.is-focus) {
   border-color: #d4af37;
   box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
+}
+
+.timing-alert {
+  margin-bottom: 12px;
+  border-radius: 8px;
 }
 
 /* Top 统计 */
@@ -877,6 +1049,11 @@ onMounted(async () => {
 
 .response-very-slow {
   color: #f56c6c;
+  font-weight: 500;
+}
+
+.response-missing {
+  color: #909399;
   font-weight: 500;
 }
 

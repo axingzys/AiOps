@@ -1,0 +1,6 @@
+apiVersion: v2
+name: opshub-deterministic
+description: Minimal deterministic lifecycle fixture for isolated kind tests
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

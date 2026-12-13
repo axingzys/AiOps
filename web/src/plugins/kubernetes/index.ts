@@ -1,6 +1,10 @@
 import type { Plugin, PluginMenuConfig, PluginRouteConfig } from '../types'
 import { pluginManager } from '../manager'
 
+const loadLoggingWorkbench = () => import('@/views/kubernetes/logging-workbench/LoggingWorkbench.vue')
+const loadTracingWorkbench = () => import('@/views/kubernetes/tracing-workbench/TracingWorkbench.vue')
+const loadTrafficGovernanceWorkbench = () => import('@/views/kubernetes/network-components/TrafficGovernanceWorkbench.vue')
+
 /**
  * Kubernetes 容器管理插件
  * 提供集群管理、节点管理、工作负载、命名空间等完整功能
@@ -49,6 +53,8 @@ class KubernetesPlugin implements Plugin {
         hidden: false,
         parentPath: parentPath,
       },
+      { name: '资源探索', path: '/kubernetes/explorer', icon: 'Search', sort: 1.5, hidden: false, parentPath },
+      { name: '应用与故障证据', path: '/kubernetes/applications', icon: 'Connection', sort: 1.6, hidden: false, parentPath },
       {
         name: '节点管理',
         path: '/kubernetes/nodes',
@@ -73,11 +79,13 @@ class KubernetesPlugin implements Plugin {
         hidden: false,
         parentPath: parentPath,
       },
+      { name: '日志查询', path: '/kubernetes/logging', icon: 'Document', sort: 5, hidden: false, parentPath },
+      { name: '链路追踪', path: '/kubernetes/tracing', icon: 'Connection', sort: 5.1, hidden: false, parentPath },
       {
         name: '网络管理',
         path: '/kubernetes/network',
         icon: 'Connection',
-        sort: 5,
+        sort: 6,
         hidden: false,
         parentPath: parentPath,
       },
@@ -85,7 +93,7 @@ class KubernetesPlugin implements Plugin {
         name: '配置管理',
         path: '/kubernetes/config',
         icon: 'Document',
-        sort: 6,
+        sort: 7,
         hidden: false,
         parentPath: parentPath,
       },
@@ -93,7 +101,7 @@ class KubernetesPlugin implements Plugin {
         name: '存储管理',
         path: '/kubernetes/storage',
         icon: 'Files',
-        sort: 7,
+        sort: 8,
         hidden: false,
         parentPath: parentPath,
       },
@@ -101,7 +109,7 @@ class KubernetesPlugin implements Plugin {
         name: '访问控制',
         path: '/kubernetes/access',
         icon: 'Lock',
-        sort: 8,
+        sort: 9,
         hidden: false,
         parentPath: parentPath,
       },
@@ -109,7 +117,7 @@ class KubernetesPlugin implements Plugin {
         name: '终端审计',
         path: '/kubernetes/audit',
         icon: 'View',
-        sort: 9,
+        sort: 10,
         hidden: false,
         parentPath: parentPath,
       },
@@ -117,7 +125,7 @@ class KubernetesPlugin implements Plugin {
         name: '应用诊断',
         path: '/kubernetes/application-diagnosis',
         icon: 'Cpu',
-        sort: 10,
+        sort: 11,
         hidden: false,
         parentPath: parentPath,
       },
@@ -125,7 +133,7 @@ class KubernetesPlugin implements Plugin {
         name: '集群巡检',
         path: '/kubernetes/cluster-inspection',
         icon: 'DocumentChecked',
-        sort: 11,
+        sort: 12,
         hidden: false,
         parentPath: parentPath,
       },
@@ -143,6 +151,29 @@ class KubernetesPlugin implements Plugin {
         component: () => import('@/views/kubernetes/Index.vue'),
         meta: { title: 'Kubernetes管理' },
         children: [
+          {
+            path: 'applications', name: 'K8sApplications',
+            component: () => import('@/views/kubernetes/Applications.vue'),
+            meta: { title: '应用与故障证据', activeMenu: '/kubernetes/applications' },
+          },
+          {
+            path: 'explorer',
+            name: 'K8sResourceExplorer',
+            component: () => import('@/views/kubernetes/ResourceExplorer.vue'),
+            meta: { title: '资源探索', activeMenu: '/kubernetes/explorer' },
+          },
+          {
+            path: 'helm',
+            name: 'K8sHelmReleases',
+            component: () => import('@/views/kubernetes/HelmReleases.vue'),
+            meta: { title: 'Helm 应用', activeMenu: '/kubernetes/workloads' },
+          },
+          {
+            path: 'custom-resources',
+            name: 'K8sCustomResources',
+            redirect: to => ({ path: '/kubernetes/explorer', query: { ...to.query, mode: 'crd' } }),
+            meta: { title: '扩展资源 (CRD)', activeMenu: '/kubernetes/explorer' },
+          },
           {
             path: 'clusters',
             name: 'K8sClusters',
@@ -182,14 +213,40 @@ class KubernetesPlugin implements Plugin {
           {
             path: 'roles',
             name: 'K8sRoles',
-            component: () => import('@/views/kubernetes/Roles.vue'),
-            meta: { title: '角色管理' },
+            redirect: { path: '/kubernetes/access', query: { tab: 'advanced' } },
+            meta: { title: '高级 RBAC', activeMenu: '/kubernetes/access' },
           },
           {
             path: 'network',
             name: 'K8sNetwork',
             component: () => import('@/views/kubernetes/Network.vue'),
             meta: { title: '网络管理' },
+          },
+          {
+            path: 'network/traffic-governance',
+            name: 'K8sTrafficGovernance',
+            component: loadTrafficGovernanceWorkbench,
+            meta: {
+              title: '入口流量治理',
+              activeMenu: '/kubernetes/network',
+              readOnly: true,
+            },
+          },
+          {
+            path: 'tracing',
+            name: 'K8sTracingWorkbench',
+            component: loadTracingWorkbench,
+            meta: { title: '链路追踪', activeMenu: '/kubernetes/tracing', readOnly: true },
+          },
+          {
+            path: 'logging',
+            name: 'K8sLoggingWorkbench',
+            component: loadLoggingWorkbench,
+            meta: {
+              title: '日志查询',
+              activeMenu: '/kubernetes/logging',
+              readOnly: true,
+            },
           },
           {
             path: 'config',
@@ -227,6 +284,7 @@ class KubernetesPlugin implements Plugin {
             component: () => import('@/views/kubernetes/ClusterInspection.vue'),
             meta: { title: '集群巡检' },
           },
+
         ],
     },
   ]

@@ -112,16 +112,13 @@ const (
 )
 
 func (uc *HostUseCase) resolveWinRMHost(host *Host) (*Host, uint, error) {
-	credentialID := uc.effectiveManagementCredentialID(host)
+	port, credentialID := host.WinRMSettings()
 	if credentialID == 0 {
 		return nil, 0, fmt.Errorf("主机未配置 WinRM 凭证")
 	}
 
 	target := *host
-	target.ManagementPort = uc.effectiveManagementPort(host)
-	if target.ManagementPort == 0 {
-		target.ManagementPort = 5985
-	}
+	target.ManagementPort = port
 
 	return &target, credentialID, nil
 }
@@ -144,7 +141,7 @@ func (uc *HostUseCase) createWinRMClient(host *Host, credential *Credential, aut
 		return nil, fmt.Errorf("WinRM 凭证未配置密码")
 	}
 
-	port := uc.effectiveManagementPort(host)
+	port := host.ManagementPort
 	if port == 0 {
 		port = 5985
 	}
@@ -152,6 +149,8 @@ func (uc *HostUseCase) createWinRMClient(host *Host, credential *Credential, aut
 	endpoint := winrm.NewEndpoint(host.IP, port, useHTTPS, true, nil, nil, nil, 30*time.Second)
 
 	params := *winrm.DefaultParameters
+	// Encrypted NTLM shares one connection between stdin and output polling.
+	params.Timeout = "PT2S"
 	switch authMode {
 	case winRMAuthBasic:
 		params.TransportDecorator = func() winrm.Transporter {
@@ -194,7 +193,7 @@ func normalizeWinRMError(err error, credential *Credential) error {
 	}
 
 	errMsg := err.Error()
-	if strings.Contains(errMsg, "http response error: 401 - invalid content type") {
+	if strings.Contains(errMsg, "http response error: 401 - invalid content type") || strings.Contains(errMsg, "ntlm: negotiation returned HTTP 401") {
 		return fmt.Errorf("WinRM认证失败: 用户 %q 未通过认证，请检查密码，并确认该用户属于 Administrators 或 Remote Management Users", credential.Username)
 	}
 
@@ -207,11 +206,11 @@ func shouldFallbackToWinRMBasic(err error) bool {
 	}
 
 	errMsg := err.Error()
-	return strings.Contains(errMsg, "http response error: 401 - invalid content type")
+	return strings.Contains(errMsg, "http response error: 401 - invalid content type") || strings.Contains(errMsg, "ntlm: negotiation returned HTTP 401")
 }
 
 func (uc *HostUseCase) runWinRMPS(ctx context.Context, host *Host, credential *Credential, command string) (string, string, int, error) {
-	authModes := []winRMAuthMode{winRMAuthNTLM, winRMAuthBasic}
+	authModes := winRMAuthModes(host.ManagementPort)
 	var firstErr error
 	var tried []string
 
@@ -221,7 +220,7 @@ func (uc *HostUseCase) runWinRMPS(ctx context.Context, host *Host, credential *C
 			return "", "", 0, err
 		}
 
-		stdout, stderr, exitCode, err := client.RunPSWithContext(ctx, command)
+		stdout, stderr, exitCode, err := runWinRMPowerShell(ctx, client, command)
 		if err == nil {
 			return stdout, stderr, exitCode, nil
 		}

@@ -2,7 +2,7 @@
   <div class="mfa-settings-container">
     <!-- 强制设置提示 -->
     <el-alert
-      v-if="!mfaStatus.isEnabled"
+      v-if="isForceSetup && !mfaStatus.isEnabled"
       title="系统已开启强制MFA"
       type="warning"
       description="为了保障账户安全，您需要先设置两步验证才能继续使用系统"
@@ -181,7 +181,7 @@
         </el-button>
       </div>
       <template #footer>
-        <el-button type="primary" @click="showBackupCodesDialog = false">
+        <el-button type="primary" @click="finishBackup">
           我已保存备用码
         </el-button>
       </template>
@@ -209,7 +209,7 @@ const route = useRoute()
 
 // 检查是否是强制设置模式（从登录跳转过来）
 const isForceSetup = computed(() => {
-  return route.query.force === 'true' || !mfaStatus.value.isEnabled
+  return route.query.force === 'true'
 })
 
 const mfaStatus = ref<MFAStatusResponse>({
@@ -231,13 +231,21 @@ const showBackupCodesDialog = ref(false)
 const setupData = ref<MFASetupResponse>({
   secret: '',
   qrCodeUrl: '',
-  manualCode: ''
+  manualCode: '',
+  enrollmentId: ''
 })
 
 const verifyCode = ref('')
 const disableCode = ref('')
 const regenerateCode = ref('')
 const backupCodes = ref<string[]>([])
+const continueAfterBackup = ref(false)
+
+const finishBackup = async () => {
+  showBackupCodesDialog.value = false
+  backupCodes.value = []
+  if (continueAfterBackup.value) await router.push('/')
+}
 
 const loadMFAStatus = async () => {
   try {
@@ -273,7 +281,9 @@ const handleEnable = async () => {
 
   enableLoading.value = true
   try {
-    await enableMFA(verifyCode.value)
+    const result = await enableMFA(setupData.value.enrollmentId, verifyCode.value)
+    backupCodes.value = result.backupCodes
+    showBackupCodesDialog.value = true
     ElMessage.success('两步验证已启用')
     showSetupDialog.value = false
     verifyCode.value = ''
@@ -283,13 +293,7 @@ const handleEnable = async () => {
     const { updateMFACache } = await import('@/router')
     updateMFACache(true, false)
 
-    // 如果是强制设置模式，设置完成后跳转到首页
-    if (isForceSetup.value) {
-      ElMessage.success('MFA设置完成，正在跳转...')
-      setTimeout(() => {
-        router.push('/')
-      }, 1000)
-    }
+    if (isForceSetup.value) continueAfterBackup.value = true
   } catch (error: any) {
     ElMessage.error(error?.message || '启用失败')
   } finally {

@@ -224,7 +224,7 @@ func TestReplicationTopologyFreshnessMetricsAndFinding(t *testing.T) {
 	}
 }
 
-func TestBuildReplicationTopologyCardsSummarizesDelayedProtection(t *testing.T) {
+func TestBuildReplicationTopologyCardsKeepsDelayedReplicaObservability(t *testing.T) {
 	nodes := []*DatabaseTopologyNodeVO{
 		{
 			ID:    "instance:1",
@@ -263,14 +263,10 @@ func TestBuildReplicationTopologyCardsSummarizesDelayedProtection(t *testing.T) 
 	if got := topologyCardValue(cards, "delayed_replicas"); got != "2" {
 		t.Fatalf("delayed_replicas = %q, want 2", got)
 	}
-	if got := topologyCardValue(cards, "min_protection_window"); got != "10m0s" {
-		t.Fatalf("min_protection_window = %q, want 10m0s", got)
-	}
-	if got := topologyCardValue(cards, "protection_status"); got != "受保护" {
-		t.Fatalf("protection_status = %q, want 受保护", got)
-	}
-	if got := topologyCardValue(cards, "preferred_protection_replica"); got != "mysql-delay-1" {
-		t.Fatalf("preferred_protection_replica = %q, want mysql-delay-1", got)
+	for _, retiredKey := range []string{"min_protection_window", "protection_status", "preferred_protection_replica", "protection_window"} {
+		if got := topologyCardValue(cards, retiredKey); got != "" {
+			t.Fatalf("retired protection card %q is still exposed with value %q", retiredKey, got)
+		}
 	}
 	if got := topologyCardValue(cards, "stale_nodes"); got != "1" {
 		t.Fatalf("stale_nodes = %q, want 1", got)

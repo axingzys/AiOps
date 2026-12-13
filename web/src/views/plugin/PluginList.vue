@@ -13,7 +13,7 @@
       </div>
       <div class="header-actions">
         <el-button @click="loadPlugins" :icon="Refresh">刷新</el-button>
-        <el-button type="primary" @click="handleGoToInstall" class="black-button">
+        <el-button v-perm="'platform:administer'" type="primary" @click="handleGoToInstall" class="black-button">
           <el-icon style="margin-right: 6px;"><Upload /></el-icon>
           安装插件
         </el-button>
@@ -90,6 +90,7 @@
           <template #default="{ row }">
             <el-button
               v-if="!row.enabled"
+              v-perm="'platform:administer'"
               type="primary"
               size="small"
               @click="handleEnable(row)"
@@ -100,6 +101,7 @@
             </el-button>
             <el-button
               v-else
+              v-perm="'platform:administer'"
               type="danger"
               size="small"
               @click="handleDisable(row)"
@@ -109,6 +111,7 @@
               禁用
             </el-button>
             <el-button
+              v-perm="'platform:administer'"
               type="danger"
               size="small"
               @click="handleUninstall(row)"
@@ -123,7 +126,7 @@
 
       <!-- 空状态 -->
       <el-empty v-if="!loading && plugins.length === 0" description="暂无插件" :image-size="80">
-        <el-button type="primary" @click="handleGoToInstall" class="black-button">立即安装</el-button>
+        <el-button v-perm="'platform:administer'" type="primary" @click="handleGoToInstall" class="black-button">立即安装</el-button>
       </el-empty>
     </div>
   </div>

@@ -1,0 +1,14 @@
+{
+  "scenario": "incident_multi_system_rca",
+  "sourceType": "incident",
+  "sourceId": "incident-20260618-001",
+  "context": {
+    "title": "发布后 API 5xx 升高",
+    "resources": ["task_job:99", "nginx_log_query:site-1", "alert:101"],
+    "window": "2026-06-18T10:00:00Z/2026-06-18T10:30:00Z"
+  },
+  "sanitizedLog": "timeline task deploy finished at 10:03; nginx 502 spike at 10:05; alert api_error_rate high at 10:06",
+  "metadata": {
+    "expected": "release_related_5xx"
+  }
+}

@@ -27,38 +27,50 @@
         <el-table-column label="名称" prop="name" min-width="180" fixed>
           <template #header>
             <span class="header-with-icon">
-              <el-icon class="header-icon header-icon-blue"><Link /></el-icon>
+              <el-icon class="header-icon"><Link /></el-icon>
               名称
             </span>
           </template>
           <template #default="{ row }">
-            <div class="name-cell">
-              <el-icon class="name-icon"><Link /></el-icon>
-              <div class="name-text">{{ row.name }}</div>
-            </div>
+            <button type="button" class="name-cell" :title="row.name" @click="openRoutes(row)">
+              <el-icon class="name-icon" aria-hidden="true"><Link /></el-icon>
+              <span class="name-text">{{ row.name }}</span>
+            </button>
           </template>
         </el-table-column>
         <el-table-column label="命名空间" prop="namespace" width="140" />
         <el-table-column label="主机名" min-width="200">
           <template #default="{ row }">
-            <div v-for="host in row.hosts" :key="host" class="host-item">
-              <el-icon class="host-icon"><Monitor /></el-icon>
-              <span class="host-text">{{ host }}</span>
+            <div v-if="row.hosts.length" class="host-item" :title="row.hosts.join(', ')">
+              <el-icon class="host-icon" aria-hidden="true"><Monitor /></el-icon>
+              <span class="host-text">{{ row.hosts[0] }}</span>
+              <span v-if="row.hosts.length > 1" class="host-count" :aria-label="`另有 ${row.hosts.length - 1} 个域名`">
+                +{{ row.hosts.length - 1 }}
+              </span>
             </div>
-            <div v-if="!row.hosts.length" class="empty-text">-</div>
+            <span v-else class="empty-text">{{ row.paths.length ? '任意域名' : '—' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="路径" min-width="250">
           <template #default="{ row }">
-            <div v-for="(path, index) in row.paths" :key="`${path.path}-${index}`" class="path-item">
-              <div class="path-path">{{ path.path || '/' }}</div>
-              <div class="path-service">
-                <el-icon class="service-icon"><Connection /></el-icon>
-                <span>{{ path.service }}</span>
-                <span class="path-port">:{{ path.port }}</span>
+            <div v-if="row.paths.length" class="path-preview">
+              <div v-for="(path, index) in row.paths.slice(0, previewLimit)" :key="index" class="path-item">
+                <code class="path-path" :title="`${path.host || '任意域名'} · ${path.path || '—'}`">{{ path.path || '—' }}</code>
+                <el-icon class="path-arrow" aria-hidden="true"><ArrowRight /></el-icon>
+                <span class="path-service" :title="describeIngressBackend(path).target">{{ describeIngressBackend(path).target }}</span>
               </div>
+              <el-button v-if="row.paths.length > previewLimit" link class="more-routes" @click="openRoutes(row)">
+                查看全部 {{ row.paths.length }} 条路径
+              </el-button>
             </div>
-            <div v-if="!row.paths.length" class="empty-text">-</div>
+            <div v-else-if="row.defaultBackend" class="path-item">
+              <span class="empty-text">默认后端</span>
+              <el-icon class="path-arrow" aria-hidden="true"><ArrowRight /></el-icon>
+              <span class="path-service" :title="describeIngressBackend(row.defaultBackend).target">
+                {{ describeIngressBackend(row.defaultBackend).target }}
+              </span>
+            </div>
+            <span v-else class="empty-text">—</span>
           </template>
         </el-table-column>
         <el-table-column label="Ingress Class" prop="ingressClass" width="150">
@@ -90,6 +102,8 @@
         </el-table-column>
       </el-table>
     </div>
+
+    <IngressRoutesDrawer v-if="routesIngress" v-model="routesVisible" :ingress="routesIngress" />
 
     <el-dialog v-model="yamlDialogVisible" :title="`Ingress YAML - ${selectedIngress?.name}`" width="900px" :lock-scroll="false" class="yaml-dialog">
       <div class="yaml-editor-wrapper">
@@ -146,15 +160,20 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search, Link, Document, Edit, Delete, Monitor, Connection } from '@element-plus/icons-vue'
+import { Search, Link, Document, Edit, Delete, Monitor, ArrowRight } from '@element-plus/icons-vue'
 import { load, dump } from 'js-yaml'
 import { getIngresses, getIngressYAML, updateIngressYAML, createIngressYAML, createIngress, deleteIngress, getNamespaces, type IngressInfo } from '@/api/kubernetes'
 import IngressEditDialog from './IngressEditDialog.vue'
+import IngressRoutesDrawer from './IngressRoutesDrawer.vue'
+import { describeIngressBackend } from './ingressRoutes'
 
 const props = defineProps<{
   clusterId?: number
+  preferenceActive?: boolean
   namespace?: string
 }>()
 
@@ -163,9 +182,16 @@ const emit = defineEmits(['edit', 'yaml', 'refresh', 'count-update'])
 const loading = ref(false)
 const saving = ref(false)
 const ingressList = ref<IngressInfo[]>([])
+const previewLimit = 3
+const routesVisible = ref(false)
+const routesTarget = ref<Pick<IngressInfo, 'namespace' | 'name'>>()
+const routesIngress = computed(() => ingressList.value.find(item =>
+  item.namespace === routesTarget.value?.namespace && item.name === routesTarget.value?.name
+))
 const namespaces = ref<any[]>([])
 const searchName = ref('')
 const filterNamespace = ref('')
+const pagePreferences = useKubernetesPreferences({ page: 'network-IngressList', cluster: toRef(props, 'clusterId'), namespace: filterNamespace, fields: { searchName: preferenceField(searchName, { session: true }) }, active: () => props.preferenceActive !== false })
 const yamlDialogVisible = ref(false)
 const yamlContent = ref('')
 const selectedIngress = ref<IngressInfo | null>(null)
@@ -198,22 +224,35 @@ const filteredIngresses = computed(() => {
   if (filterNamespace.value) {
     result = result.filter(i => i.namespace === filterNamespace.value)
   }
-  return result
+  return result.map(ingress => ({ ...ingress, hosts: [...new Set(ingress.hosts)] }))
 })
 
+const openRoutes = (ingress: IngressInfo) => {
+  routesTarget.value = { namespace: ingress.namespace, name: ingress.name }
+  routesVisible.value = true
+}
+
+watch([() => props.clusterId, filterNamespace, () => props.preferenceActive], () => { routesVisible.value = false })
+watch(routesIngress, ingress => { if (!ingress) routesVisible.value = false })
+
+let preferenceRequest = 0
 const loadIngresses = async (showSuccess = false) => {
   if (!props.clusterId) return
+  const request = ++preferenceRequest, clusterId = props.clusterId, namespace = filterNamespace.value
   loading.value = true
   try {
-    const data = await getIngresses(props.clusterId, props.namespace || undefined)
+    const data = await getIngresses(clusterId, namespace || undefined)
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
     ingressList.value = data || []
     if (showSuccess) {
       ElMessage.success('刷新成功')
     }
   } catch (error) {
+    if (request !== preferenceRequest || clusterId !== props.clusterId || namespace !== filterNamespace.value) return
+    ingressList.value = []
     ElMessage.error('获取 Ingress 列表失败')
   } finally {
-    loading.value = false
+    if (request === preferenceRequest) loading.value = false
   }
 }
 
@@ -222,6 +261,7 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(props.clusterId)
     namespaces.value = data || []
+    pagePreferences.validateNamespaces(namespaces.value)
   } catch (error) {
   }
 }
@@ -271,7 +311,11 @@ const handleEditSuccess = () => {
 }
 
 const handleEditYAML = async (ingress: IngressInfo) => {
-  if (!props.clusterId) return
+  if (props.clusterId) {
+    emit('yaml', ingress)
+    return
+  }
+
   selectedIngress.value = ingress
   try {
     const response = await getIngressYAML(props.clusterId, ingress.namespace, ingress.name)
@@ -456,6 +500,8 @@ watch(() => props.clusterId, () => {
   loadNamespaces()
 })
 
+watch(filterNamespace, () => { if (props.preferenceActive !== false) void loadIngresses() })
+
 watch(() => props.namespace, () => {
   filterNamespace.value = props.namespace || ''
   loadIngresses()
@@ -527,7 +573,7 @@ defineExpose({
 }
 
 .search-icon {
-  color: #d4af37;
+  color: #64748b;
 }
 
 .table-wrapper {
@@ -540,25 +586,43 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1d4ed8;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.name-cell:hover .name-text,
+.more-routes:hover {
+  text-decoration: underline;
+}
+
+.name-cell:focus-visible,
+.more-routes:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .name-icon {
   width: 36px;
   height: 36px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
+  background: #f1f5f9;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #d4af37;
+  color: #475569;
   font-size: 18px;
   flex-shrink: 0;
-  border: 1px solid #d4af37;
+  border: 1px solid #e2e8f0;
 }
 
 .name-text {
   font-weight: 500;
-  color: #303133;
 }
 
 /* 表头图标 */
@@ -570,72 +634,83 @@ defineExpose({
 
 .header-icon {
   font-size: 16px;
-}
-
-.header-icon-blue {
-  color: #d4af37;
+  color: #64748b;
 }
 
 .host-item {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
-}
-
-.host-item:last-child {
-  margin-bottom: 0;
 }
 
 .host-icon {
-  color: #d4af37;
+  color: #64748b;
   font-size: 16px;
   flex-shrink: 0;
 }
 
 .host-text {
-  font-size: 14px;
-  font-weight: 600;
-  color: #303133;
-  word-break: break-all;
+  color: #334155;
+}
+
+.host-count {
+  flex: 0 0 auto;
+  color: #475569;
+  font-size: 12px;
+}
+
+.name-text,
+.host-text,
+.path-path,
+.path-service {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.path-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
 }
 
 .path-item {
-  padding: 10px 12px;
-  margin-bottom: 8px;
-  background-color: #fef9e7;
-  border: 1px solid #d4af37;
-  border-radius: 6px;
-}
-
-.path-item:last-child {
-  margin-bottom: 0;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  line-height: 20px;
 }
 
 .path-path {
-  font-size: 14px;
-  font-weight: 700;
-  color: #303133;
-  margin-bottom: 6px;
+  max-width: 64%;
+  color: #0f172a;
+  font-size: 12px;
   font-family: 'Monaco', 'Menlo', 'Courier New', monospace;
 }
 
+.path-arrow {
+  flex: 0 0 auto;
+  color: #64748b;
+}
+
 .path-service {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  color: #606266;
-}
-
-.service-icon {
-  color: #d4af37;
-  font-size: 14px;
-}
-
-.path-port {
-  color: #909399;
+  color: #475569;
   font-size: 12px;
+}
+
+.more-routes {
+  justify-self: start;
+  margin: 0;
+  padding: 0;
+  color: #1d4ed8;
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.more-routes:hover {
+  color: #1e40af;
 }
 
 .empty-text {
@@ -652,12 +727,12 @@ defineExpose({
 }
 
 .action-btn {
-  color: #d4af37;
+  color: #475569;
   transition: all 0.3s;
 }
 
 .action-btn:hover {
-  color: #bfa13f;
+  color: #0f172a;
 }
 
 .action-btn.danger {
@@ -671,7 +746,7 @@ defineExpose({
 /* YAML 编辑弹窗 */
 .yaml-editor-wrapper {
   display: flex;
-  border: 1px solid #d4af37;
+  border: 1px solid #334155;
   border-radius: 6px;
   overflow: hidden;
   background-color: #000000;
@@ -699,7 +774,7 @@ defineExpose({
 .yaml-textarea {
   flex: 1;
   background-color: #000000;
-  color: #d4af37;
+  color: #e2e8f0;
   border: none;
   outline: none;
   padding: 16px;

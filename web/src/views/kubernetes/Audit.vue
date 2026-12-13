@@ -1,29 +1,20 @@
 <template>
   <div class="audit-container">
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Monitor /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">终端审计</h2>
-          <p class="page-subtitle">查看用户终端操作记录和会话回放</p>
-        </div>
-      </div>
-      <div class="header-actions">
+    <KubernetesPageHeader title="终端审计" description="查看用户终端操作记录和会话回放" :icon="Monitor">
+      <template #actions>
         <el-button class="black-button" @click="loadSessions">
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           刷新
         </el-button>
-      </div>
-    </div>
+      </template>
+    </KubernetesPageHeader>
 
     <!-- 搜索栏 -->
-    <div class="search-bar">
+    <div class="search-bar k8s-page-toolbar">
       <el-input
-        v-model="searchPod"
-        placeholder="搜索 Pod 名称..."
+        v-model="searchTarget"
+        placeholder="搜索节点、Pod 或用户"
         clearable
         class="search-input"
         @input="handleSearch"
@@ -57,20 +48,24 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="命名空间" prop="namespace" width="150" />
+        <el-table-column label="命名空间" prop="namespace" width="150">
+          <template #default="{ row }">{{ row.targetType === 'node' ? '—' : row.namespace }}</template>
+        </el-table-column>
 
-        <el-table-column label="Pod" prop="podName" min-width="180">
+        <el-table-column label="终端目标" min-width="220">
           <template #default="{ row }">
             <div class="pod-cell">
-              <el-icon class="pod-icon"><Box /></el-icon>
-              <span class="pod-name">{{ row.podName }}</span>
+              <el-icon class="pod-icon"><component :is="row.targetType === 'node' ? Monitor : Box" /></el-icon>
+              <el-tag size="small" type="info">{{ row.targetType === 'node' ? '节点' : 'Pod' }}</el-tag>
+              <span class="pod-name">{{ terminalTargetName(row) }}</span>
             </div>
           </template>
         </el-table-column>
 
         <el-table-column label="Container" prop="containerName" width="150">
           <template #default="{ row }">
-            <el-tag size="small" type="info">{{ row.containerName }}</el-tag>
+            <el-tag v-if="row.targetType !== 'node'" size="small" type="info">{{ row.containerName }}</el-tag>
+            <span v-else>—</span>
           </template>
         </el-table-column>
 
@@ -95,17 +90,20 @@
           </template>
         </el-table-column>
 
+        <el-table-column label="录制状态" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.status === 'recording'" size="small" type="info">录制中</el-tag>
+            <el-tag v-else-if="row.status === 'failed'" size="small" type="warning">未完整</el-tag>
+            <span v-else>已完成</span>
+          </template>
+        </el-table-column>
+
         <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <div class="action-buttons">
               <el-tooltip content="播放" placement="top">
-                <el-button link class="action-btn" @click="handlePlay(row)">
+                <el-button link class="action-btn" :disabled="row.status === 'recording'" @click="handlePlay(row)">
                   <el-icon :size="18"><VideoPlay /></el-icon>
-                </el-button>
-              </el-tooltip>
-              <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn danger" @click="handleDelete(row)">
-                  <el-icon :size="18"><Delete /></el-icon>
                 </el-button>
               </el-tooltip>
             </div>
@@ -128,8 +126,8 @@
     <!-- 播放弹窗 -->
     <el-dialog
       v-model="playDialogVisible"
-      :title="`终端回放 - ${selectedSession?.podName}`"
-      width="90%"
+      :title="`终端回放 - ${selectedSession ? terminalTargetName(selectedSession) : ''}`"
+      width="min(1500px, 92vw)"
       class="play-dialog"
       @close="handleClosePlay"
     >
@@ -139,16 +137,16 @@
             <span class="info-label">集群:</span>
             <span class="info-value">{{ selectedSession?.clusterName || '-' }}</span>
           </div>
-          <div class="info-item">
-            <span class="info-label">命名空间:</span>
+          <div v-if="selectedSession?.targetType !== 'node'" class="info-item">
+            <span class="info-label">命名空间</span>
             <span class="info-value">{{ selectedSession?.namespace }}</span>
           </div>
           <div class="info-item">
-            <span class="info-label">Pod:</span>
-            <span class="info-value">{{ selectedSession?.podName }}</span>
+            <span class="info-label">{{ selectedSession?.targetType === 'node' ? '节点' : 'Pod' }}</span>
+            <span class="info-value">{{ selectedSession ? terminalTargetName(selectedSession) : '—' }}</span>
           </div>
-          <div class="info-item">
-            <span class="info-label">Container:</span>
+          <div v-if="selectedSession?.targetType !== 'node'" class="info-item">
+            <span class="info-label">容器</span>
             <span class="info-value">{{ selectedSession?.containerName }}</span>
           </div>
           <div class="info-item">
@@ -173,7 +171,11 @@
             v-if="recordingUrl"
             :src="recordingUrl"
             :cols="120"
-            :rows="30"
+            :rows="32"
+            height="100%"
+            min-height="460px"
+            fit="both"
+            terminal-font-size="16px"
             :autoplay="true"
             :preload="true"
           />
@@ -184,8 +186,10 @@
 </template>
 
 <script setup lang="ts">
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import {
   Search,
   Refresh,
@@ -193,7 +197,6 @@ import {
   Box,
   User,
   VideoPlay,
-  Delete,
   Monitor
 } from '@element-plus/icons-vue'
 import request from '@/utils/request'
@@ -204,6 +207,9 @@ interface TerminalSession {
   id: number
   clusterId: number
   clusterName: string
+  targetType?: 'pod' | 'node'
+  nodeName?: string
+  status?: 'recording' | 'completed' | 'failed'
   namespace: string
   podName: string
   containerName: string
@@ -218,11 +224,13 @@ const loading = ref(false)
 const sessionList = ref<TerminalSession[]>([])
 
 // 搜索
-const searchPod = ref('')
+const searchTarget = ref('')
+const terminalTargetName = (row: TerminalSession) => row.targetType === 'node' ? row.nodeName || '—' : row.podName
 
 // 分页
 const currentPage = ref(1)
 const pageSize = ref(10)
+useKubernetesPreferences({ page: 'audit', fields: { searchPod: preferenceField(searchTarget, { session: true }), pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value > 0 && value <= 1000 }) }, onReset: () => { currentPage.value = 1 } })
 
 // 播放弹窗
 const playDialogVisible = ref(false)
@@ -231,15 +239,11 @@ const recordingUrl = ref('')
 
 // 过滤后的列表
 const filteredSessions = computed(() => {
-  let result = sessionList.value
-
-  if (searchPod.value) {
-    result = result.filter(s =>
-      s.podName.toLowerCase().includes(searchPod.value.toLowerCase())
-    )
-  }
-
-  return result
+  const text = searchTarget.value.trim().toLowerCase()
+  if (!text) return sessionList.value
+  return sessionList.value.filter(session =>
+    [terminalTargetName(session), session.username].some(value => value.toLowerCase().includes(text))
+  )
 })
 
 // 分页后的列表
@@ -326,27 +330,15 @@ const handlePlay = async (row: TerminalSession) => {
   try {
     // 使用原生 axios 获取录制文件，因为后端直接返回文件内容（不是标准响应格式）
     const token = localStorage.getItem('token')
-    const response = await axios.get(`/api/v1/plugins/kubernetes/terminal/sessions/${row.id}/play`, {
+    const response = await axios.get<Blob>(`/api/v1/plugins/kubernetes/terminal/sessions/${row.id}/play`, {
       headers: {
         Authorization: `Bearer ${token}`
-      }
+      },
+      responseType: 'blob'
     })
 
-
-    // 将数据转换为字符串并创建 blob
-    let jsonString: string
-    if (typeof response.data === 'string') {
-      jsonString = response.data
-    } else if (response.data instanceof ArrayBuffer) {
-      // 如果是 ArrayBuffer，转换为字符串
-      const decoder = new TextDecoder('utf-8')
-      jsonString = decoder.decode(response.data)
-    } else {
-      jsonString = JSON.stringify(response.data)
-    }
-
-    const blob = new Blob([jsonString], { type: 'application/json' })
-    recordingUrl.value = URL.createObjectURL(blob)
+    if (recordingUrl.value) URL.revokeObjectURL(recordingUrl.value)
+    recordingUrl.value = URL.createObjectURL(response.data)
 
     playDialogVisible.value = true
   } catch (error: any) {
@@ -363,30 +355,6 @@ const handleClosePlay = () => {
   selectedSession.value = null
 }
 
-// 删除会话
-const handleDelete = async (row: TerminalSession) => {
-  try {
-    await ElMessageBox.confirm(
-      `确定要删除终端会话记录吗？此操作不可恢复！`,
-      '删除确认',
-      {
-        confirmButtonText: '确定删除',
-        cancelButtonText: '取消',
-        type: 'error'
-      }
-    )
-
-    await request.delete(`/api/v1/plugins/kubernetes/terminal/sessions/${row.id}`)
-
-    ElMessage.success('删除成功')
-    await loadSessions()
-  } catch (error: any) {
-    if (error !== 'cancel') {
-      ElMessage.error(`删除失败: ${error.response?.data?.message || error.message}`)
-    }
-  }
-}
-
 onMounted(() => {
   loadSessions()
 })
@@ -399,57 +367,11 @@ onMounted(() => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 16px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .black-button {
   background-color: #000000 !important;
@@ -589,51 +511,57 @@ onMounted(() => {
 }
 
 .play-dialog :deep(.el-dialog__body) {
-  padding: 24px;
-  background-color: #1a1a1a;
+  padding: 16px 20px 20px;
+  background-color: #ffffff;
+  max-height: calc(100vh - 96px);
+  overflow: hidden;
 }
 
 .play-container {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
+  max-height: calc(100vh - 136px);
+  min-height: 0;
 }
 
 .play-info {
   display: flex;
   flex-wrap: wrap;
-  gap: 20px;
-  padding: 20px;
-  background: rgba(255, 255, 255, 0.95);
+  gap: 10px 16px;
+  padding: 10px 12px;
+  background: #f8fafc;
   border-radius: 8px;
-  border: 1px solid #d4af37;
+  border: 1px solid #e4e7ed;
+  flex-shrink: 0;
 }
 
 .info-item {
   display: flex;
-  gap: 10px;
+  gap: 6px;
   align-items: center;
 }
 
 .info-label {
-  color: #d4af37;
+  color: #667085;
   font-weight: 600;
-  font-size: 15px;
-  min-width: 60px;
+  font-size: 12px;
+  min-width: auto;
 }
 
 .info-value {
-  color: #000000;
-  font-size: 15px;
+  color: #111827;
+  font-size: 12px;
   font-weight: 500;
 }
 
 .player-wrapper {
   background: #000;
   border-radius: 8px;
-  border: 1px solid #d4af37;
+  border: 1px solid #273244;
   overflow: hidden;
-  min-height: 400px;
-  aspect-ratio: 16/9;
+  height: min(740px, 72vh);
+  min-height: 460px;
+  flex-shrink: 1;
 }
 </style>

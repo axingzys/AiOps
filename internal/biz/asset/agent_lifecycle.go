@@ -15,8 +15,15 @@ import (
 	"time"
 
 	"github.com/ydcloud-dy/opshub/internal/conf"
+	"github.com/ydcloud-dy/opshub/pkg/agentgateway"
 	sshclient "github.com/ydcloud-dy/opshub/pkg/ssh"
 	"gorm.io/gorm"
+)
+
+const (
+	agentLifecycleRunningTimeout = 7 * time.Minute
+	agentLifecycleTimeoutLimit   = 100
+	agentDeployPreflightStage    = "preflight"
 )
 
 func (uc *AgentUseCase) Deploy(ctx context.Context, hostIDs []uint, operatorID uint, baseURL string) ([]*AgentJobVO, error) {
@@ -24,7 +31,9 @@ func (uc *AgentUseCase) Deploy(ctx context.Context, hostIDs []uint, operatorID u
 
 	results := make([]*AgentJobVO, 0, len(hostIDs))
 	for _, hostID := range dedupeHostIDs(hostIDs) {
-		jobVO, err := uc.deployOne(ctx, hostID, operatorID, baseURL)
+		jobVO, err := uc.withAgentOperation(ctx, hostID, func(runCtx context.Context) (*AgentJobVO, error) {
+			return uc.deployOne(runCtx, hostID, operatorID, baseURL, true)
+		})
 		if err != nil {
 			if jobVO != nil {
 				results = append(results, jobVO)
@@ -53,26 +62,23 @@ func (uc *AgentUseCase) Reinstall(ctx context.Context, hostIDs []uint, operatorI
 
 	results := make([]*AgentJobVO, 0, len(hostIDs))
 	for _, hostID := range dedupeHostIDs(hostIDs) {
-		uninstallJob, uninstallErr := uc.uninstallOne(ctx, hostID, operatorID)
-		if uninstallErr != nil || isAgentJobFailed(uninstallJob) {
-			if uninstallJob != nil {
-				results = append(results, uninstallJob)
-				continue
+		job, err := uc.withAgentOperation(ctx, hostID, func(runCtx context.Context) (*AgentJobVO, error) {
+			uninstallJob, uninstallErr := uc.uninstallOne(runCtx, hostID, operatorID)
+			if uninstallErr != nil || isAgentJobFailed(uninstallJob) {
+				return uninstallJob, uninstallErr
 			}
-			results = append(results, newAgentJobFailureVO(hostID, AgentJobTypeReinstall, "卸载旧 Agent 失败", uninstallErr))
-			continue
-		}
-
-		deployJob, deployErr := uc.deployOne(ctx, hostID, operatorID, baseURL)
-		if deployErr != nil {
-			if deployJob != nil {
-				results = append(results, deployJob)
-				continue
+			if err := runCtx.Err(); err != nil {
+				return nil, err
 			}
-			results = append(results, newAgentJobFailureVO(hostID, AgentJobTypeReinstall, "重新部署 Agent 失败", deployErr))
-			continue
+			return uc.deployOne(runCtx, hostID, operatorID, baseURL, false)
+		})
+		if job == nil {
+			job = newAgentJobFailureVO(hostID, AgentJobTypeReinstall, "重新部署 Agent 失败", err)
 		}
-		results = append(results, deployJob)
+		if err != nil {
+			job.Status, job.Error = AgentJobStatusFailed, err.Error()
+		}
+		results = append(results, job)
 	}
 
 	return results, nil
@@ -81,7 +87,9 @@ func (uc *AgentUseCase) Reinstall(ctx context.Context, hostIDs []uint, operatorI
 func (uc *AgentUseCase) Uninstall(ctx context.Context, hostIDs []uint, operatorID uint) ([]*AgentJobVO, error) {
 	results := make([]*AgentJobVO, 0, len(hostIDs))
 	for _, hostID := range dedupeHostIDs(hostIDs) {
-		jobVO, err := uc.uninstallOne(ctx, hostID, operatorID)
+		jobVO, err := uc.withAgentOperation(ctx, hostID, func(runCtx context.Context) (*AgentJobVO, error) {
+			return uc.uninstallOne(runCtx, hostID, operatorID)
+		})
 		if err != nil {
 			if jobVO != nil {
 				results = append(results, jobVO)
@@ -105,13 +113,41 @@ func (uc *AgentUseCase) Uninstall(ctx context.Context, hostIDs []uint, operatorI
 	return results, nil
 }
 
-func (uc *AgentUseCase) List(ctx context.Context, page, pageSize int, keyword, status string, accessibleHostIDs []uint) ([]*AgentListItemVO, int64, error) {
-	agents, total, err := uc.agentRepo.List(ctx, page, pageSize, keyword, accessibleHostIDs, status)
+func (uc *AgentUseCase) List(ctx context.Context, query AgentListQuery) ([]*AgentListItemVO, int64, error) {
+	now := time.Now()
+	if err := uc.reconcileStaleAgentLifecycle(ctx, now); err != nil {
+		return nil, 0, err
+	}
+
+	if query.NeedsAttention {
+		records, err := uc.agentRepo.ListGovernance(ctx, query.AccessibleHostIDs)
+		if err != nil {
+			return nil, 0, err
+		}
+		matching := make([]uint, 0)
+		for _, record := range records {
+			host, agent := hostAndAgentFromGovernanceRecord(record)
+			if assessAgentGovernance(host, agent, now).NeedsAttention {
+				matching = append(matching, host.ID)
+			}
+		}
+		if len(matching) == 0 {
+			return []*AgentListItemVO{}, 0, nil
+		}
+		query.AccessibleHostIDs = matching
+	}
+	query.CurrentVersion = agentVersionCurrent
+	query.HeartbeatCutoff = now.Add(-agentHeartbeatTimeout)
+	agents, total, err := uc.agentRepo.List(ctx, query)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	monitorSnapshot := uc.loadAgentMonitorSnapshot(ctx)
+	var siteMetricHealth map[uint]agentSiteMetricHealth
+	var siteMetricsError error
+	siteMetricsLoaded := false
+	sites := make(map[uint]*AgentSiteGateway)
 	list := make([]*AgentListItemVO, 0, len(agents))
 	for _, agentModel := range agents {
 		host, err := uc.hostRepo.GetByID(ctx, agentModel.HostID)
@@ -123,7 +159,9 @@ func (uc *AgentUseCase) List(ctx context.Context, page, pageSize int, keyword, s
 		hostIP := agentListHostIP(host)
 		item := &AgentListItemVO{
 			HostID:           host.ID,
+			SiteGatewayID:    host.AgentSiteGatewayID,
 			HostName:         host.Name,
+			OSType:           host.OSType,
 			IP:               hostIP,
 			HostIP:           hostIP,
 			PrimaryPrivateIP: host.PrimaryPrivateIP,
@@ -139,6 +177,7 @@ func (uc *AgentUseCase) List(ctx context.Context, page, pageSize int, keyword, s
 			UpdateTime:       agentModel.UpdatedAt.Format("2006-01-02 15:04:05"),
 			LastError:        firstNonEmpty([]string{agentModel.LastError, host.AgentLastError}),
 			AgentID:          firstNonEmpty([]string{agentModel.AgentID, host.AgentID}),
+			ServiceName:      agentModel.ServiceName,
 		}
 		if agentModel.LastHeartbeatAt != nil {
 			item.LastHeartbeatAt = agentModel.LastHeartbeatAt.Format("2006-01-02 15:04:05")
@@ -146,7 +185,23 @@ func (uc *AgentUseCase) List(ctx context.Context, page, pageSize int, keyword, s
 		if agentModel.LastReportAt != nil {
 			item.LastReportAt = agentModel.LastReportAt.Format("2006-01-02 15:04:05")
 		}
-		applyAgentMonitorStatus(host, agentModel, item, monitorSnapshot)
+		if host.AgentSiteGatewayID != 0 && uc.siteGatewayRepo != nil {
+			gateway, seen := sites[host.AgentSiteGatewayID]
+			if !seen {
+				if row, err := uc.siteGatewayRepo.GetGateway(ctx, host.AgentSiteGatewayID); err == nil {
+					gateway = row
+				}
+				sites[host.AgentSiteGatewayID] = gateway
+			}
+			if !siteMetricsLoaded {
+				siteMetricHealth, siteMetricsError = uc.querySiteMetricHealth(ctx)
+				siteMetricsLoaded = true
+			}
+			applySiteMetricStatus(item, gateway, siteMetricHealth[host.ID], siteMetricsError)
+		} else {
+			applyAgentMonitorStatus(host, agentModel, item, monitorSnapshot)
+		}
+		applyAgentGovernanceAssessment(item, host, agentModel, now)
 		list = append(list, item)
 	}
 
@@ -165,6 +220,11 @@ type agentPrometheusTargetHealth struct {
 	ScrapeURL  string
 	LastScrape string
 }
+
+const (
+	agentPrometheusCollectingMessage = "等待首次监控数据上报"
+	agentPrometheusCollectingStage   = "等待首次采集"
+)
 
 type agentPrometheusTargetsResponse struct {
 	Status string `json:"status"`
@@ -266,6 +326,7 @@ func applyAgentMonitorStatus(host *Host, agentModel *AssetAgent, item *AgentList
 	inGrace := isAgentPrometheusInGrace(agentModel)
 	if snapshot.QueryError != nil {
 		if inGrace {
+			markAgentMonitorCollecting(item)
 			return
 		}
 		markAgentMonitorError(item, fmt.Sprintf("Prometheus 查询失败: %v", snapshot.QueryError))
@@ -275,12 +336,18 @@ func applyAgentMonitorStatus(host *Host, agentModel *AssetAgent, item *AgentList
 	target, ok := snapshot.Targets[host.ID]
 	if !ok {
 		if inGrace {
+			markAgentMonitorCollecting(item)
 			return
 		}
 		markAgentMonitorError(item, "Prometheus 未发现该 Agent 抓取目标")
 		return
 	}
-	if isPendingPrometheusTarget(target) {
+	if isCollectingPrometheusTarget(target) && inGrace {
+		markAgentMonitorCollecting(item)
+		return
+	}
+	if inGrace && isTransientPrometheusTargetDown(target) {
+		markAgentMonitorCollecting(item)
 		return
 	}
 	if !strings.EqualFold(target.Health, "up") {
@@ -307,18 +374,50 @@ func isAgentPrometheusInGrace(agentModel *AssetAgent) bool {
 	return time.Since(*startedAt) <= agentPrometheusGrace
 }
 
-func isPendingPrometheusTarget(target agentPrometheusTargetHealth) bool {
+func isCollectingPrometheusTarget(target agentPrometheusTargetHealth) bool {
 	health := strings.TrimSpace(target.Health)
-	if health != "" && !strings.EqualFold(health, "unknown") {
+	return health == "" || strings.EqualFold(health, "unknown")
+}
+
+func isTransientPrometheusTargetDown(target agentPrometheusTargetHealth) bool {
+	if !strings.EqualFold(strings.TrimSpace(target.Health), "down") {
 		return false
 	}
-	return strings.TrimSpace(target.LastScrape) == "" && strings.TrimSpace(target.LastError) == ""
+	message := strings.ToLower(strings.TrimSpace(target.LastError))
+	if message == "" {
+		return true
+	}
+	transientMarkers := []string{
+		"connection refused",
+		"actively refused",
+		"connection reset",
+		"connection reset by peer",
+		"i/o timeout",
+		"context deadline exceeded",
+		"no route to host",
+	}
+	for _, marker := range transientMarkers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func markAgentMonitorCollecting(item *AgentListItemVO) {
+	item.HealthStatus = AgentHealthStatusCollecting
+	item.MonitorMessage = agentPrometheusCollectingMessage
+	item.LastError = ""
+	if item.InstallProgress >= 100 {
+		item.InstallStageText = agentPrometheusCollectingStage
+	}
 }
 
 func markAgentMonitorError(item *AgentListItemVO, message string) {
 	item.Status = AgentStatusError
 	item.StatusText = AgentStatusText(AgentStatusError)
-	item.HealthStatus = "degraded"
+	item.HealthStatus = AgentHealthStatusDegraded
+	item.MonitorMessage = ""
 	item.LastError = strings.TrimSpace(message)
 }
 
@@ -341,9 +440,13 @@ func (uc *AgentUseCase) GetInventory(ctx context.Context, hostID uint) (*HostInv
 	decodeJSON(item.PublicIPsJSON, &vo.PublicIPs)
 	decodeJSON(item.InterfacesJSON, &vo.Interfaces)
 	decodeJSON(item.DisksJSON, &vo.Disks)
+	vo.Disks = convertDiskInventory(vo.Disks)
 	decodeJSON(item.TopProcessesJSON, &vo.TopProcesses)
+	applyTopIOProcesses(vo)
 	decodeJSON(item.ListeningPortsJSON, &vo.ListeningPorts)
+	decodeJSON(item.WatchResultsJSON, &vo.WatchResults)
 	decodeJSON(item.ConfigSummaryJSON, &vo.ConfigSummary)
+	decodeJSON(item.MachineIdentityJSON, &vo.MachineIdentity)
 	if item.CollectedAt != nil {
 		vo.CollectedAt = item.CollectedAt.Format("2006-01-02 15:04:05")
 	}
@@ -363,17 +466,21 @@ func (uc *AgentUseCase) GetJob(ctx context.Context, id uint) (*AgentJobVO, error
 	return toAgentJobVO(job), nil
 }
 
-func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID uint, baseURL string) (*AgentJobVO, error) {
+func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID uint, baseURL string, preflight bool) (*AgentJobVO, error) {
 	host, err := uc.hostRepo.GetByID(ctx, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("获取主机失败: %w", err)
 	}
+	if err := uc.checkGatewaySelfCollection(ctx, hostID); err != nil {
+		return nil, err
+	}
 	switch host.OSType {
-	case OSTypeLinux:
-	case OSTypeWindows:
-		return uc.deployWindowsOne(ctx, host, operatorID, baseURL)
+	case OSTypeLinux, OSTypeWindows:
 	default:
 		return nil, fmt.Errorf("当前操作系统暂不支持自动部署 Agent")
+	}
+	if host.AgentSiteGatewayID != 0 {
+		return uc.deployThroughSiteGateway(ctx, host, operatorID)
 	}
 
 	now := time.Now()
@@ -387,6 +494,11 @@ func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID u
 		OperatorID: operatorID,
 		StartedAt:  &now,
 	}
+	if preflight {
+		job.Progress = 0
+		job.Stage = agentDeployPreflightStage
+		job.Message = "检查目标主机与 OpsHub 的连通性"
+	}
 	if err := uc.jobRepo.Create(ctx, job); err != nil {
 		return nil, fmt.Errorf("创建部署任务失败: %w", err)
 	}
@@ -397,14 +509,45 @@ func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID u
 		return toAgentJobVO(job), err
 	}
 	agentModel.Status = AgentStatusDeploying
-	agentModel.InstallProgress = 5
-	agentModel.InstallStage = "building"
+	agentModel.InstallProgress = job.Progress
+	agentModel.InstallStage = job.Stage
 	agentModel.LastError = ""
 	agentModel.DeployedBy = operatorID
 	agentModel.DeployedAt = &now
 	if err := uc.saveAgentModel(ctx, agentModel, created); err != nil {
 		_ = uc.markJobFailed(ctx, job, "building", "保存 Agent 记录失败", err)
 		return toAgentJobVO(job), err
+	}
+
+	var healthURL string
+	if preflight {
+		healthURL, err = agentHealthCheckURL(baseURL)
+		if err != nil {
+			return uc.failAgentDeployPreparation(ctx, job, agentModel, "", fmt.Errorf("主机 %s 的 OpsHub 回连地址无效", agentListHostIP(host)))
+		}
+	}
+	if host.OSType == OSTypeWindows {
+		return uc.deployWindowsOne(ctx, host, job, agentModel, baseURL, healthURL)
+	}
+
+	targetHost, credential, err := uc.resolveLinuxDeployTarget(ctx, host)
+	if err != nil {
+		return uc.failAgentDeployPreparation(ctx, job, agentModel, "校验 SSH 信息失败", fmt.Errorf("主机 %s 的 SSH 配置无法使用：%w", agentListHostIP(host), err))
+	}
+
+	sshConn, err := uc.createSSHClientContext(ctx, targetHost, credential)
+	if err != nil {
+		if preflight {
+			err = fmt.Errorf("无法通过 SSH 连接主机 %s，请检查端口和凭据", agentListHostIP(host))
+		}
+		return uc.failAgentDeployPreparation(ctx, job, agentModel, "创建 SSH 连接失败", err)
+	}
+	defer sshConn.Close()
+
+	if preflight {
+		if err := checkSSHAgentCallback(ctx, host, sshConn, healthURL); err != nil {
+			return uc.failAgentDeployPreparation(ctx, job, agentModel, "", err)
+		}
 	}
 
 	bootstrap, err := uc.GenerateBootstrap(ctx, host.ID, baseURL)
@@ -417,25 +560,6 @@ func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID u
 		return toAgentJobVO(job), err
 	}
 
-	targetHost, credential, err := uc.resolveLinuxDeployTarget(ctx, host)
-	if err != nil {
-		_ = uc.markJobFailed(ctx, job, "building", "校验 SSH 信息失败", err)
-		agentModel.Status = AgentStatusError
-		agentModel.LastError = err.Error()
-		_ = uc.agentRepo.Update(ctx, agentModel)
-		return toAgentJobVO(job), err
-	}
-
-	sshConn, err := uc.createSSHClient(targetHost, credential)
-	if err != nil {
-		_ = uc.markJobFailed(ctx, job, "building", "创建 SSH 连接失败", err)
-		agentModel.Status = AgentStatusError
-		agentModel.LastError = err.Error()
-		_ = uc.agentRepo.Update(ctx, agentModel)
-		return toAgentJobVO(job), err
-	}
-	defer sshConn.Close()
-
 	if err := uc.markJobRunning(ctx, job, 20, "uploading", "执行远程安装命令"); err != nil {
 		return toAgentJobVO(job), err
 	}
@@ -446,7 +570,7 @@ func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID u
 		return toAgentJobVO(job), err
 	}
 
-	if _, err := sshConn.ExecuteWithTimeout(bootstrap.InstallCommand, 5*time.Minute); err != nil {
+	if _, err := sshConn.ExecuteWithContext(ctx, bootstrap.InstallCommand, 5*time.Minute); err != nil {
 		_ = uc.markJobFailed(ctx, job, "uploading", "远程安装命令执行失败", err)
 		agentModel.Status = AgentStatusError
 		agentModel.LastError = err.Error()
@@ -493,6 +617,17 @@ func (uc *AgentUseCase) deployOne(ctx context.Context, hostID uint, operatorID u
 	return toAgentJobVO(job), nil
 }
 
+func (uc *AgentUseCase) failAgentDeployPreparation(ctx context.Context, job *AssetAgentJob, agentModel *AssetAgent, message string, err error) (*AgentJobVO, error) {
+	if job.Stage == agentDeployPreflightStage {
+		message = "连通性预检失败"
+	}
+	agentModel.Status = AgentStatusError
+	agentModel.LastError = err.Error()
+	jobErr := uc.markJobFailed(ctx, job, job.Stage, message, err)
+	agentErr := uc.agentRepo.Update(ctx, agentModel)
+	return toAgentJobVO(job), errors.Join(err, jobErr, agentErr)
+}
+
 func (uc *AgentUseCase) uninstallOne(ctx context.Context, hostID uint, operatorID uint) (*AgentJobVO, error) {
 	host, err := uc.hostRepo.GetByID(ctx, hostID)
 	if err != nil {
@@ -500,6 +635,12 @@ func (uc *AgentUseCase) uninstallOne(ctx context.Context, hostID uint, operatorI
 			return uc.cleanupOrphanAgentPlatformState(ctx, hostID, operatorID, "主机不存在，清理平台侧 Agent 记录")
 		}
 		return nil, fmt.Errorf("获取主机失败: %w", err)
+	}
+	if err := uc.checkGatewaySelfCollection(ctx, hostID); err != nil {
+		return nil, err
+	}
+	if host.AgentSiteGatewayID != 0 {
+		return nil, errors.New("站点网关支持安全升级。卸载请由站点运维执行")
 	}
 	switch host.OSType {
 	case OSTypeLinux:
@@ -548,7 +689,7 @@ func (uc *AgentUseCase) uninstallOne(ctx context.Context, hostID uint, operatorI
 		return toAgentJobVO(job), err
 	}
 
-	sshConn, err := uc.createSSHClient(targetHost, credential)
+	sshConn, err := uc.createSSHClientContext(ctx, targetHost, credential)
 	if err != nil {
 		_ = uc.markJobFailed(ctx, job, "removing", "创建 SSH 连接失败", err)
 		return toAgentJobVO(job), err
@@ -569,7 +710,7 @@ func (uc *AgentUseCase) uninstallOne(ctx context.Context, hostID uint, operatorI
 		}
 	}
 
-	if _, err := sshConn.ExecuteWithTimeout(renderAgentUninstallShellScript(agentModel.ServiceName, agentModel.InstallPath), 3*time.Minute); err != nil {
+	if _, err := sshConn.ExecuteWithContext(ctx, renderAgentUninstallShellScript(agentModel.ServiceName, agentModel.InstallPath), 3*time.Minute); err != nil {
 		_ = uc.markJobFailed(ctx, job, "removing", "远程卸载命令执行失败", err)
 		if !missingAgentRecord {
 			agentModel.Status = AgentStatusError
@@ -673,6 +814,7 @@ func (uc *AgentUseCase) resolveLinuxDeployTarget(ctx context.Context, host *Host
 
 func (uc *AgentUseCase) resolveLinuxCredential(ctx context.Context, host *Host) (*Credential, uint, error) {
 	seen := map[uint]struct{}{}
+	var lastErr error
 	for _, credentialID := range []uint{host.CredentialID, host.ManagementCredentialID} {
 		if credentialID == 0 {
 			continue
@@ -683,72 +825,26 @@ func (uc *AgentUseCase) resolveLinuxCredential(ctx context.Context, host *Host) 
 		seen[credentialID] = struct{}{}
 
 		credential, err := uc.credentialRepo.GetByIDDecrypted(ctx, credentialID)
+		if err == nil && normalizeCredentialProtocol(credential.Protocol) != ManagementModeSSH {
+			err = fmt.Errorf("Linux 远程维护需要 SSH 凭据")
+		}
 		if err == nil {
 			return credential, credentialID, nil
 		}
+		lastErr = err
 	}
 
-	candidates, err := uc.credentialRepo.GetAll(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("获取 SSH 凭证失败: %w", err)
+	if lastErr != nil {
+		return nil, 0, fmt.Errorf("获取主机已绑定 SSH 凭证失败: %w", lastErr)
 	}
-
-	for _, item := range candidates {
-		if item == nil || item.ID == 0 {
-			continue
-		}
-		if _, ok := seen[item.ID]; ok {
-			continue
-		}
-		if !matchesLinuxCredentialFallback(item, host) {
-			continue
-		}
-
-		credential, err := uc.credentialRepo.GetByIDDecrypted(ctx, item.ID)
-		if err != nil {
-			continue
-		}
-		if err := uc.testLinuxCredential(host, credential); err != nil {
-			continue
-		}
-		return credential, item.ID, nil
-	}
-
 	return nil, 0, fmt.Errorf("主机未配置 SSH 凭证")
 }
 
-func matchesLinuxCredentialFallback(item *Credential, host *Host) bool {
-	if item == nil {
-		return false
-	}
-	if normalizeCredentialProtocol(item.Protocol) != ManagementModeSSH {
-		return false
-	}
-	if sshUser := strings.TrimSpace(host.SSHUser); sshUser != "" && !strings.EqualFold(strings.TrimSpace(item.Username), sshUser) {
-		return false
-	}
-
-	hostName := strings.TrimSpace(host.Name)
-	hostIP := strings.TrimSpace(host.IP)
-	credentialName := strings.TrimSpace(item.Name)
-	return credentialName != "" && (strings.EqualFold(credentialName, hostName) || strings.EqualFold(credentialName, hostIP))
-}
-
-func (uc *AgentUseCase) testLinuxCredential(host *Host, credential *Credential) error {
-	target := *host
-	if target.Port <= 0 {
-		target.Port = 22
-	}
-
-	sshConn, err := uc.createSSHClient(&target, credential)
-	if err != nil {
-		return err
-	}
-	defer sshConn.Close()
-	return nil
-}
-
 func (uc *AgentUseCase) createSSHClient(host *Host, credential *Credential) (*sshclient.Client, error) {
+	return uc.createSSHClientContext(context.Background(), host, credential)
+}
+
+func (uc *AgentUseCase) createSSHClientContext(ctx context.Context, host *Host, credential *Credential) (*sshclient.Client, error) {
 	var privateKey []byte
 	if credential.Type == "password" && credential.Password == "" {
 		return nil, fmt.Errorf("SSH 密码为空")
@@ -760,7 +856,8 @@ func (uc *AgentUseCase) createSSHClient(host *Host, credential *Credential) (*ss
 		privateKey = []byte(credential.PrivateKey)
 	}
 
-	return sshclient.NewClient(
+	return sshclient.NewClientContext(
+		ctx,
 		host.IP,
 		host.Port,
 		host.SSHUser,
@@ -771,6 +868,9 @@ func (uc *AgentUseCase) createSSHClient(host *Host, credential *Credential) (*ss
 }
 
 func (uc *AgentUseCase) syncPrometheusTarget(host *Host) error {
+	if host.AgentSiteGatewayID != 0 {
+		return uc.removePrometheusTarget(host.ID)
+	}
 	fileSDDir := strings.TrimSpace(uc.promCfg.FileSDDir)
 	if !uc.promCfg.Enabled && fileSDDir == "" {
 		return nil
@@ -807,6 +907,45 @@ func (uc *AgentUseCase) syncPrometheusTarget(host *Host) error {
 
 	filePath := filepath.Join(fileSDDir, fmt.Sprintf("agent-%d.json", host.ID))
 	return os.WriteFile(filePath, data, 0o644)
+}
+
+func (uc *AgentUseCase) deployThroughSiteGateway(ctx context.Context, host *Host, operatorID uint) (*AgentJobVO, error) {
+	if host.AgentSiteGatewayBoundAt != nil && host.AgentLastReportAt != nil &&
+		host.AgentLastReportAt.After(*host.AgentSiteGatewayBoundAt) && time.Since(*host.AgentLastReportAt) < agentHeartbeatTimeout {
+		return nil, errors.New("本站点 Agent 已正常上报，需要更新版本时请使用安全升级")
+	}
+	now := time.Now()
+	job := &AssetAgentJob{HostID: host.ID, JobType: AgentJobTypeDeploy, Status: AgentJobStatusRunning, Stage: agentDeployPreflightStage,
+		Message: "等待站点网关预检并安装", OperatorID: operatorID, StartedAt: &now}
+	if err := uc.jobRepo.Create(ctx, job); err != nil {
+		return nil, err
+	}
+	agent, created, err := uc.getOrCreateAgentModel(ctx, host)
+	if err != nil {
+		_ = uc.markJobFailed(ctx, job, "building", "初始化 Agent 记录失败", err)
+		return toAgentJobVO(job), err
+	}
+	agent.Status, agent.InstallStage, agent.LastError = AgentStatusDeploying, agentDeployPreflightStage, ""
+	agent.InstallProgress, agent.DeployedBy, agent.DeployedAt = 0, operatorID, &now
+	if err := uc.saveAgentModel(ctx, agent, created); err != nil {
+		_ = uc.markJobFailed(ctx, job, "building", "保存 Agent 记录失败", err)
+		return toAgentJobVO(job), err
+	}
+	_, taskErr := uc.runSiteTask(ctx, host, agentgateway.ActionInstall, "")
+	agent, err = uc.agentRepo.GetByHostID(ctx, host.ID)
+	if err == nil && agent.LastReportAt != nil && !agent.LastReportAt.Before(now) {
+		_ = uc.markJobSuccess(ctx, job, "running", "Agent 已通过站点网关上报")
+		return toAgentJobVO(job), nil
+	}
+	if taskErr != nil {
+		_ = uc.markJobFailed(ctx, job, agentDeployPreflightStage, "站点网关部署失败", taskErr)
+		if err == nil && agent.Status == AgentStatusDeploying {
+			agent.Status, agent.LastError = AgentStatusError, taskErr.Error()
+			_ = uc.agentRepo.Update(ctx, agent)
+		}
+		return toAgentJobVO(job), taskErr
+	}
+	return toAgentJobVO(job), nil
 }
 
 func resolvePrometheusTargetIP(host *Host) string {
@@ -881,6 +1020,135 @@ func (uc *AgentUseCase) markLatestJobSuccess(ctx context.Context, hostID uint, m
 	return uc.markJobSuccess(ctx, job, "running", message)
 }
 
+// reconcileStaleAgentLifecycle persists lifecycle timeouts before an endpoint
+// reads Agent state. Keeping this in one shared step prevents list and
+// governance endpoints from returning different snapshots for the same Agent.
+func (uc *AgentUseCase) reconcileStaleAgentLifecycle(ctx context.Context, now time.Time) error {
+	if err := uc.markStaleRunningAgentJobs(ctx, now); err != nil {
+		return err
+	}
+	return uc.markStaleUnconfirmedAgents(ctx, now)
+}
+
+func (uc *AgentUseCase) markStaleRunningAgentJobs(ctx context.Context, now time.Time) error {
+	if uc == nil || uc.jobRepo == nil {
+		return nil
+	}
+
+	cutoff := now.Add(-agentLifecycleRunningTimeout)
+	jobs, err := uc.jobRepo.ListRunningOlderThan(ctx, cutoff, agentLifecycleTimeoutLimit)
+	if err != nil {
+		return err
+	}
+
+	timeoutErr := errors.New("Agent 部署任务超时，请检查 SSH/WinRM 凭据、远程安装脚本执行结果和 Agent 上报连通性")
+	for _, job := range jobs {
+		if job == nil || job.Status != AgentJobStatusRunning {
+			continue
+		}
+		if err := uc.markJobFailed(ctx, job, "timeout", "Agent 部署任务超时", timeoutErr); err != nil {
+			return err
+		}
+		if err := uc.markAgentFailedForLatestTimedOutJob(ctx, job, timeoutErr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (uc *AgentUseCase) markStaleUnconfirmedAgents(ctx context.Context, now time.Time) error {
+	if uc == nil || uc.agentRepo == nil {
+		return nil
+	}
+
+	cutoff := now.Add(-agentLifecycleRunningTimeout)
+	agents, err := uc.agentRepo.ListUnconfirmedOlderThan(ctx, cutoff, agentLifecycleTimeoutLimit)
+	if err != nil {
+		return err
+	}
+
+	timeoutErr := errors.New("Agent 安装命令已完成，但超过等待时间仍未完成首次上报，请检查 Agent 服务、监听端口和网络连通性")
+	for _, agentModel := range agents {
+		if agentModel == nil || agentModel.DeployedAt == nil {
+			continue
+		}
+		if hasAgentActivitySince(agentModel, *agentModel.DeployedAt) {
+			continue
+		}
+		if err := uc.markLatestActivationJobFailed(ctx, agentModel.HostID, timeoutErr); err != nil {
+			return err
+		}
+
+		agentModel.Status = AgentStatusError
+		agentModel.InstallStage = "timeout"
+		agentModel.LastError = timeoutErr.Error()
+		if err := uc.agentRepo.Update(ctx, agentModel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (uc *AgentUseCase) markLatestActivationJobFailed(ctx context.Context, hostID uint, timeoutErr error) error {
+	if uc == nil || uc.jobRepo == nil {
+		return nil
+	}
+
+	job, err := uc.jobRepo.GetLatestByHostID(ctx, hostID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if job == nil {
+		return nil
+	}
+	if job.Status == AgentJobStatusRunning {
+		return nil
+	}
+	if job.Status == AgentJobStatusFailed {
+		return nil
+	}
+	if job.JobType != AgentJobTypeDeploy && job.JobType != AgentJobTypeReinstall {
+		return nil
+	}
+	return uc.markJobFailed(ctx, job, "timeout", "Agent 首次上报超时", timeoutErr)
+}
+
+func (uc *AgentUseCase) markAgentFailedForLatestTimedOutJob(ctx context.Context, job *AssetAgentJob, timeoutErr error) error {
+	if uc == nil || uc.agentRepo == nil || uc.jobRepo == nil || job == nil {
+		return nil
+	}
+
+	latest, err := uc.jobRepo.GetLatestByHostID(ctx, job.HostID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if latest == nil || latest.ID != job.ID {
+		return nil
+	}
+
+	agentModel, err := uc.agentRepo.GetByHostID(ctx, job.HostID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !isInProgressAgentStatus(agentModel.Status) {
+		return nil
+	}
+
+	agentModel.Status = AgentStatusError
+	agentModel.InstallStage = "timeout"
+	agentModel.LastError = timeoutErr.Error()
+	return uc.agentRepo.Update(ctx, agentModel)
+}
+
 func (uc *AgentUseCase) markJobRunning(ctx context.Context, job *AssetAgentJob, progress int, stage, message string) error {
 	job.Status = AgentJobStatusRunning
 	job.Progress = progress
@@ -935,6 +1203,13 @@ func toAgentJobVO(job *AssetAgentJob) *AgentJobVO {
 }
 
 func resolvedAgentDisplayStatus(agentModel *AssetAgent) string {
+	if agentModel.Status == AgentStatusError &&
+		agentModel.InstallProgress >= 100 &&
+		agentModel.InstallStage == "running" &&
+		agentModel.LastHeartbeatAt != nil &&
+		time.Since(*agentModel.LastHeartbeatAt) <= agentHeartbeatTimeout {
+		return AgentStatusRunning
+	}
 	if agentModel.Status == AgentStatusRunning && agentModel.LastHeartbeatAt != nil && time.Since(*agentModel.LastHeartbeatAt) > agentHeartbeatTimeout {
 		return AgentStatusOffline
 	}
@@ -1111,12 +1386,21 @@ func hasAgentActivitySince(agentModel *AssetAgent, startedAt time.Time) bool {
 		return false
 	}
 
-	for _, timestamp := range []*time.Time{agentModel.LastReportAt, agentModel.LastHeartbeatAt, agentModel.DeployedAt} {
+	for _, timestamp := range []*time.Time{agentModel.LastReportAt, agentModel.LastHeartbeatAt} {
 		if timestamp != nil && !timestamp.Before(startedAt) {
 			return true
 		}
 	}
 	return false
+}
+
+func isInProgressAgentStatus(status string) bool {
+	switch status {
+	case AgentStatusPending, AgentStatusDeploying, AgentStatusWaiting, AgentStatusRestarting, AgentStatusUninstalling:
+		return true
+	default:
+		return false
+	}
 }
 
 func (uc *AgentUseCase) waitForAgentActivity(ctx context.Context, hostID uint, startedAt time.Time, timeout time.Duration) (*AssetAgent, bool) {

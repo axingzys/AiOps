@@ -1,0 +1,16 @@
+{
+  "scenario": "alert_single_advice",
+  "sourceType": "alert",
+  "sourceId": "alert-cpu-high",
+  "context": {
+    "resourceName": "app-01",
+    "metric": "cpu_usage",
+    "currentValue": 96.2,
+    "thresholdValue": 90,
+    "severity": "high"
+  },
+  "sanitizedLog": "CPU usage 96.2% exceeded threshold 90% on app-01",
+  "metadata": {
+    "alertType": "host_metric"
+  }
+}

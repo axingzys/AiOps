@@ -22,7 +22,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,9 +32,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/gorilla/websocket"
 	"gorm.io/gorm"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/service"
@@ -43,16 +40,20 @@ import (
 
 // ArthasHandler Arthas诊断处理器
 type ArthasHandler struct {
-	clusterService *service.ClusterService
-	db             *gorm.DB
+	clusterService          *service.ClusterService
+	db                      *gorm.DB
+	validateTerminalSession TerminalSessionValidator
+	toolkitDirectory        string
+	bundleOnce              sync.Once
+	bundle                  *javaDiagnosticBundle
+	bundleError             error
+	targetLocks             sync.Map
+	tasks                   sync.Map
 }
 
 // NewArthasHandler 创建Arthas处理器
 func NewArthasHandler(clusterService *service.ClusterService, db *gorm.DB) *ArthasHandler {
-	return &ArthasHandler{
-		clusterService: clusterService,
-		db:             db,
-	}
+	return &ArthasHandler{clusterService: clusterService, db: db}
 }
 
 // ArthasCommandRequest Arthas命令请求
@@ -150,17 +151,11 @@ func (h *ArthasHandler) ListJavaProcesses(c *gin.Context) {
 		return
 	}
 
-	// 执行 jps -l 命令获取Java进程列表
-	// 如果jps不存在，则尝试用ps命令（使用 -o pid,args 格式，输出 PID 和命令行）
-	output, err := h.execCommand(c.Request.Context(), uint(clusterID), currentUserID.(uint), namespace, pod, container, []string{"sh", "-c", "jps -l 2>/dev/null || ps -eo pid,args 2>/dev/null | grep java | grep -v grep || echo ''"})
+	// 从 proc 读取进程，不启动继承业务注入选项的额外 JVM。
+	output, err := h.execCommand(c.Request.Context(), uint(clusterID), currentUserID.(uint), namespace, pod, container, []string{"sh", "-c", `for file in /proc/[0-9]*/comm; do [ -r "$file" ] || continue; read -r name < "$file"; if [ "$name" = java ]; then pid=${file#/proc/}; pid=${pid%/comm}; if tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Eq 'arthas-boot\.jar|sun\.tools\.jps\.Jps'; then continue; fi; printf '%s java\n' "$pid"; fi; done`})
 
-	// 如果命令执行失败（例如容器中没有sh），返回空数组而不是错误
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"message": "success",
-			"data":    []ProcessInfo{},
-		})
+		c.JSON(http.StatusBadGateway, gin.H{"code": 502, "message": "Java 进程读取失败，请检查 Pod 状态和容器执行权限"})
 		return
 	}
 
@@ -176,7 +171,7 @@ func (h *ArthasHandler) ListJavaProcesses(c *gin.Context) {
 
 // parseJavaProcesses 解析Java进程列表
 func parseJavaProcesses(output string) []ProcessInfo {
-	var processes []ProcessInfo
+	processes := []ProcessInfo{}
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 
 	for _, line := range lines {
@@ -274,289 +269,11 @@ func (h *ArthasHandler) ExecuteArthasCommand(c *gin.Context) {
 
 // buildArthasCommand 构建Arthas命令
 func (h *ArthasHandler) buildArthasCommand(processID string, command string) []string {
-	// 使用 arthas-boot.jar 执行命令
-	script := fmt.Sprintf(`
-# 下载 arthas-boot.jar 如果不存在
-if [ ! -f /tmp/arthas-boot.jar ]; then
-    echo "[INFO] Downloading arthas-boot.jar..."
-    curl -sL -o /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null || \
-    wget -q -O /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null
-    if [ ! -f /tmp/arthas-boot.jar ]; then
-        echo "[ERROR] Failed to download arthas-boot.jar"
-        exit 1
-    fi
-fi
-
-TARGET_PID=%s
-COMMAND='%s'
-echo "[INFO] Executing Arthas command on process $TARGET_PID: $COMMAND"
-
-# 查找可用的 JDK（需要有 tools.jar 或 jdk.attach 模块）
-find_jdk() {
-    # 常见的 Java 安装路径
-    JAVA_PATHS="/usr/lib/jvm /opt/java /opt/jdk /usr/java /opt /Library/Java/JavaVirtualMachines"
-
-    for base in $JAVA_PATHS; do
-        if [ -d "$base" ]; then
-            # 查找所有 java 可执行文件
-            for java_bin in $(find "$base" -name "java" -type f 2>/dev/null | grep -E "/bin/java$" | head -10); do
-                java_home=$(dirname $(dirname "$java_bin"))
-
-                # 检查是否有 tools.jar (Java 8) 或 jmods 目录 (Java 9+)
-                if [ -f "$java_home/lib/tools.jar" ]; then
-                    echo "[DEBUG] Found JDK with tools.jar: $java_home" >&2
-                    echo "$java_bin"
-                    return 0
-                fi
-                if [ -d "$java_home/jmods" ]; then
-                    echo "[DEBUG] Found JDK with jmods: $java_home" >&2
-                    echo "$java_bin"
-                    return 0
-                fi
-            done
-        fi
-    done
-
-    # 如果没找到，尝试使用 JAVA_HOME
-    if [ -n "$JAVA_HOME" ]; then
-        if [ -f "$JAVA_HOME/lib/tools.jar" ] || [ -d "$JAVA_HOME/jmods" ]; then
-            echo "$JAVA_HOME/bin/java"
-            return 0
-        fi
-    fi
-
-    # 没有找到 JDK
-    return 1
+	return []string{"sh", "-c", h.arthasRuntimeScript(processID) + "\narthas_run " + arthasShellQuote(command) + "\n"}
 }
 
-# 查找 JDK
-JAVA_BIN=$(find_jdk)
-if [ -z "$JAVA_BIN" ]; then
-    echo "[ERROR] 未找到 JDK 环境"
-    echo "[ERROR] Arthas 需要完整的 JDK（不是 JRE）才能运行"
-    echo "[ERROR] 当前 Java 环境: $(java -version 2>&1 | head -1)"
-    echo ""
-    echo "[HINT] 解决方案:"
-    echo "  1. 修改容器基础镜像，使用 JDK 而不是 JRE"
-    echo "     例如: eclipse-temurin:17-jdk 或 openjdk:17-jdk"
-    echo "  2. 在 Dockerfile 中安装完整的 JDK"
-    exit 1
-fi
-
-echo "[INFO] Using Java: $JAVA_BIN"
-
-# 使用固定端口，基于进程ID计算
-BASE_PORT=$((3658 + (TARGET_PID %% 100)))
-echo "[INFO] Using telnet port: $BASE_PORT"
-
-# 等待端口就绪的函数
-wait_for_port() {
-    local port=$1
-    local max_wait=15
-    local waited=0
-    while [ $waited -lt $max_wait ]; do
-        # 检查端口是否在监听
-        if (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null; then
-            echo "[INFO] Port $port is ready"
-            return 0
-        fi
-        sleep 1
-        waited=$((waited + 1))
-        echo "[INFO] Waiting for port $port... ($waited/$max_wait)"
-    done
-    return 1
-}
-
-# 主执行逻辑
-PORT=$BASE_PORT
-MAX_ATTEMPTS=3
-ATTEMPT=0
-
-while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-    ATTEMPT=$((ATTEMPT + 1))
-    echo "[INFO] Attempt $ATTEMPT/$MAX_ATTEMPTS on port $PORT"
-
-    # 执行命令，使用找到的 JDK
-    OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $PORT --http-port -1 -c "$COMMAND" 2>&1)
-
-    # 检查是否成功获取到数据
-    if echo "$OUTPUT" | grep -qE "ID.*NAME|heap|nonheap|Memory|THREAD|RUNNABLE|WAITING|BLOCKED|TIMED_|@|gc\.|eden|os\.|java\.|user\.|sun\."; then
-        echo "$OUTPUT"
-        exit 0
-    fi
-
-    # 检查错误类型
-    if echo "$OUTPUT" | grep -q "telnet port.*is used"; then
-        echo "[WARN] Port $PORT already in use, trying next port..."
-        PORT=$((PORT + 1))
-        sleep 1
-        continue
-    fi
-
-    # 如果 attach 成功但连接失败，等待 telnet 服务启动
-    if echo "$OUTPUT" | grep -q "Attach process.*success"; then
-        echo "[INFO] Agent attached, waiting for telnet server to start..."
-
-        # 等待端口就绪
-        if wait_for_port $PORT; then
-            # 端口就绪后重新执行命令
-            echo "[INFO] Retrying command..."
-            OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $PORT --http-port -1 -c "$COMMAND" 2>&1)
-            if echo "$OUTPUT" | grep -qE "ID.*NAME|heap|nonheap|Memory|THREAD|RUNNABLE|WAITING|BLOCKED|TIMED_|@|gc\.|eden|os\.|java\.|user\.|sun\."; then
-                echo "$OUTPUT"
-                exit 0
-            fi
-        fi
-
-        # 如果还是失败，显示输出并继续尝试
-        echo "$OUTPUT"
-    else
-        echo "$OUTPUT"
-    fi
-
-    # 等待一段时间后重试
-    if [ $ATTEMPT -lt $MAX_ATTEMPTS ]; then
-        echo "[INFO] Waiting before retry..."
-        sleep 5
-    fi
-done
-
-# 最后一次尝试用不同端口
-FINAL_PORT=$((BASE_PORT + 100))
-echo "[INFO] Final attempt with port $FINAL_PORT"
-OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $FINAL_PORT --http-port -1 -c "$COMMAND" 2>&1)
-echo "$OUTPUT"
-
-if echo "$OUTPUT" | grep -qE "ID.*NAME|heap|nonheap|Memory|THREAD|RUNNABLE|WAITING|BLOCKED|TIMED_|@|gc\.|eden|os\.|java\.|user\.|sun\."; then
-    exit 0
-fi
-
-echo "[ERROR] Failed to execute Arthas command after multiple attempts"
-exit 1
-`, processID, command)
-
-	return []string{"sh", "-c", script}
-}
-
-// buildArthasCommandForOgnl 构建用于 ognl 命令的 Arthas 脚本（处理特殊字符）
 func (h *ArthasHandler) buildArthasCommandForOgnl(processID string, ognlExpr string) []string {
-	// 使用 arthas-boot.jar 执行 ognl 命令
-	script := fmt.Sprintf(`
-# 下载 arthas-boot.jar 如果不存在
-if [ ! -f /tmp/arthas-boot.jar ]; then
-    echo "[INFO] Downloading arthas-boot.jar..."
-    curl -sL -o /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null || \
-    wget -q -O /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null
-    if [ ! -f /tmp/arthas-boot.jar ]; then
-        echo "[ERROR] Failed to download arthas-boot.jar"
-        exit 1
-    fi
-fi
-
-TARGET_PID=%s
-echo "[INFO] Executing Arthas ognl command on process $TARGET_PID"
-
-# 查找可用的 JDK
-find_jdk() {
-    JAVA_PATHS="/usr/lib/jvm /opt/java /opt/jdk /usr/java /Library/Java/JavaVirtualMachines"
-    for base in $JAVA_PATHS; do
-        if [ -d "$base" ]; then
-            for java_bin in $(find "$base" -name "java" -type f 2>/dev/null | grep -E "/bin/java$"); do
-                java_home=$(dirname $(dirname "$java_bin"))
-                if [ -f "$java_home/lib/tools.jar" ] || [ -d "$java_home/jmods" ]; then
-                    echo "$java_bin"
-                    return 0
-                fi
-            done
-        fi
-    done
-    if [ -n "$JAVA_HOME" ]; then
-        if [ -f "$JAVA_HOME/lib/tools.jar" ] || [ -d "$JAVA_HOME/jmods" ]; then
-            echo "$JAVA_HOME/bin/java"
-            return 0
-        fi
-    fi
-    echo "java"
-    return 1
-}
-
-JAVA_BIN=$(find_jdk)
-echo "[INFO] Using Java: $JAVA_BIN"
-
-# 使用固定端口，基于进程ID计算
-BASE_PORT=$((3658 + (TARGET_PID %% 100)))
-
-# 等待端口就绪的函数
-wait_for_port() {
-    local port=$1
-    local max_wait=15
-    local waited=0
-    while [ $waited -lt $max_wait ]; do
-        if (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null; then
-            return 0
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
-    return 1
-}
-
-# 主执行逻辑
-PORT=$BASE_PORT
-MAX_ATTEMPTS=3
-ATTEMPT=0
-
-while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-    ATTEMPT=$((ATTEMPT + 1))
-    echo "[INFO] Attempt $ATTEMPT/$MAX_ATTEMPTS on port $PORT"
-
-    OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $PORT --http-port -1 -c "ognl '%s'" 2>&1)
-
-    # 检查是否成功
-    if echo "$OUTPUT" | grep -qE "@HashMap|@Properties|@String|@Integer|@Long"; then
-        echo "$OUTPUT"
-        exit 0
-    fi
-
-    # 端口冲突
-    if echo "$OUTPUT" | grep -q "telnet port.*is used"; then
-        PORT=$((PORT + 1))
-        sleep 1
-        continue
-    fi
-
-    # attach 成功但连接失败
-    if echo "$OUTPUT" | grep -q "Attach process.*success"; then
-        echo "[INFO] Agent attached, waiting for telnet server..."
-        if wait_for_port $PORT; then
-            OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $PORT --http-port -1 -c "ognl '%s'" 2>&1)
-            if echo "$OUTPUT" | grep -qE "@HashMap|@Properties|@String|@Integer|@Long"; then
-                echo "$OUTPUT"
-                exit 0
-            fi
-        fi
-        echo "$OUTPUT"
-    elif echo "$OUTPUT" | grep -qE "No process|Can not find"; then
-        echo "[ERROR] Process $TARGET_PID not found"
-        exit 1
-    elif echo "$OUTPUT" | grep -qE "Unable to attach|attach not supported|tools.jar"; then
-        echo "[ERROR] This JVM does not support Arthas attach (JDK required, not JRE)"
-        echo "$OUTPUT"
-        exit 1
-    else
-        echo "$OUTPUT"
-    fi
-
-    if [ $ATTEMPT -lt $MAX_ATTEMPTS ]; then
-        sleep 5
-    fi
-done
-
-echo "[ERROR] Failed to execute Arthas ognl command"
-exit 1
-`, processID, ognlExpr, ognlExpr)
-
-	return []string{"sh", "-c", script}
+	return h.buildArthasCommand(processID, "ognl '"+ognlExpr+"'")
 }
 
 // GetDashboard 获取控制面板信息
@@ -1382,7 +1099,21 @@ func (h *ArthasHandler) executeArthasCommandWithResponse(c *gin.Context, command
 
 // execCommand 在Pod中执行命令
 func (h *ArthasHandler) execCommand(ctx context.Context, clusterID, userID uint, namespace, pod, container string, command []string) (string, error) {
-	restConfig, err := h.clusterService.GetRESTConfig(clusterID, userID)
+	return h.execCommandInput(ctx, clusterID, userID, namespace, pod, container, command, nil)
+}
+
+func (h *ArthasHandler) execCommandInput(ctx context.Context, clusterID, userID uint, namespace, pod, container string, command []string, input io.Reader) (string, error) {
+	// Serialize diagnostic tool JVMs within a container, including concurrent panels.
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	if ctx.Value(javaDiagnosticLockHeld{}) != true {
+		unlock, err := h.diagnosticLock(ctx, clusterID, namespace, pod, container)
+		if err != nil {
+			return "", fmt.Errorf("等待当前诊断操作超时: %w", err)
+		}
+		defer unlock()
+	}
+	restConfig, err := h.clusterService.GetRESTConfigForUser(ctx, clusterID, userID)
 	if err != nil {
 		return "", fmt.Errorf("获取集群配置失败: %w", err)
 	}
@@ -1394,7 +1125,7 @@ func (h *ArthasHandler) execCommand(ctx context.Context, clusterID, userID uint,
 
 	query := url.Values{}
 	query.Set("container", container)
-	query.Set("stdin", "false")
+	query.Set("stdin", strconv.FormatBool(input != nil))
 	query.Set("stdout", "true")
 	query.Set("stderr", "true")
 	query.Set("tty", "false")
@@ -1417,6 +1148,7 @@ func (h *ArthasHandler) execCommand(ctx context.Context, clusterID, userID uint,
 
 	var stdout, stderr bytes.Buffer
 	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdin:  input,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -1438,618 +1170,33 @@ func (h *ArthasHandler) execCommand(ctx context.Context, clusterID, userID uint,
 	return output, nil
 }
 
-// ArthasWebSocket Arthas WebSocket连接（用于实时命令如trace, watch, monitor）
-func (h *ArthasHandler) ArthasWebSocket(c *gin.Context) {
-	clusterIDStr := c.Query("clusterId")
-	namespace := c.Query("namespace")
-	pod := c.Query("pod")
-	container := c.Query("container")
-	processID := c.Query("processId")
-
-	if clusterIDStr == "" || namespace == "" || pod == "" || container == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "缺少必要参数",
-		})
-		return
-	}
-
-	clusterID, err := strconv.Atoi(clusterIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 升级到WebSocket
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
-	// 获取REST config
-	restConfig, err := h.clusterService.GetRESTConfig(uint(clusterID), currentUserID.(uint))
-	if err != nil {
-		h.sendWSError(conn, "获取集群配置失败: "+err.Error())
-		return
-	}
-
-	serverURL, err := url.Parse(restConfig.Host)
-	if err != nil {
-		h.sendWSError(conn, "解析集群URL失败: "+err.Error())
-		return
-	}
-
-	// 创建可取消的context
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// 启动一个goroutine来监听WebSocket命令
-	commandChan := make(chan string, 10)
-	stopChan := make(chan struct{})
-
-	go func() {
-		defer close(stopChan)
-		for {
-			_, message, err := conn.ReadMessage()
-			if err != nil {
-				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-					// WebSocket closed normally
-				}
-				cancel()
-				return
-			}
-
-			// 解析命令
-			var cmd struct {
-				Type    string `json:"type"`    // "command" or "stop"
-				Command string `json:"command"` // Arthas命令
-			}
-			if err := json.Unmarshal(message, &cmd); err != nil {
-				h.sendWSMessage(conn, "error", "无效的命令格式: "+err.Error())
-				continue
-			}
-
-			if cmd.Type == "stop" {
-				cancel()
-				return
-			}
-
-			if cmd.Type == "command" && cmd.Command != "" {
-				commandChan <- cmd.Command
-			}
-		}
-	}()
-
-	// 处理命令
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-stopChan:
-			return
-		case command := <-commandChan:
-			// 执行Arthas命令
-			h.executeStreamingArthasCommand(ctx, conn, restConfig, serverURL, namespace, pod, container, processID, command)
-		}
-	}
-}
-
-// executeStreamingArthasCommand 执行流式Arthas命令
-func (h *ArthasHandler) executeStreamingArthasCommand(ctx context.Context, conn *websocket.Conn, restConfig *rest.Config, serverURL *url.URL, namespace, pod, container, processID, command string) {
-	// 这里需要实现流式输出
-	// 对于 trace, watch, monitor 等命令，需要持续输出结果
-
-	// 构建执行脚本
-	script := fmt.Sprintf(`
-# 下载 arthas-boot.jar 如果不存在
-if [ ! -f /tmp/arthas-boot.jar ]; then
-    curl -sL -o /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null || \
-    wget -q -O /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null
-fi
-# 使用 arthas 执行命令
-java -jar /tmp/arthas-boot.jar %s -c '%s'
-`, processID, command)
-
-	query := url.Values{}
-	query.Set("container", container)
-	query.Set("stdin", "true")
-	query.Set("stdout", "true")
-	query.Set("stderr", "true")
-	query.Set("tty", "true")
-	query.Add("command", "sh")
-	query.Add("command", "-c")
-	query.Add("command", script)
-
-	execURL := &url.URL{
-		Scheme:   serverURL.Scheme,
-		Host:     serverURL.Host,
-		Path:     fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/exec", namespace, pod),
-		RawQuery: query.Encode(),
-	}
-
-	executor, err := remotecommand.NewSPDYExecutor(restConfig, "POST", execURL)
-	if err != nil {
-		h.sendWSError(conn, "创建executor失败: "+err.Error())
-		return
-	}
-
-	// 创建流式读写器
-	reader := &arthasWSReader{conn: conn, ctx: ctx}
-	writer := &arthasWSWriter{conn: conn, mu: &sync.Mutex{}}
-
-	h.sendWSMessage(conn, "info", fmt.Sprintf("开始执行命令: %s", command))
-
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  reader,
-		Stdout: writer,
-		Stderr: writer,
-		Tty:    true,
-	})
-
-	if err != nil {
-		if ctx.Err() != nil {
-			h.sendWSMessage(conn, "info", "命令已停止")
-		} else {
-			h.sendWSError(conn, "执行命令失败: "+err.Error())
-		}
-	}
-}
-
-// sendWSMessage 发送WebSocket消息
-func (h *ArthasHandler) sendWSMessage(conn *websocket.Conn, msgType string, content string) {
-	msg := map[string]string{
-		"type":    msgType,
-		"content": content,
-	}
-	data, _ := json.Marshal(msg)
-	conn.WriteMessage(websocket.TextMessage, data)
-}
-
-// sendWSError 发送WebSocket错误消息
-func (h *ArthasHandler) sendWSError(conn *websocket.Conn, errMsg string) {
-	h.sendWSMessage(conn, "error", errMsg)
-}
-
-// arthasWSReader WebSocket读取器
-type arthasWSReader struct {
-	conn *websocket.Conn
-	ctx  context.Context
-}
-
-func (r *arthasWSReader) Read(p []byte) (n int, err error) {
-	select {
-	case <-r.ctx.Done():
-		return 0, io.EOF
-	default:
-		// 对于Arthas命令，通常不需要交互式输入
-		// 如果需要停止，通过context取消
-		<-r.ctx.Done()
-		return 0, io.EOF
-	}
-}
-
-// arthasWSWriter WebSocket写入器
-type arthasWSWriter struct {
-	conn *websocket.Conn
-	mu   *sync.Mutex
-}
-
-func (w *arthasWSWriter) Write(p []byte) (n int, err error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	msg := map[string]string{
-		"type":    "output",
-		"content": string(p),
-	}
-	data, _ := json.Marshal(msg)
-
-	if err := w.conn.WriteMessage(websocket.TextMessage, data); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-// GenerateFlameGraph 生成火焰图
-func (h *ArthasHandler) GenerateFlameGraph(c *gin.Context) {
-	clusterIDStr := c.Query("clusterId")
-	namespace := c.Query("namespace")
-	pod := c.Query("pod")
-	container := c.Query("container")
-	processID := c.Query("processId")
-	duration := c.DefaultQuery("duration", "30")
-	event := c.DefaultQuery("event", "cpu")      // cpu, alloc, lock, wall
-	threadId := c.Query("threadId")              // 可选，指定线程ID
-	includeThreads := c.Query("includeThreads")  // 是否按线程分组显示
-
-	if clusterIDStr == "" || namespace == "" || pod == "" || container == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "缺少必要参数",
-		})
-		return
-	}
-
-	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 构建 profiler 命令 - 输出到临时文件
-	outputFile := "/tmp/arthas_flamegraph.html"
-
-	// 构建 profiler 选项
-	profilerOpts := fmt.Sprintf("-d %s -e %s -f %s", duration, event, outputFile)
-
-	// 如果指定了线程ID
-	if threadId != "" {
-		profilerOpts = fmt.Sprintf("-d %s -e %s -t %s -f %s", duration, event, threadId, outputFile)
-	}
-
-	// 是否按线程分组
-	if includeThreads == "true" {
-		profilerOpts += " --threads"
-	}
-
-	// 使用专门的 profiler 命令构建脚本
-	arthasCmd := h.buildArthasProfilerCommand(processID, profilerOpts, outputFile)
-
-	// 执行命令（根据持续时间设置超时，profiler 需要额外的启动和输出时间）
-	durationInt, _ := strconv.Atoi(duration)
-	timeout := time.Duration(durationInt+60) * time.Second
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-	defer cancel()
-
-	output, err := h.execCommand(ctx, uint(clusterID), currentUserID.(uint), namespace, pod, container, arthasCmd)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "生成火焰图失败: " + err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    output,
-	})
-}
-
-// buildArthasProfilerCommand 构建 Arthas profiler 命令脚本
-func (h *ArthasHandler) buildArthasProfilerCommand(processID string, profilerOpts string, outputFile string) []string {
-	// 使用 arthas-boot.jar 执行 profiler 命令
-	// profiler 命令会阻塞直到采样完成，然后输出到文件
-	script := fmt.Sprintf(`
-# 下载 arthas-boot.jar 如果不存在
-if [ ! -f /tmp/arthas-boot.jar ]; then
-    echo "[INFO] Downloading arthas-boot.jar..."
-    curl -sL -o /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null || \
-    wget -q -O /tmp/arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null
-    if [ ! -f /tmp/arthas-boot.jar ]; then
-        echo "[ERROR] Failed to download arthas-boot.jar"
-        exit 1
-    fi
-fi
-
-TARGET_PID=%s
-PROFILER_OPTS="%s"
-OUTPUT_FILE="%s"
-
-echo "[INFO] Starting Arthas profiler on process $TARGET_PID with options: $PROFILER_OPTS"
-
-# 查找可用的 JDK
-find_jdk() {
-    JAVA_PATHS="/usr/lib/jvm /opt/java /opt/jdk /usr/java /opt /Library/Java/JavaVirtualMachines"
-    for base in $JAVA_PATHS; do
-        if [ -d "$base" ]; then
-            for java_bin in $(find "$base" -name "java" -type f 2>/dev/null | grep -E "/bin/java$" | head -10); do
-                java_home=$(dirname $(dirname "$java_bin"))
-                if [ -f "$java_home/lib/tools.jar" ] || [ -d "$java_home/jmods" ]; then
-                    echo "$java_bin"
-                    return 0
-                fi
-            done
-        fi
-    done
-    if [ -n "$JAVA_HOME" ]; then
-        if [ -f "$JAVA_HOME/lib/tools.jar" ] || [ -d "$JAVA_HOME/jmods" ]; then
-            echo "$JAVA_HOME/bin/java"
-            return 0
-        fi
-    fi
-    return 1
-}
-
-JAVA_BIN=$(find_jdk)
-if [ -z "$JAVA_BIN" ]; then
-    echo "[ERROR] 未找到 JDK 环境，Arthas 需要完整的 JDK"
-    exit 1
-fi
-echo "[INFO] Using Java: $JAVA_BIN"
-
-# 删除旧的输出文件
-rm -f "$OUTPUT_FILE" 2>/dev/null
-
-# 使用固定端口，基于进程ID计算
-BASE_PORT=$((3658 + (TARGET_PID %% 100)))
-
-# 等待端口就绪的函数
-wait_for_port() {
-    local port=$1
-    local max_wait=20
-    local waited=0
-    while [ $waited -lt $max_wait ]; do
-        if (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null; then
-            echo "[INFO] Port $port is ready"
-            return 0
-        fi
-        sleep 1
-        waited=$((waited + 1))
-        echo "[INFO] Waiting for telnet port $port... ($waited/$max_wait)"
-    done
-    return 1
-}
-
-# 执行 profiler 的函数
-execute_profiler() {
-    local port=$1
-    local retry_count=0
-    local max_retries=3
-
-    while [ $retry_count -lt $max_retries ]; do
-        retry_count=$((retry_count + 1))
-        echo "[INFO] Executing profiler command (attempt $retry_count/$max_retries) on port $port..."
-
-        PROFILER_CMD="profiler start $PROFILER_OPTS"
-        OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $port --http-port -1 -c "$PROFILER_CMD" 2>&1)
-
-        # 检查是否是端口冲突
-        if echo "$OUTPUT" | grep -qE "telnet port.*is used|process detection timeout|unexpected process"; then
-            echo "[WARN] Port $port conflict, trying different port..."
-            port=$((port + 1))
-            sleep 2
-            continue
-        fi
-
-        # 检查是否 attach 成功但连接失败
-        if echo "$OUTPUT" | grep -q "Attach process.*success" && echo "$OUTPUT" | grep -qE "Connection refused|Connect.*error"; then
-            echo "[INFO] Agent attached, waiting for telnet server..."
-            if wait_for_port $port; then
-                # 重试执行命令
-                OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $port --http-port -1 -c "$PROFILER_CMD" 2>&1)
-            fi
-        fi
-
-        echo "[INFO] Profiler command output:"
-        echo "$OUTPUT"
-
-        # 检查输出文件是否生成
-        if [ -f "$OUTPUT_FILE" ]; then
-            echo "[INFO] Flame graph generated successfully"
-            echo "---FLAMEGRAPH_START---"
-            cat "$OUTPUT_FILE"
-            echo "---FLAMEGRAPH_END---"
-            return 0
-        fi
-
-        # 尝试使用 profiler stop 获取结果
-        echo "[INFO] Output file not found, trying profiler stop..."
-        STOP_OUTPUT=$($JAVA_BIN -jar /tmp/arthas-boot.jar $TARGET_PID --telnet-port $port --http-port -1 -c "profiler stop -f $OUTPUT_FILE" 2>&1)
-        echo "$STOP_OUTPUT"
-
-        if [ -f "$OUTPUT_FILE" ]; then
-            echo "[INFO] Flame graph generated via stop command"
-            echo "---FLAMEGRAPH_START---"
-            cat "$OUTPUT_FILE"
-            echo "---FLAMEGRAPH_END---"
-            return 0
-        fi
-
-        sleep 3
-    done
-
-    return 1
-}
-
-# 执行 profiler
-if execute_profiler $BASE_PORT; then
-    exit 0
-fi
-
-echo "[ERROR] Failed to generate flame graph"
-echo "[HINT] 可能的原因:"
-echo "  1. 容器中没有完整的 JDK 环境"
-echo "  2. Arthas telnet 服务启动失败"
-echo "  3. 目标进程不支持 profiler"
-exit 1
-`, processID, profilerOpts, outputFile)
-
-	return []string{"sh", "-c", script}
-}
+// ArthasWebSocket manages one bounded command task and closes on terminal state.
+func (h *ArthasHandler) ArthasWebSocket(c *gin.Context) { h.arthasTaskWebSocket(c) }
+
+// GenerateFlameGraph starts and stops a profiler owned by this request.
+func (h *ArthasHandler) GenerateFlameGraph(c *gin.Context) { h.generateArthasProfile(c) }
 
 // CheckArthasInstalled 检查Arthas是否已安装
 func (h *ArthasHandler) CheckArthasInstalled(c *gin.Context) {
-	clusterIDStr := c.Query("clusterId")
-	namespace := c.Query("namespace")
-	pod := c.Query("pod")
-	container := c.Query("container")
-
-	if clusterIDStr == "" || namespace == "" || pod == "" || container == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "缺少必要参数",
-		})
-		return
-	}
-
-	clusterID, err := strconv.ParseUint(clusterIDStr, 10, 32)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "无效的集群ID",
-		})
-		return
-	}
-
-	currentUserID, exists := c.Get("user_id")
+	cluster, err := strconv.ParseUint(c.Query("clusterId"), 10, 32)
+	user, exists := c.Get("user_id")
 	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
+		c.JSON(401, gin.H{"code": 401, "message": "未授权"})
 		return
 	}
-
-	// 检查Java是否存在 - 尝试多种方式检测
-	// 方式1: 直接运行 java -version
-	// 方式2: 检查 JAVA_HOME
-	// 方式3: 检查常见路径
-	// 方式4: 检查是否有 Java 进程在运行
-	javaCheckScript := `
-# 方式1: 尝试 java -version
-if java -version 2>&1 | head -3 | grep -qiE "java version|openjdk version|runtime environment"; then
-    java -version 2>&1 | head -3
-    exit 0
-fi
-
-# 方式2: 通过 JAVA_HOME
-if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
-    $JAVA_HOME/bin/java -version 2>&1 | head -3
-    exit 0
-fi
-
-# 方式3: 检查常见路径
-for java_path in /usr/bin/java /usr/local/bin/java /opt/java/openjdk/bin/java /opt/jdk/bin/java; do
-    if [ -x "$java_path" ]; then
-        $java_path -version 2>&1 | head -3
-        exit 0
-    fi
-done
-
-# 方式4: 检查是否有 Java 进程（如果有 Java 进程，说明有 Java 环境）
-if ps aux 2>/dev/null | grep -v grep | grep -q java; then
-    echo "Java process detected"
-    exit 0
-fi
-
-if jps 2>/dev/null | grep -v Jps | grep -q .; then
-    echo "Java process detected via jps"
-    exit 0
-fi
-
-# 方式5: 尝试 find 查找 java
-java_bin=$(find /usr /opt -name "java" -type f 2>/dev/null | head -1)
-if [ -n "$java_bin" ] && [ -x "$java_bin" ]; then
-    $java_bin -version 2>&1 | head -3
-    exit 0
-fi
-
-exit 1
-`
-	output, err := h.execCommand(c.Request.Context(), uint(clusterID), currentUserID.(uint), namespace, pod, container, []string{"sh", "-c", javaCheckScript})
-
-	// 检查输出是否包含 Java 版本信息或 Java 进程检测结果
-	hasJava := err == nil && (strings.Contains(strings.ToLower(output), "java version") ||
-		strings.Contains(strings.ToLower(output), "openjdk version") ||
-		strings.Contains(strings.ToLower(output), "runtime environment") ||
-		strings.Contains(strings.ToLower(output), "java process detected"))
-
-	javaVersion := ""
-	if hasJava {
-		javaVersion = strings.TrimSpace(output)
-	}
-
-	// 检查Arthas是否已下载
-	arthasOutput, _ := h.execCommand(c.Request.Context(), uint(clusterID), currentUserID.(uint), namespace, pod, container, []string{"sh", "-c", "ls -la /tmp/arthas-boot.jar 2>/dev/null"})
-	hasArthas := strings.Contains(arthasOutput, "arthas-boot.jar")
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data": gin.H{
-			"hasJava":     hasJava,
-			"hasArthas":   hasArthas,
-			"javaVersion": javaVersion,
-		},
-	})
-}
-
-// InstallArthas 安装Arthas
-func (h *ArthasHandler) InstallArthas(c *gin.Context) {
-	var req struct {
-		ClusterID uint   `json:"clusterId" binding:"required"`
-		Namespace string `json:"namespace" binding:"required"`
-		Pod       string `json:"pod" binding:"required"`
-		Container string `json:"container" binding:"required"`
-	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "参数错误: " + err.Error(),
-		})
+	if err != nil || cluster == 0 || c.Query("namespace") == "" || c.Query("pod") == "" || c.Query("container") == "" || !validArthasPID(c.Query("processId")) {
+		c.JSON(400, gin.H{"code": 400, "message": "请选择有效的集群、容器和 Java 进程"})
 		return
 	}
-
-	currentUserID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 下载Arthas
-	script := `
-cd /tmp && \
-(curl -o arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null || \
-wget -O arthas-boot.jar https://arthas.aliyun.com/arthas-boot.jar 2>/dev/null) && \
-ls -la arthas-boot.jar
-`
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
-
-	output, err := h.execCommand(ctx, req.ClusterID, currentUserID.(uint), req.Namespace, req.Pod, req.Container, []string{"sh", "-c", script})
+	result, err := h.probeJava(ctx, uint(cluster), user.(uint), c.Query("namespace"), c.Query("pod"), c.Query("container"), c.Query("processId"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "安装Arthas失败: " + err.Error(),
-		})
+		c.JSON(502, gin.H{"code": 502, "message": err.Error()})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    output,
-	})
+	c.JSON(200, gin.H{"code": 0, "data": result})
 }
+
+// InstallArthas prepares the platform tools and verifies the selected JVM.
+func (h *ArthasHandler) InstallArthas(c *gin.Context) { h.connectArthas(c) }

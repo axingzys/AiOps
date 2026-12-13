@@ -3,7 +3,10 @@ package asset
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -14,6 +17,7 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +29,59 @@ const (
 	hostArchiveMaxFiles = 5000
 	hostArchiveMaxDepth = 16
 	hostArchiveMaxBytes = int64(2 * 1024 * 1024 * 1024) // 2 GiB
+	// The reverse proxy additionally allows multipart framing overhead. Keep
+	// the payload limit here to protect non-HTTP callers as well.
+	HostFileMaxUploadBytes     = int64(512 * 1024 * 1024) // 512 MiB
+	HostFileMultipartOverhead  = int64(10 * 1024 * 1024)
+	hostUploadMaxFilenameBytes = 180
+	hostUploadRenameAttempts   = 1000
 )
+
+// HostFileConflictPolicy controls how a single-host upload handles an existing
+// destination. The zero value is deliberately not accepted after parsing so
+// every storage implementation receives an explicit policy.
+type HostFileConflictPolicy string
+
+const (
+	HostFileConflictPolicyError     HostFileConflictPolicy = "error"
+	HostFileConflictPolicyOverwrite HostFileConflictPolicy = "overwrite"
+	HostFileConflictPolicyRename    HostFileConflictPolicy = "rename"
+	HostFileConflictPolicySkip      HostFileConflictPolicy = "skip"
+)
+
+var (
+	ErrHostFileConflict       = errors.New("目标文件已存在")
+	ErrHostFileInvalidRequest = errors.New("文件上传参数无效")
+	ErrHostFileUploadTooLarge = errors.New("上传文件超过大小限制")
+)
+
+type HostFileUploadResult struct {
+	Status         string                 `json:"status"`
+	TransferID     string                 `json:"transferId,omitempty"`
+	Size           int64                  `json:"size"`
+	Filename       string                 `json:"filename"`
+	RemotePath     string                 `json:"remotePath"`
+	ConflictPolicy HostFileConflictPolicy `json:"conflictPolicy"`
+	Transport      string                 `json:"transport"`
+	Atomic         bool                   `json:"atomic"`
+}
+
+// ParseHostFileConflictPolicy applies the safe default and rejects unknown
+// values rather than silently falling back to overwriting a remote file.
+func ParseHostFileConflictPolicy(value string) (HostFileConflictPolicy, error) {
+	switch HostFileConflictPolicy(strings.ToLower(strings.TrimSpace(value))) {
+	case "", HostFileConflictPolicyError:
+		return HostFileConflictPolicyError, nil
+	case HostFileConflictPolicyOverwrite:
+		return HostFileConflictPolicyOverwrite, nil
+	case HostFileConflictPolicyRename:
+		return HostFileConflictPolicyRename, nil
+	case HostFileConflictPolicySkip:
+		return HostFileConflictPolicySkip, nil
+	default:
+		return "", fmt.Errorf("%w: conflictPolicy 仅支持 error、overwrite、rename 或 skip", ErrHostFileInvalidRequest)
+	}
+}
 
 type hostArchiveState struct {
 	fileCount int
@@ -60,7 +116,9 @@ func (s *hostArchiveState) addFile(size int64) error {
 }
 
 func (uc *HostUseCase) shouldUseAgentFileProxy(host *Host) bool {
-	return host != nil && host.OSType == OSTypeWindows && uc.effectiveManagementMode(host) == ManagementModeAgent
+	// File transport is independent of collection/desktop management mode.
+	// Resolving the endpoint verifies the bound Agent and its access token.
+	return host != nil && host.OSType == OSTypeWindows
 }
 
 func (uc *HostUseCase) listFilesViaSSH(ctx context.Context, host *Host, remotePath string) ([]*HostFileEntry, error) {
@@ -98,19 +156,275 @@ func (uc *HostUseCase) listFilesViaSSH(ctx context.Context, host *Host, remotePa
 	return entries, nil
 }
 
-func (uc *HostUseCase) uploadFileViaSSH(ctx context.Context, host *Host, reader io.Reader, remotePath, filename string) error {
-	sshClient, _, actualPath, err := uc.openSSHFileSession(ctx, host, remotePath)
+func (uc *HostUseCase) uploadFileViaSSH(ctx context.Context, host *Host, reader io.Reader, remotePath, filename string, policy HostFileConflictPolicy) (*HostFileUploadResult, error) {
+	sshClient, displayPath, actualPath, err := uc.openSSHFileSession(ctx, host, remotePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer sshClient.Close()
 
-	fullPath := pathpkg.Join(actualPath, filename)
-	if err := sshClient.UploadFromReader(reader, fullPath); err != nil {
-		return fmt.Errorf("上传文件失败: %w", err)
+	sftpClient, err := sshClient.NewSFTPClient()
+	if err != nil {
+		return nil, fmt.Errorf("创建 SFTP 客户端失败: %w", err)
+	}
+	defer sftpClient.Close()
+
+	result, err := UploadSFTPFileAtomic(ctx, sftpClient, reader, actualPath, filename, policy)
+	if err != nil {
+		return nil, fmt.Errorf("上传文件失败: %w", err)
+	}
+	result.RemotePath = joinLinuxDisplayPath(displayPath, result.Filename)
+	result.Transport = "sftp"
+	return result, nil
+}
+
+// UploadSFTPFileAtomic stages bytes in the destination directory and exposes
+// them only after a successful close/rename. It is exported so file distribution
+// uses the exact same no-partial-write semantics as single-host uploads.
+func UploadSFTPFileAtomic(ctx context.Context, sftpClient *sftp.Client, reader io.Reader, directory, filename string, policy HostFileConflictPolicy) (*HostFileUploadResult, error) {
+	if sftpClient == nil || reader == nil {
+		return nil, fmt.Errorf("%w: 上传内容不能为空", ErrHostFileInvalidRequest)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("上传已取消: %w", err)
 	}
 
-	return nil
+	safeName, err := SanitizeHostUploadFilename(filename)
+	if err != nil {
+		return nil, err
+	}
+	policy, err = ParseHostFileConflictPolicy(string(policy))
+	if err != nil {
+		return nil, err
+	}
+	directory = strings.TrimSpace(directory)
+	if directory == "" || strings.ContainsRune(directory, '\x00') {
+		return nil, fmt.Errorf("%w: 目标目录无效", ErrHostFileInvalidRequest)
+	}
+
+	finalName, exists, err := resolveSFTPUploadName(sftpClient, directory, safeName, policy)
+	if err != nil {
+		return nil, err
+	}
+	finalPath := pathpkg.Join(directory, finalName)
+	result := &HostFileUploadResult{
+		Status:         "uploaded",
+		Filename:       finalName,
+		RemotePath:     finalPath,
+		ConflictPolicy: policy,
+		Transport:      "sftp",
+		Atomic:         true,
+	}
+	if exists && policy == HostFileConflictPolicySkip {
+		result.Status = "skipped"
+		return result, nil
+	}
+
+	tempPath, tempFile, err := createSFTPStagingFile(sftpClient, directory, safeName)
+	if err != nil {
+		return nil, err
+	}
+	tempPresent := true
+	defer func() {
+		if tempPresent {
+			_ = sftpClient.Remove(tempPath)
+		}
+	}()
+
+	limited := newHostUploadLimitReader(&contextReader{ctx: ctx, reader: reader}, HostFileMaxUploadBytes)
+	if _, err := io.Copy(tempFile, limited); err != nil {
+		_ = tempFile.Close()
+		return nil, err
+	}
+	if _, supported := sftpClient.HasExtension("fsync@openssh.com"); supported {
+		if err := tempFile.Sync(); err != nil {
+			_ = tempFile.Close()
+			return nil, fmt.Errorf("刷新临时文件失败: %w", err)
+		}
+	}
+	if err := tempFile.Close(); err != nil {
+		return nil, fmt.Errorf("关闭临时文件失败: %w", err)
+	}
+
+	if policy == HostFileConflictPolicySkip || policy == HostFileConflictPolicyError {
+		_, destinationExists, statErr := sftpPathExists(sftpClient, finalPath)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if destinationExists {
+			if policy == HostFileConflictPolicySkip {
+				result.Status = "skipped"
+				return result, nil
+			}
+			return nil, fmt.Errorf("%w: %s", ErrHostFileConflict, finalPath)
+		}
+	}
+
+	if policy == HostFileConflictPolicyOverwrite {
+		_, destinationExists, statErr := sftpPathExists(sftpClient, finalPath)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if destinationExists {
+			if _, supported := sftpClient.HasExtension("posix-rename@openssh.com"); !supported {
+				return nil, fmt.Errorf("目标服务器不支持原子覆盖，请改用 rename 或 skip 策略")
+			}
+			if err := sftpClient.PosixRename(tempPath, finalPath); err != nil {
+				return nil, fmt.Errorf("原子替换目标文件失败: %w", err)
+			}
+			tempPresent = false
+			return result, nil
+		}
+	}
+
+	if err := sftpClient.Rename(tempPath, finalPath); err != nil {
+		return nil, fmt.Errorf("提交上传文件失败: %w", err)
+	}
+	tempPresent = false
+	return result, nil
+}
+
+func resolveSFTPUploadName(sftpClient *sftp.Client, directory, filename string, policy HostFileConflictPolicy) (string, bool, error) {
+	targetPath := pathpkg.Join(directory, filename)
+	info, exists, err := sftpPathExists(sftpClient, targetPath)
+	if err != nil {
+		return "", false, err
+	}
+	if exists && info.IsDir() {
+		return "", false, fmt.Errorf("%w: 目标路径是目录: %s", ErrHostFileConflict, targetPath)
+	}
+	if !exists || policy == HostFileConflictPolicyOverwrite || policy == HostFileConflictPolicySkip {
+		return filename, exists, nil
+	}
+	if policy == HostFileConflictPolicyError {
+		return "", true, fmt.Errorf("%w: %s", ErrHostFileConflict, targetPath)
+	}
+
+	for index := 1; index <= hostUploadRenameAttempts; index++ {
+		candidate := renamedHostUploadFilename(filename, index)
+		candidateInfo, candidateExists, statErr := sftpPathExists(sftpClient, pathpkg.Join(directory, candidate))
+		if statErr != nil {
+			return "", false, statErr
+		}
+		if candidateExists && candidateInfo.IsDir() {
+			continue
+		}
+		if !candidateExists {
+			return candidate, false, nil
+		}
+	}
+	return "", false, fmt.Errorf("无法为 %s 生成可用的重命名目标", filename)
+}
+
+func sftpPathExists(sftpClient *sftp.Client, remotePath string) (os.FileInfo, bool, error) {
+	info, err := sftpClient.Lstat(remotePath)
+	if err == nil {
+		return info, true, nil
+	}
+	if os.IsNotExist(err) || errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	return nil, false, fmt.Errorf("检查远程文件失败: %s: %w", remotePath, err)
+}
+
+func createSFTPStagingFile(sftpClient *sftp.Client, directory, filename string) (string, *sftp.File, error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		token := make([]byte, 8)
+		if _, err := rand.Read(token); err != nil {
+			return "", nil, fmt.Errorf("生成临时文件名失败: %w", err)
+		}
+		tempName := "." + filename + ".opshub-" + hex.EncodeToString(token) + ".part"
+		tempPath := pathpkg.Join(directory, tempName)
+		file, err := sftpClient.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err == nil {
+			return tempPath, file, nil
+		}
+		if !os.IsExist(err) {
+			return "", nil, fmt.Errorf("创建远程临时文件失败: %w", err)
+		}
+	}
+	return "", nil, fmt.Errorf("创建远程临时文件失败: 临时文件名冲突")
+}
+
+// SanitizeHostUploadFilename validates that a browser-supplied name is a plain
+// filename, never a path selected by the client.
+func SanitizeHostUploadFilename(filename string) (string, error) {
+	filename = strings.TrimSpace(filename)
+	if filename == "" || filename == "." || filename == ".." {
+		return "", fmt.Errorf("%w: 文件名不能为空", ErrHostFileInvalidRequest)
+	}
+	if len([]byte(filename)) > hostUploadMaxFilenameBytes {
+		return "", fmt.Errorf("%w: 文件名过长", ErrHostFileInvalidRequest)
+	}
+	if strings.ContainsAny(filename, "/\\") || strings.ContainsRune(filename, '\x00') {
+		return "", fmt.Errorf("%w: 文件名不能包含路径分隔符", ErrHostFileInvalidRequest)
+	}
+	for _, char := range filename {
+		if char < 0x20 || char == 0x7f {
+			return "", fmt.Errorf("%w: 文件名不能包含控制字符", ErrHostFileInvalidRequest)
+		}
+	}
+	return filename, nil
+}
+
+func renamedHostUploadFilename(filename string, index int) string {
+	extension := pathpkg.Ext(filename)
+	lowerName := strings.ToLower(filename)
+	for _, compoundExtension := range []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"} {
+		if strings.HasSuffix(lowerName, compoundExtension) {
+			extension = filename[len(filename)-len(compoundExtension):]
+			break
+		}
+	}
+	base := strings.TrimSuffix(filename, extension)
+	return fmt.Sprintf("%s (%d)%s", base, index, extension)
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r *contextReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(buffer)
+}
+
+type hostUploadLimitReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func newHostUploadLimitReader(reader io.Reader, maximum int64) io.Reader {
+	return &hostUploadLimitReader{reader: reader, remaining: maximum}
+}
+
+func (r *hostUploadLimitReader) Read(buffer []byte) (int, error) {
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	if r.remaining <= 0 {
+		var probe [1]byte
+		count, err := r.reader.Read(probe[:])
+		if count > 0 {
+			return 0, fmt.Errorf("%w（最大 %s）", ErrHostFileUploadTooLarge, formatBinarySize(HostFileMaxUploadBytes))
+		}
+		return 0, err
+	}
+	readSize := int64(len(buffer))
+	if readSize > r.remaining+1 {
+		readSize = r.remaining + 1
+	}
+	count, err := r.reader.Read(buffer[:readSize])
+	if int64(count) > r.remaining {
+		allowed := int(r.remaining)
+		r.remaining = 0
+		return allowed, fmt.Errorf("%w（最大 %s）", ErrHostFileUploadTooLarge, formatBinarySize(HostFileMaxUploadBytes))
+	}
+	r.remaining -= int64(count)
+	return count, err
 }
 
 func (uc *HostUseCase) downloadFileViaSSH(ctx context.Context, host *Host, remotePath string, writer io.Writer) error {
@@ -259,7 +573,7 @@ func (uc *HostUseCase) openSSHFileSession(ctx context.Context, host *Host, remot
 		return nil, "", "", fmt.Errorf("获取凭证失败: %w", err)
 	}
 
-	sshClient, err := uc.createSSHClient(host, credential)
+	sshClient, err := uc.openFileSSHClient(ctx, host, credential)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("创建SSH连接失败: %w", err)
 	}
@@ -271,6 +585,75 @@ func (uc *HostUseCase) openSSHFileSession(ctx context.Context, host *Host, remot
 	}
 
 	return sshClient, displayPath, actualPath, nil
+}
+
+func (uc *HostUseCase) openFileSSHClient(ctx context.Context, host *Host, credential *Credential) (*sshclient.Client, error) {
+	if host.AgentSiteGatewayID == 0 {
+		return uc.createSSHClientContext(ctx, host, credential)
+	}
+	if uc.siteGateway == nil || uc.siteFileHostKey == nil {
+		return nil, fmt.Errorf("站点文件传输尚未配置")
+	}
+	stream, gateway, err := uc.siteGateway.OpenSiteTerminal(ctx, host.ID, host.AgentSiteGatewayID)
+	if err != nil {
+		return nil, fmt.Errorf("站点网关文件通道建立失败: %w", err)
+	}
+	var privateKey []byte
+	if credential.Type == "key" {
+		privateKey = []byte(credential.PrivateKey)
+	}
+	address := net.JoinHostPort(host.IP, strconv.Itoa(host.Port))
+	client, err := sshclient.NewClientFromConnContext(ctx, stream, host.IP, host.Port, host.SSHUser,
+		credential.Password, privateKey, credential.Passphrase, uc.siteFileHostKey(ctx, host.ID, address))
+	if err != nil {
+		return nil, fmt.Errorf("经站点网关 %s 连接 %s 失败: %w", gateway, address, err)
+	}
+	return client, nil
+}
+
+// ExecuteReadOnlyDiagnosticSSH executes a single pre-validated read-only Linux diagnostic command
+// over direct SSH or through the host's bound Site Gateway reverse tunnel, enforcing a strict timeout and 32KB output cap.
+func (uc *HostUseCase) ExecuteReadOnlyDiagnosticSSH(
+	ctx context.Context,
+	hostID uint,
+	command string,
+	timeout time.Duration,
+) (output string, exitCode int, viaGateway string, hostName string, hostIP string, truncated bool, err error) {
+	if hostID == 0 {
+		return "", -1, "", "", "", false, fmt.Errorf("缺少目标主机 ID")
+	}
+	host, err := uc.hostRepo.GetByID(ctx, hostID)
+	if err != nil || host == nil {
+		return "", -1, "", "", "", false, fmt.Errorf("目标主机不存在或已删除")
+	}
+	hostName = host.Name
+	hostIP = host.IP
+	if strings.EqualFold(strings.TrimSpace(host.OSType), OSTypeWindows) {
+		return "", -1, "", hostName, hostIP, false, fmt.Errorf("目标主机 [%s] 为 Windows 系统，不支持 Linux SSH 命令；请改用 get_host_telemetry_and_snapshot 查看其实时进程、监听端口与磁盘快照", hostName)
+	}
+	if !host.AllowsSSHAccess() || host.CredentialID == 0 {
+		return "", -1, "", hostName, hostIP, false, fmt.Errorf("目标主机 [%s] 未启用 SSH 终端或未配置 SSH 凭据；请改用 get_host_telemetry_and_snapshot 查看 Agent 实时快照", hostName)
+	}
+	credential, err := uc.credentialRepo.GetByIDDecrypted(ctx, host.CredentialID)
+	if err != nil || credential == nil {
+		return "", -1, "", hostName, hostIP, false, fmt.Errorf("读取主机 SSH 凭据失败: %w", err)
+	}
+
+	if host.AgentSiteGatewayID != 0 {
+		viaGateway = fmt.Sprintf("SiteGateway#%d", host.AgentSiteGatewayID)
+	}
+	if timeout <= 0 || timeout > 12*time.Second {
+		timeout = 8 * time.Second
+	}
+
+	sshClient, err := uc.openFileSSHClient(ctx, host, credential)
+	if err != nil {
+		return "", -1, viaGateway, hostName, hostIP, false, err
+	}
+	defer sshClient.Close()
+
+	out, code, trunc, execErr := sshClient.ExecuteBoundedReadOnly(ctx, command, timeout, 32*1024)
+	return out, code, viaGateway, hostName, hostIP, trunc, execErr
 }
 
 func resolveLinuxRemotePath(sshClient *sshclient.Client, remotePath string) (string, string, error) {
@@ -304,16 +687,16 @@ func joinLinuxDisplayPath(basePath, name string) string {
 }
 
 func (uc *HostUseCase) listFilesViaAgent(ctx context.Context, host *Host, remotePath string) ([]*HostFileEntry, error) {
-	endpoint, token, err := uc.resolveAgentFileProxy(ctx, host)
+	endpoint, _, err := uc.resolveAgentFileEndpoint(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 
-	return uc.listFilesViaAgentWithAuth(ctx, endpoint, token, remotePath)
+	return uc.listFilesViaAgentWithAuth(ctx, endpoint, remotePath)
 }
 
-func (uc *HostUseCase) listFilesViaAgentWithAuth(ctx context.Context, endpoint, token, remotePath string) ([]*HostFileEntry, error) {
-	reqURL, err := buildAgentFileURL(endpoint, "/files", strings.TrimSpace(remotePath))
+func (uc *HostUseCase) listFilesViaAgentWithAuth(ctx context.Context, endpoint agentFileEndpoint, remotePath string) ([]*HostFileEntry, error) {
+	reqURL, err := buildAgentFileURL(endpoint.address, "/files", strings.TrimSpace(remotePath))
 	if err != nil {
 		return nil, err
 	}
@@ -322,9 +705,8 @@ func (uc *HostUseCase) listFilesViaAgentWithAuth(ctx context.Context, endpoint, 
 	if err != nil {
 		return nil, fmt.Errorf("创建 Agent 请求失败: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := newAgentFileHTTPClient(45 * time.Second).Do(req)
+	resp, err := endpoint.do(req, 45*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("请求 Agent 文件列表失败: %w", err)
 	}
@@ -349,13 +731,49 @@ func (uc *HostUseCase) listFilesViaAgentWithAuth(ctx context.Context, endpoint, 
 	return entries, nil
 }
 
-func (uc *HostUseCase) uploadFileViaAgent(ctx context.Context, host *Host, reader io.Reader, remotePath, filename string) error {
-	endpoint, token, err := uc.resolveAgentFileProxy(ctx, host)
+func (uc *HostUseCase) uploadFileViaAgent(ctx context.Context, host *Host, reader io.Reader, remotePath, filename string, policy HostFileConflictPolicy) (*HostFileUploadResult, error) {
+	return uc.uploadFileViaAgentOptions(ctx, host, reader, remotePath, filename, policy, HostFileUploadOptions{Size: -1})
+}
+
+func (uc *HostUseCase) uploadFileViaAgentWithAuth(ctx context.Context, endpoint agentFileEndpoint, host *Host, reader io.Reader, remotePath, filename string, policy HostFileConflictPolicy) (*HostFileUploadResult, error) {
+	safeName, err := SanitizeHostUploadFilename(filename)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	policy, err = ParseHostFileConflictPolicy(string(policy))
+	if err != nil {
+		return nil, err
+	}
+
+	entries, err := uc.listFilesViaAgentWithAuth(ctx, endpoint, remotePath)
+	if err != nil {
+		return nil, fmt.Errorf("检查 Agent 目标目录失败: %w", err)
+	}
+	finalName, exists, err := resolveAgentUploadName(entries, safeName, policy, host != nil && host.OSType == OSTypeWindows)
+	if err != nil {
+		return nil, err
+	}
+	finalPath := pathpkg.Join(strings.TrimSpace(remotePath), finalName)
+	if host != nil && host.OSType == OSTypeWindows {
+		finalPath = joinWindowsRemotePath(remotePath, finalName)
+	}
+	result := &HostFileUploadResult{
+		Status:         "uploaded",
+		Filename:       finalName,
+		RemotePath:     finalPath,
+		ConflictPolicy: policy,
+		Transport:      "agent",
+		// Agents prior to the atomic-upload capability write directly to the
+		// destination. We keep them compatible but report this accurately.
+		Atomic: false,
+	}
+	if exists && policy == HostFileConflictPolicySkip {
+		result.Status = "skipped"
+		return result, nil
 	}
 
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	writer := multipart.NewWriter(pw)
 
 	go func() {
@@ -366,40 +784,84 @@ func (uc *HostUseCase) uploadFileViaAgent(ctx context.Context, host *Host, reade
 			_ = pw.CloseWithError(err)
 			return
 		}
+		if err := writer.WriteField("conflictPolicy", string(policy)); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
 
-		part, err := writer.CreateFormFile("file", filename)
+		part, err := writer.CreateFormFile("file", finalName)
 		if err != nil {
 			_ = pw.CloseWithError(err)
 			return
 		}
 
-		if _, err := io.Copy(part, reader); err != nil {
+		limited := newHostUploadLimitReader(&contextReader{ctx: ctx, reader: reader}, HostFileMaxUploadBytes)
+		if _, err := io.Copy(part, limited); err != nil {
 			_ = pw.CloseWithError(err)
 		}
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/files/upload", pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint.address, "/")+"/files/upload", pr)
 	if err != nil {
-		return fmt.Errorf("创建 Agent 上传请求失败: %w", err)
+		return nil, fmt.Errorf("创建 Agent 上传请求失败: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-OpsHub-Conflict-Policy", string(policy))
 
-	resp, err := newAgentFileHTTPClient(30 * time.Minute).Do(req)
+	resp, err := endpoint.do(req, 30*time.Minute)
 	if err != nil {
-		return fmt.Errorf("上传文件到 Agent 失败: %w", err)
+		return nil, fmt.Errorf("上传文件到 Agent 失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("上传文件到 Agent 失败: %s", readAgentFileError(resp.Body))
+		return nil, fmt.Errorf("上传文件到 Agent 失败: %s", readAgentFileError(resp.Body))
 	}
 
-	return nil
+	return result, nil
+}
+
+func resolveAgentUploadName(entries []*HostFileEntry, filename string, policy HostFileConflictPolicy, caseInsensitive bool) (string, bool, error) {
+	lookup := make(map[string]*HostFileEntry, len(entries))
+	keyFor := func(value string) string {
+		if caseInsensitive {
+			return strings.ToLower(value)
+		}
+		return value
+	}
+	for _, entry := range entries {
+		if entry != nil {
+			lookup[keyFor(entry.Name)] = entry
+		}
+	}
+
+	existing := lookup[keyFor(filename)]
+	if existing == nil {
+		return filename, false, nil
+	}
+	if existing.IsDir {
+		return "", true, fmt.Errorf("%w: 目标路径是目录: %s", ErrHostFileConflict, filename)
+	}
+	switch policy {
+	case HostFileConflictPolicyError:
+		return "", true, fmt.Errorf("%w: %s", ErrHostFileConflict, filename)
+	case HostFileConflictPolicyOverwrite, HostFileConflictPolicySkip:
+		return filename, true, nil
+	case HostFileConflictPolicyRename:
+		for index := 1; index <= hostUploadRenameAttempts; index++ {
+			candidate := renamedHostUploadFilename(filename, index)
+			if lookup[keyFor(candidate)] == nil {
+				return candidate, false, nil
+			}
+		}
+		return "", false, fmt.Errorf("无法为 %s 生成可用的重命名目标", filename)
+	default:
+		return "", false, fmt.Errorf("%w: conflictPolicy 无效", ErrHostFileInvalidRequest)
+	}
 }
 
 func (uc *HostUseCase) downloadFileViaAgent(ctx context.Context, host *Host, remotePath string, writer io.Writer) error {
-	endpoint, token, err := uc.resolveAgentFileProxy(ctx, host)
+	endpoint, _, err := uc.resolveAgentFileCapabilities(ctx, host)
 	if err != nil {
 		return err
 	}
@@ -409,23 +871,23 @@ func (uc *HostUseCase) downloadFileViaAgent(ctx context.Context, host *Host, rem
 		return fmt.Errorf("请指定具体路径")
 	}
 
-	_, listErr := uc.listFilesViaAgentWithAuth(ctx, endpoint, token, normalizedPath)
+	_, listErr := uc.listFilesViaAgentWithAuth(ctx, endpoint, normalizedPath)
 	if listErr == nil {
-		return uc.downloadDirectoryViaAgent(ctx, endpoint, token, normalizedPath, writer)
+		return uc.downloadDirectoryViaAgent(ctx, endpoint, normalizedPath, writer)
 	}
 	if !isAgentNotDirectoryError(listErr) {
 		return listErr
 	}
 
-	return uc.downloadFileViaAgentWithAuth(ctx, endpoint, token, normalizedPath, writer)
+	return uc.downloadFileViaAgentWithAuth(ctx, endpoint, normalizedPath, writer)
 }
 
-func (uc *HostUseCase) downloadDirectoryViaAgent(ctx context.Context, endpoint, token, remotePath string, writer io.Writer) error {
+func (uc *HostUseCase) downloadDirectoryViaAgent(ctx context.Context, endpoint agentFileEndpoint, remotePath string, writer io.Writer) error {
 	zipWriter := zip.NewWriter(writer)
 	rootName := deriveDirectoryArchiveBaseName(remotePath, remotePath)
 	archiveState := newHostArchiveState()
 
-	if err := uc.addAgentDirectoryToZip(ctx, endpoint, token, remotePath, rootName, 0, archiveState, zipWriter); err != nil {
+	if err := uc.addAgentDirectoryToZip(ctx, endpoint, remotePath, rootName, 0, archiveState, zipWriter); err != nil {
 		_ = zipWriter.Close()
 		return err
 	}
@@ -436,7 +898,7 @@ func (uc *HostUseCase) downloadDirectoryViaAgent(ctx context.Context, endpoint, 
 	return nil
 }
 
-func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint, token, remotePath, archivePath string, depth int, archiveState *hostArchiveState, zipWriter *zip.Writer) error {
+func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint agentFileEndpoint, remotePath, archivePath string, depth int, archiveState *hostArchiveState, zipWriter *zip.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("下载已取消: %w", err)
 	}
@@ -444,7 +906,7 @@ func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint, tok
 		return err
 	}
 
-	entries, err := uc.listFilesViaAgentWithAuth(ctx, endpoint, token, remotePath)
+	entries, err := uc.listFilesViaAgentWithAuth(ctx, endpoint, remotePath)
 	if err != nil {
 		return err
 	}
@@ -473,7 +935,7 @@ func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint, tok
 		childArchivePath := pathpkg.Join(archivePath, entryName)
 
 		if entry.IsDir {
-			if err := uc.addAgentDirectoryToZip(ctx, endpoint, token, childRemotePath, childArchivePath, depth+1, archiveState, zipWriter); err != nil {
+			if err := uc.addAgentDirectoryToZip(ctx, endpoint, childRemotePath, childArchivePath, depth+1, archiveState, zipWriter); err != nil {
 				return err
 			}
 			continue
@@ -483,7 +945,7 @@ func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint, tok
 			return err
 		}
 
-		if err := uc.addAgentFileToZip(ctx, endpoint, token, childRemotePath, childArchivePath, entry, zipWriter); err != nil {
+		if err := uc.addAgentFileToZip(ctx, endpoint, childRemotePath, childArchivePath, entry, zipWriter); err != nil {
 			return err
 		}
 	}
@@ -491,8 +953,8 @@ func (uc *HostUseCase) addAgentDirectoryToZip(ctx context.Context, endpoint, tok
 	return nil
 }
 
-func (uc *HostUseCase) addAgentFileToZip(ctx context.Context, endpoint, token, remotePath, archivePath string, entry *HostFileEntry, zipWriter *zip.Writer) error {
-	reader, err := uc.openAgentDownloadStream(ctx, endpoint, token, remotePath)
+func (uc *HostUseCase) addAgentFileToZip(ctx context.Context, endpoint agentFileEndpoint, remotePath, archivePath string, entry *HostFileEntry, zipWriter *zip.Writer) error {
+	reader, err := uc.openAgentDownloadStream(ctx, endpoint, remotePath)
 	if err != nil {
 		return err
 	}
@@ -523,8 +985,8 @@ func (uc *HostUseCase) addAgentFileToZip(ctx context.Context, endpoint, token, r
 	return nil
 }
 
-func (uc *HostUseCase) downloadFileViaAgentWithAuth(ctx context.Context, endpoint, token, remotePath string, writer io.Writer) error {
-	reader, err := uc.openAgentDownloadStream(ctx, endpoint, token, remotePath)
+func (uc *HostUseCase) downloadFileViaAgentWithAuth(ctx context.Context, endpoint agentFileEndpoint, remotePath string, writer io.Writer) error {
+	reader, err := uc.openAgentDownloadStream(ctx, endpoint, remotePath)
 	if err != nil {
 		return err
 	}
@@ -537,8 +999,8 @@ func (uc *HostUseCase) downloadFileViaAgentWithAuth(ctx context.Context, endpoin
 	return nil
 }
 
-func (uc *HostUseCase) openAgentDownloadStream(ctx context.Context, endpoint, token, remotePath string) (io.ReadCloser, error) {
-	reqURL, err := buildAgentFileURL(endpoint, "/files/download", strings.TrimSpace(remotePath))
+func (uc *HostUseCase) openAgentDownloadStream(ctx context.Context, endpoint agentFileEndpoint, remotePath string) (io.ReadCloser, error) {
+	reqURL, err := buildAgentFileURL(endpoint.address, "/files/download", strings.TrimSpace(remotePath))
 	if err != nil {
 		return nil, err
 	}
@@ -547,9 +1009,8 @@ func (uc *HostUseCase) openAgentDownloadStream(ctx context.Context, endpoint, to
 	if err != nil {
 		return nil, fmt.Errorf("创建 Agent 下载请求失败: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := newAgentFileHTTPClient(30 * time.Minute).Do(req)
+	resp, err := endpoint.do(req, 30*time.Minute)
 	if err != nil {
 		return nil, fmt.Errorf("从 Agent 下载文件失败: %w", err)
 	}
@@ -563,12 +1024,12 @@ func (uc *HostUseCase) openAgentDownloadStream(ctx context.Context, endpoint, to
 }
 
 func (uc *HostUseCase) deleteFileViaAgent(ctx context.Context, host *Host, remotePath string) error {
-	endpoint, token, err := uc.resolveAgentFileProxy(ctx, host)
+	endpoint, _, err := uc.resolveDirectAgentFileCapabilities(ctx, host)
 	if err != nil {
 		return err
 	}
 
-	reqURL, err := buildAgentFileURL(endpoint, "/files", strings.TrimSpace(remotePath))
+	reqURL, err := buildAgentFileURL(endpoint.address, "/files", strings.TrimSpace(remotePath))
 	if err != nil {
 		return err
 	}
@@ -577,9 +1038,8 @@ func (uc *HostUseCase) deleteFileViaAgent(ctx context.Context, host *Host, remot
 	if err != nil {
 		return fmt.Errorf("创建 Agent 删除请求失败: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := newAgentFileHTTPClient(45 * time.Second).Do(req)
+	resp, err := endpoint.do(req, 45*time.Second)
 	if err != nil {
 		return fmt.Errorf("删除 Agent 文件失败: %w", err)
 	}
@@ -590,10 +1050,6 @@ func (uc *HostUseCase) deleteFileViaAgent(ctx context.Context, host *Host, remot
 	}
 
 	return nil
-}
-
-func (uc *HostUseCase) resolveAgentFileProxy(ctx context.Context, host *Host) (string, string, error) {
-	return uc.resolveAgentEndpoint(ctx, host)
 }
 
 func buildAgentFileURL(endpoint, routePath, filePath string) (string, error) {
@@ -623,6 +1079,7 @@ func readAgentFileError(reader io.Reader) string {
 
 func newAgentFileHTTPClient(timeout time.Duration) *http.Client {
 	transport := &http.Transport{
+		DisableKeepAlives: true,
 		Proxy: func(*http.Request) (*url.URL, error) {
 			return nil, nil
 		},
@@ -635,8 +1092,9 @@ func newAgentFileHTTPClient(timeout time.Duration) *http.Client {
 	}
 
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 

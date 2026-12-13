@@ -212,6 +212,8 @@ const handleLogin = async () => {
         // 检查是否需要MFA验证
         if (res.requireMfa) {
           // 将mfaToken存入sessionStorage，避免URL传递的问题
+          if (!res.mfaToken) throw new Error('验证已失效，请重新登录')
+          sessionStorage.removeItem('mfaSetupToken')
           sessionStorage.setItem('mfaToken', res.mfaToken)
           // 跳转到MFA验证页面
           await router.push({
@@ -223,12 +225,11 @@ const handleLogin = async () => {
           return
         }
 
-        // 检查是否需要强制设置MFA
         if (res.requireSetup) {
-          // 设置强制MFA标记，路由守卫会用此标记阻止访问其他页面
-          localStorage.setItem('mfa_setup_required', 'true')
-          ElMessage.warning('系统已开启强制MFA，请先设置两步验证')
-          await router.push('/mfa-settings')
+          if (!res.mfaSetupToken) throw new Error('绑定已失效，请重新登录')
+          sessionStorage.removeItem('mfaToken')
+          sessionStorage.setItem('mfaSetupToken', res.mfaSetupToken)
+          await router.push({ path: '/mfa/setup', query: { redirect: route.query.redirect } })
           return
         }
 

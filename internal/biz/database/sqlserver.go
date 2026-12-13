@@ -32,45 +32,46 @@ func testSQLServerConnection(ctx context.Context, item *DatabaseInstance, creden
 	return version, nil
 }
 
-func collectSQLServerMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
+func collectSQLServerMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
 	db, err := openSQLServerDB(item, credential, "")
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	defer db.Close()
 
 	queryCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := db.PingContext(queryCtx); err != nil {
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
 
 	var version string
 	if err := db.QueryRowContext(queryCtx, "SELECT @@VERSION").Scan(&version); err != nil {
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("读取数据库版本失败: %w", err)
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("读取数据库版本失败: %w", err)
 	}
 
 	schemas, err := collectSQLServerSchemas(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	tables, err := collectSQLServerTables(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	columns, err := collectSQLServerColumns(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	indexes, err := collectSQLServerIndexes(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	relations, err := collectSQLServerRelations(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
-	return version, schemas, tables, columns, indexes, relations, nil
+	version = trimVersionText(version)
+	return version, version, schemas, tables, columns, indexes, relations, nil
 }
 
 func executeSQLServerQuery(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, schemaName, sqlType, sqlText string, limit, timeoutSeconds int) (*DatabaseQueryResultVO, error) {

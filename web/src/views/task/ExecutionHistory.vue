@@ -12,14 +12,6 @@
         </div>
       </div>
       <div class="header-actions">
-        <el-button
-          v-if="selectedIds.length > 0"
-          type="danger"
-          @click="handleBatchDelete"
-        >
-          <el-icon style="margin-right: 4px;"><Delete /></el-icon>
-          删除选中 ({{ selectedIds.length }})
-        </el-button>
         <el-button @click="handleExport">
           <el-icon style="margin-right: 4px;"><Download /></el-icon>
           {{ selectedIds.length > 0 ? `导出选中 (${selectedIds.length})` : '导出全部' }}
@@ -96,7 +88,6 @@
         v-loading="loading"
         class="modern-table"
         :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
-        @selection-change="handleSelectionChange"
       >
         <el-table-column type="selection" width="55" />
         <el-table-column prop="id" label="ID" width="80" align="center" />
@@ -159,17 +150,23 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="120" fixed="right" align="center">
+        <el-table-column label="操作" width="175" fixed="right" align="center">
           <template #default="{ row }">
-            <div class="action-buttons">
+            <div class="action-buttons" style="display: inline-flex; align-items: center; gap: 6px;">
+              <AIOpsTriggerButton
+                v-if="row.status === 'failed'"
+                mode="table"
+                highlight
+                label="失败归因"
+                :target="{
+                  scenario: 'task_failure',
+                  taskType: row.taskType === 'ansible' ? 'ansible' : 'job',
+                  taskId: Number(row.id),
+                }"
+              />
               <el-tooltip content="查看详情" placement="top">
                 <el-button link class="action-btn action-view" @click="handleView(row)">
                   <el-icon><View /></el-icon>
-                </el-button>
-              </el-tooltip>
-              <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn action-delete" @click="handleDelete(row)">
-                  <el-icon><Delete /></el-icon>
                 </el-button>
               </el-tooltip>
             </div>
@@ -270,19 +267,19 @@
         </div>
       </template>
     </el-dialog>
+
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, markRaw } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import type { TableInstance } from 'element-plus'
 import {
   Search,
   RefreshLeft,
   Notebook,
   View,
-  Delete,
   Download,
   VideoPlay,
   FolderOpened,
@@ -291,10 +288,9 @@ import {
 } from '@element-plus/icons-vue'
 import {
   getExecutionHistoryList,
-  deleteExecutionHistory,
-  batchDeleteExecutionHistory,
   exportExecutionHistory
 } from '@/api/task'
+import AIOpsTriggerButton from '@/components/aiops/AIOpsTriggerButton.vue'
 
 // 表格引用
 const tableRef = ref<TableInstance>()
@@ -342,6 +338,18 @@ const parsedResults = computed(() => {
     return []
   }
 })
+
+const normalizeStatus = (status: string) => {
+  return String(status || '').trim().toLowerCase().replace(/\s+/g, '_')
+}
+
+const analyzableStatuses = new Set([
+  'failed',
+  'partial_success',
+  'timeout',
+  'canceled_with_error',
+  'agent_error'
+])
 
 // 获取任务类型颜色
 const getTaskTypeColor = (type: string) => {
@@ -393,9 +401,13 @@ const getStatusType = (status: string) => {
     pending: 'info',
     running: 'warning',
     success: 'success',
-    failed: 'danger'
+    failed: 'danger',
+    partial_success: 'warning',
+    timeout: 'danger',
+    canceled_with_error: 'danger',
+    agent_error: 'danger'
   }
-  return typeMap[status] || 'info'
+  return typeMap[normalizeStatus(status)] || 'info'
 }
 
 // 获取状态标签
@@ -404,9 +416,13 @@ const getStatusLabel = (status: string) => {
     pending: '等待中',
     running: '执行中',
     success: '成功',
-    failed: '失败'
+    failed: '失败',
+    partial_success: '部分成功',
+    timeout: '超时',
+    canceled_with_error: '取消且异常',
+    agent_error: 'Agent 异常'
   }
-  return labelMap[status] || status || '-'
+  return labelMap[normalizeStatus(status)] || status || '-'
 }
 
 // 格式化日期时间
@@ -481,47 +497,7 @@ const loadHistory = async () => {
 const handleView = (row: any) => {
   currentRecord.value = { ...row }
   viewDialogVisible.value = true
-}
 
-// 删除单条记录
-const handleDelete = async (row: any) => {
-  try {
-    await ElMessageBox.confirm(`确定要删除该执行记录吗？`, '提示', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'warning'
-    })
-    await deleteExecutionHistory(row.id)
-    ElMessage.success('删除成功')
-    loadHistory()
-  } catch (error: any) {
-    if (error !== 'cancel') {
-      ElMessage.error(error.message || '删除失败')
-    }
-  }
-}
-
-// 批量删除
-const handleBatchDelete = async () => {
-  if (selectedIds.value.length === 0) {
-    ElMessage.warning('请先选择要删除的记录')
-    return
-  }
-  try {
-    await ElMessageBox.confirm(`确定要删除选中的 ${selectedIds.value.length} 条记录吗？`, '提示', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'warning'
-    })
-    await batchDeleteExecutionHistory(selectedIds.value)
-    ElMessage.success('删除成功')
-    selectedIds.value = []
-    loadHistory()
-  } catch (error: any) {
-    if (error !== 'cancel') {
-      ElMessage.error(error.message || '删除失败')
-    }
-  }
 }
 
 // 导出
@@ -1041,5 +1017,6 @@ onMounted(() => {
   .header-actions {
     flex-direction: column;
   }
+
 }
 </style>

@@ -310,6 +310,17 @@ func (uc *UseCase) buildBackupInspectionSection(ctx context.Context, instance *D
 	latestSuccess, _ := uc.latestBackupRecord(ctx, instance.ID, DatabaseBackupStatusSuccess)
 	failedCount := uc.countBackupRecords(ctx, &DatabaseBackupRecordListRequest{InstanceID: instance.ID, Status: DatabaseBackupStatusFailed, DateFrom: since})
 	backupStrategyText, pitrStatusText, pitrMetricStatus := uc.backupRecoverabilitySummary(ctx, instance.ID)
+	pitrFindingSeverity := "info"
+	pitrFindingTitle := "PITR 未启用"
+	pitrFindingMessage := "当前仅检查逻辑备份成功记录，不代表支持按时间点恢复"
+	if strategy, statusText, metricStatus, findingSeverity, findingTitle, findingMessage, ok := protectionProfilePITRInspectionSummary(uc.buildProtectionProfileWithVisited(ctx, instance, nil)); ok {
+		backupStrategyText = strategy
+		pitrStatusText = statusText
+		pitrMetricStatus = metricStatus
+		pitrFindingSeverity = findingSeverity
+		pitrFindingTitle = findingTitle
+		pitrFindingMessage = findingMessage
+	}
 	lastSuccessText := "-"
 	if latestSuccess != nil {
 		lastSuccessText = formatTime(latestSuccess.FinishedAt)
@@ -336,8 +347,8 @@ func (uc *UseCase) buildBackupInspectionSection(ctx context.Context, instance *D
 		findings = append(findings, inspectionFinding("warning", "backup", "存在备份失败", fmt.Sprintf("近 7 天备份失败 %d 次", failedCount), "backup_record", "failed"))
 		section.Status = "warning"
 	}
-	if pitrMetricStatus != "success" {
-		findings = append(findings, inspectionFinding("info", "backup", "PITR 未启用", "当前仅检查逻辑备份成功记录，不代表支持按时间点恢复", "instance", fmt.Sprint(instance.ID)))
+	if pitrMetricStatus != "success" && pitrFindingTitle != "" {
+		findings = append(findings, inspectionFinding(pitrFindingSeverity, "backup", pitrFindingTitle, pitrFindingMessage, "instance", fmt.Sprint(instance.ID)))
 	}
 	return section, findings
 }
@@ -882,6 +893,32 @@ func (uc *UseCase) backupRecoverabilitySummary(ctx context.Context, instanceID u
 		return strategy, "支持 PITR，待演练", "warning"
 	}
 	return strategy, "不支持 PITR", "info"
+}
+
+func protectionProfilePITRInspectionSummary(profile *DatabaseProtectionProfileVO) (string, string, string, string, string, string, bool) {
+	if profile == nil || !isPITRProtectionMode(profile.ProtectionMode) {
+		return "", "", "", "", "", "", false
+	}
+	strategy := ProtectionModeText(profile.ProtectionMode)
+	switch canonicalProtectionLevel(profile.ProtectionLevel) {
+	case DatabaseProtectionLevelPITRVerified:
+		return strategy, "支持 PITR，已演练", "success", "", "", "", true
+	case DatabaseProtectionLevelPITRCapable:
+		return strategy, "支持 PITR，待演练", "warning", "info", "PITR 未演练", "当前已具备 PITR 链路，但尚未完成恢复演练证明", true
+	default:
+		details := make([]string, 0, 2)
+		if strings.TrimSpace(profile.BackupChainStatusText) != "" {
+			details = append(details, "备份链："+strings.TrimSpace(profile.BackupChainStatusText))
+		}
+		if strings.TrimSpace(profile.LogChainStatusText) != "" {
+			details = append(details, "日志链："+strings.TrimSpace(profile.LogChainStatusText))
+		}
+		message := "当前已配置 PITR 保护模式，但备份链或日志链未完整"
+		if len(details) > 0 {
+			message = fmt.Sprintf("%s（%s）", message, strings.Join(details, "，"))
+		}
+		return strategy, "PITR 链路未完整", "warning", "warning", "PITR 未就绪", message, true
+	}
 }
 
 func isDiagnosableType(dbType string) bool {

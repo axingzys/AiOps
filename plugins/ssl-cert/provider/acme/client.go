@@ -323,6 +323,9 @@ type CertInfo struct {
 	Issuer      string
 	Subject     string
 	SANs        []string
+	// KeyAlgorithm is derived from the leaf certificate public key, for example
+	// rsa2048, ec256, or ec384.
+	KeyAlgorithm string
 }
 
 // parseCertificate 解析证书
@@ -340,13 +343,28 @@ func parseCertificate(certPEM []byte) (*CertInfo, error) {
 	fingerprint := fmt.Sprintf("%x", cert.Raw[:20])
 
 	return &CertInfo{
-		NotBefore:   cert.NotBefore,
-		NotAfter:    cert.NotAfter,
-		Fingerprint: fingerprint,
-		Issuer:      cert.Issuer.String(),
-		Subject:     cert.Subject.String(),
-		SANs:        cert.DNSNames,
+		NotBefore:    cert.NotBefore,
+		NotAfter:     cert.NotAfter,
+		Fingerprint:  fingerprint,
+		Issuer:       cert.Issuer.String(),
+		Subject:      cert.Subject.String(),
+		SANs:         cert.DNSNames,
+		KeyAlgorithm: keyAlgorithmFromPublicKey(cert.PublicKey),
 	}, nil
+}
+
+// keyAlgorithmFromPublicKey returns the persisted algorithm identifier from a
+// certificate public key. Keeping the numeric size in the value means imported
+// certificates use the same format as certificates issued by this plugin.
+func keyAlgorithmFromPublicKey(publicKey any) string {
+	switch key := publicKey.(type) {
+	case *rsa.PublicKey:
+		return fmt.Sprintf("rsa%d", key.N.BitLen())
+	case *ecdsa.PublicKey:
+		return fmt.Sprintf("ec%d", key.Curve.Params().BitSize)
+	default:
+		return ""
+	}
 }
 
 // ParseCertificatePEM 解析PEM证书

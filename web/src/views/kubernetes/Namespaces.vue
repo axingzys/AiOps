@@ -1,5 +1,36 @@
 <template>
   <div class="namespaces-container">
+    <!-- 页面头部 -->
+    <KubernetesPageHeader title="命名空间" description="管理 Kubernetes 命名空间，实现资源隔离和分组" :icon="FolderOpened">
+      <template #actions>
+        <el-select
+          v-model="selectedClusterId"
+          placeholder="选择集群"
+          class="cluster-select"
+          @change="handleClusterChange"
+        >
+          <template #prefix>
+            <el-icon class="search-icon"><Platform /></el-icon>
+          </template>
+          <el-option
+            v-for="cluster in clusterList"
+            :key="cluster.id"
+            :label="cluster.alias || cluster.name"
+            :value="cluster.id"
+          />
+        </el-select>
+        <el-button link @click="openMyPermissions">我的权限</el-button>
+        <el-button class="black-button" @click="refreshAccess(); loadNamespaces()">
+          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
+          刷新
+        </el-button>
+        <el-button class="black-button" v-if="can('namespaces.create')" @click="handleCreateNamespace">
+          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
+          新建命名空间
+        </el-button>
+      </template>
+    </KubernetesPageHeader>
+
     <!-- 统计卡片 -->
     <div class="stats-grid">
       <div class="stat-card">
@@ -41,46 +72,10 @@
     </div>
 
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><FolderOpened /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">命名空间</h2>
-          <p class="page-subtitle">管理 Kubernetes 命名空间，实现资源隔离和分组</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-select
-          v-model="selectedClusterId"
-          placeholder="选择集群"
-          class="cluster-select"
-          @change="handleClusterChange"
-        >
-          <template #prefix>
-            <el-icon class="search-icon"><Platform /></el-icon>
-          </template>
-          <el-option
-            v-for="cluster in clusterList"
-            :key="cluster.id"
-            :label="cluster.alias || cluster.name"
-            :value="cluster.id"
-          />
-        </el-select>
-        <el-button class="black-button" @click="loadNamespaces">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-        <el-button class="black-button" @click="handleCreateNamespace">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          新建命名空间
-        </el-button>
-      </div>
-    </div>
+    <el-alert v-if="accessError" :title="`权限加载失败：${accessError}`" type="warning" show-icon :closable="false" style="margin-bottom: 12px" />
 
     <!-- 搜索和筛选 -->
-    <div class="search-bar">
+    <div class="search-bar k8s-page-toolbar">
       <div class="search-inputs">
         <el-input
           v-model="searchName"
@@ -131,7 +126,7 @@
           </span>
         </template>
         <template #default="{ row }">
-          <div class="namespace-name-cell">
+          <div class="namespace-name-cell namespace-link-cell" @click="openNamespaceWorkloads(row)">
             <div class="namespace-icon-wrapper">
               <el-icon class="namespace-icon" :size="18"><FolderOpened /></el-icon>
             </div>
@@ -184,15 +179,19 @@
             </el-button>
             <template #dropdown>
               <el-dropdown-menu class="action-dropdown-menu">
-                <el-dropdown-item command="edit">
+                <el-dropdown-item command="resources">
+                  <el-icon><Tools /></el-icon>
+                  <span>查看资源</span>
+                </el-dropdown-item>
+                <el-dropdown-item v-if="can('namespaces.update')" command="edit">
                   <el-icon><Edit /></el-icon>
                   <span>修改</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="yaml">
+                <el-dropdown-item v-if="can('namespaces.view')" command="yaml">
                   <el-icon><Document /></el-icon>
                   <span>YAML</span>
                 </el-dropdown-item>
-                <el-dropdown-item command="delete" divided class="danger-item">
+                <el-dropdown-item v-if="can('namespaces.delete')" command="delete" divided class="danger-item">
                   <el-icon><Delete /></el-icon>
                   <span>删除</span>
                 </el-dropdown-item>
@@ -244,7 +243,7 @@
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="createDialogVisible = false">取消</el-button>
-          <el-button type="primary" @click="handleCreateSubmit" :loading="createLoading" class="black-button">
+          <el-button type="primary" v-if="can('namespaces.create')" @click="handleCreateSubmit" :loading="createLoading" class="black-button">
             创建
           </el-button>
         </div>
@@ -348,14 +347,14 @@
         <div class="dialog-footer">
           <template v-if="labelEditMode">
             <el-button @click="cancelLabelEdit" size="large">取消</el-button>
-            <el-button type="primary" @click="saveLabels" :loading="labelSaving" size="large" class="save-btn">
+            <el-button type="primary" v-if="can('namespaces.update')" @click="saveLabels" :loading="labelSaving" size="large" class="save-btn">
               <el-icon v-if="!labelSaving"><Check /></el-icon>
               {{ labelSaving ? '保存中...' : '保存更改' }}
             </el-button>
           </template>
           <template v-else>
             <el-button @click="editLabelDialogVisible = false" size="large">关闭</el-button>
-            <el-button type="primary" @click="startLabelEdit" :icon="Edit" size="large" class="edit-btn">
+            <el-button type="primary" v-if="can('namespaces.update')" @click="startLabelEdit" :icon="Edit" size="large" class="edit-btn">
               编辑标签
             </el-button>
           </template>
@@ -363,42 +362,19 @@
       </template>
     </el-dialog>
 
-    <!-- YAML 编辑弹窗 -->
-    <el-dialog
-      v-model="yamlDialogVisible"
-      :title="`命名空间 YAML - ${selectedNamespace?.name || ''}`"
-      width="900px"
-      class="yaml-dialog"
-      :lock-scroll="false"
-    >
-      <div class="yaml-dialog-content">
-        <div class="yaml-editor-wrapper">
-          <div class="yaml-line-numbers">
-            <div v-for="line in yamlLineCount" :key="line" class="line-number">{{ line }}</div>
-          </div>
-          <textarea
-            v-model="yamlContent"
-            class="yaml-textarea"
-            placeholder="YAML 内容"
-            spellcheck="false"
-            @input="handleYamlInput"
-            @scroll="handleYamlScroll"
-            ref="yamlTextarea"
-            readonly
-          ></textarea>
-        </div>
-      </div>
-      <template #footer>
-        <div class="dialog-footer">
-          <el-button @click="yamlDialogVisible = false">关闭</el-button>
-        </div>
-      </template>
-    </el-dialog>
+    <ResourceYamlDialog
+      v-model:visible="yamlDialogVisible"
+      :target="selectedYamlTarget"
+      :readonly="!can('namespaces.update')"
+      @saved="loadNamespaces"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
+import { ref, onMounted, computed, watch } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import axios from 'axios'
 import {
@@ -415,14 +391,26 @@ import {
   Delete,
   Plus,
   Check,
-  InfoFilled
+  InfoFilled,
+  Tools
 } from '@element-plus/icons-vue'
-import { getClusterList, type Cluster, getNamespaces, type NamespaceInfo } from '@/api/kubernetes'
+import { getClusterList, type Cluster, getNamespaces, type NamespaceInfo, type ResourceYamlTarget } from '@/api/kubernetes'
+import { useRouter } from 'vue-router'
+import ResourceYamlDialog from './components/ResourceYamlDialog.vue'
+import { useKubernetesAccess } from './composables/useKubernetesAccess'
 
 const loading = ref(false)
 const clusterList = ref<Cluster[]>([])
 const selectedClusterId = ref<number>()
 const namespaceList = ref<NamespaceInfo[]>([])
+const router = useRouter()
+const { error: accessError, loading: accessLoading, refresh: refreshAccess, can } = useKubernetesAccess(selectedClusterId)
+const openMyPermissions = () => router.push({ path: '/kubernetes/access', query: { clusterId: String(selectedClusterId.value || ''), tab: 'mine' } })
+const requireNamespaceAccess = (action: string) => {
+  if (can(action)) return true
+  ElMessage.warning(accessLoading.value ? '正在加载权限，请稍后重试' : '没有此操作权限，可在「我的权限」中查看授权范围')
+  return false
+}
 
 // 搜索条件
 const searchName = ref('')
@@ -431,7 +419,13 @@ const searchStatus = ref('')
 // 分页状态
 const currentPage = ref(1)
 const pageSize = ref(10)
-const paginationStorageKey = ref('namespaces_pagination')
+
+const pagePreferences = useKubernetesPreferences({ page: 'namespaces', cluster: selectedClusterId, fields: {
+  pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value >= 1 && value <= 1000 }),
+  currentPage: preferenceField(currentPage, { session: true, validate: value => Number.isInteger(value) && value > 0 }),
+  searchName: preferenceField(searchName, { session: true }),
+  searchStatus
+}, onReset: () => { currentPage.value = 1 } })
 
 // 新建命名空间
 const createDialogVisible = ref(false)
@@ -468,6 +462,7 @@ const labelOriginalYaml = ref('')
 const yamlDialogVisible = ref(false)
 const yamlContent = ref('')
 const selectedNamespace = ref<NamespaceInfo | null>(null)
+const selectedYamlTarget = ref<ResourceYamlTarget | null>(null)
 const yamlTextarea = ref<HTMLTextAreaElement | null>(null)
 
 // 计算YAML行数
@@ -568,6 +563,8 @@ const copyToClipboard = async (text: string, type: string) => {
 
 // 开始编辑标签
 const startLabelEdit = async () => {
+  if (!requireNamespaceAccess('namespaces.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNamespace.value) return
 
   try {
@@ -590,6 +587,7 @@ const startLabelEdit = async () => {
       value: label.value
     }))
 
+    if (actionClusterId !== selectedClusterId.value || !requireNamespaceAccess('namespaces.update')) return
     labelEditMode.value = true
   } catch (error) {
     ElMessage.error('获取命名空间信息失败')
@@ -614,6 +612,8 @@ const removeEditLabel = (index: number) => {
 
 // 保存标签
 const saveLabels = async () => {
+  if (!requireNamespaceAccess('namespaces.update')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNamespace.value) return
 
   // 验证标签
@@ -721,6 +721,7 @@ const saveLabels = async () => {
 
 
     // 调用 API 保存
+    if (actionClusterId !== selectedClusterId.value || !requireNamespaceAccess('namespaces.update')) return
     await axios.put(
       `/api/v1/plugins/kubernetes/resources/namespaces/${namespaceName}/yaml`,
       {
@@ -749,36 +750,9 @@ const saveLabels = async () => {
   }
 }
 
-// 保存分页状态到 localStorage
-const savePaginationState = () => {
-  try {
-    localStorage.setItem(paginationStorageKey.value, JSON.stringify({
-      currentPage: currentPage.value,
-      pageSize: pageSize.value
-    }))
-  } catch (error) {
-  }
-}
-
-// 从 localStorage 恢复分页状态
-const restorePaginationState = () => {
-  try {
-    const saved = localStorage.getItem(paginationStorageKey.value)
-    if (saved) {
-      const state = JSON.parse(saved)
-      currentPage.value = state.currentPage || 1
-      pageSize.value = state.pageSize || 10
-    }
-  } catch (error) {
-    currentPage.value = 1
-    pageSize.value = 10
-  }
-}
-
 // 处理页码变化
 const handlePageChange = (page: number) => {
   currentPage.value = page
-  savePaginationState()
 }
 
 // 处理每页数量变化
@@ -788,7 +762,6 @@ const handleSizeChange = (size: number) => {
   if (currentPage.value > maxPage) {
     currentPage.value = maxPage || 1
   }
-  savePaginationState()
 }
 
 // 加载集群列表
@@ -797,14 +770,7 @@ const loadClusters = async () => {
     const data = await getClusterList()
     clusterList.value = data || []
     if (clusterList.value.length > 0) {
-      const savedClusterId = localStorage.getItem('namespaces_selected_cluster_id')
-      if (savedClusterId) {
-        const savedId = parseInt(savedClusterId)
-        const exists = clusterList.value.some(c => c.id === savedId)
-        selectedClusterId.value = exists ? savedId : clusterList.value[0].id
-      } else {
-        selectedClusterId.value = clusterList.value[0].id
-      }
+      selectedClusterId.value = pagePreferences.resolveCluster(clusterList.value)
       await loadNamespaces()
     }
   } catch (error) {
@@ -814,9 +780,6 @@ const loadClusters = async () => {
 
 // 切换集群
 const handleClusterChange = async () => {
-  if (selectedClusterId.value) {
-    localStorage.setItem('namespaces_selected_cluster_id', selectedClusterId.value.toString())
-  }
   currentPage.value = 1
   await loadNamespaces()
 }
@@ -829,7 +792,6 @@ const loadNamespaces = async () => {
   try {
     const data = await getNamespaces(selectedClusterId.value)
     namespaceList.value = data || []
-    restorePaginationState()
   } catch (error) {
     namespaceList.value = []
     ElMessage.error('获取命名空间列表失败')
@@ -841,21 +803,39 @@ const loadNamespaces = async () => {
 // 处理搜索
 const handleSearch = () => {
   currentPage.value = 1
-  savePaginationState()
+}
+
+const openNamespaceWorkloads = (row: NamespaceInfo) => {
+  if (!selectedClusterId.value) {
+    ElMessage.warning('请先选择集群')
+    return
+  }
+
+  router.push({
+    path: '/kubernetes/workloads',
+    query: {
+      clusterId: String(selectedClusterId.value),
+      namespace: row.name,
+      tab: 'pods'
+    }
+  })
 }
 
 // 新建命名空间
 const handleCreateNamespace = () => {
+  if (!requireNamespaceAccess('namespaces.create')) return
   createForm.value.name = ''
   createDialogVisible.value = true
 }
 
 // 提交新建
 const handleCreateSubmit = async () => {
+  if (!requireNamespaceAccess('namespaces.create')) return
+  const actionClusterId = selectedClusterId.value
   if (!createFormRef.value) return
 
   await createFormRef.value.validate(async (valid) => {
-    if (valid) {
+    if (valid && requireNamespaceAccess('namespaces.create')) {
       createLoading.value = true
       try {
         const token = localStorage.getItem('token')
@@ -867,7 +847,8 @@ metadata:
   name: ${createForm.value.name}
 `
 
-        await axios.post(
+        if (actionClusterId !== selectedClusterId.value || !requireNamespaceAccess('namespaces.create')) return
+    await axios.post(
           `/api/v1/plugins/kubernetes/resources/namespaces`,
           { yaml },
           {
@@ -890,9 +871,14 @@ metadata:
 
 // 处理下拉菜单命令
 const handleActionCommand = (command: string, row: NamespaceInfo) => {
+  const action = ({ edit: 'namespaces.update', delete: 'namespaces.delete', yaml: 'namespaces.view' } as Record<string, string>)[command]
+  if (action && !requireNamespaceAccess(action)) return
   selectedNamespace.value = row
 
   switch (command) {
+    case 'resources':
+      openNamespaceWorkloads(row)
+      break
     case 'edit':
       handleEditLabels()
       break
@@ -907,6 +893,7 @@ const handleActionCommand = (command: string, row: NamespaceInfo) => {
 
 // 编辑标签
 const handleEditLabels = () => {
+  if (!requireNamespaceAccess('namespaces.update')) return
   if (!selectedNamespace.value) return
   const labels = selectedNamespace.value.labels || {}
   labelList.value = Object.keys(labels).map(key => ({
@@ -919,26 +906,21 @@ const handleEditLabels = () => {
 
 // 显示 YAML 编辑器
 const handleShowYAML = async () => {
+  if (!requireNamespaceAccess('namespaces.view')) return
   if (!selectedNamespace.value) return
+  if (!selectedClusterId.value) return
 
-  try {
-    const token = localStorage.getItem('token')
-    const clusterId = selectedClusterId.value
-    const namespaceName = selectedNamespace.value.name
-
-    const response = await axios.get(
-      `/api/v1/plugins/kubernetes/resources/namespaces/${namespaceName}/yaml`,
-      {
-        params: { clusterId },
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    )
-
-    yamlContent.value = response.data.data?.yaml || ''
-    yamlDialogVisible.value = true
-  } catch (error: any) {
-    ElMessage.error(`获取 YAML 失败: ${error.response?.data?.message || error.message}`)
+  selectedYamlTarget.value = {
+    clusterId: selectedClusterId.value,
+    apiGroup: '',
+    apiVersion: 'v1',
+    version: 'v1',
+    resource: 'namespaces',
+    kind: 'Namespace',
+    namespaced: false,
+    name: selectedNamespace.value.name
   }
+  yamlDialogVisible.value = true
 }
 
 // YAML编辑器输入处理
@@ -957,6 +939,8 @@ const handleYamlScroll = (e: Event) => {
 
 // 删除命名空间
 const handleDelete = async () => {
+  if (!requireNamespaceAccess('namespaces.delete')) return
+  const actionClusterId = selectedClusterId.value
   if (!selectedNamespace.value) return
 
   try {
@@ -970,6 +954,7 @@ const handleDelete = async () => {
       }
     )
 
+    if (actionClusterId !== selectedClusterId.value || !requireNamespaceAccess('namespaces.delete')) return
     const token = localStorage.getItem('token')
     await axios.delete(
       `/api/v1/plugins/kubernetes/resources/namespaces/${selectedNamespace.value.name}?clusterId=${selectedClusterId.value}`,
@@ -989,6 +974,16 @@ const handleDelete = async () => {
 
 onMounted(() => {
   loadClusters()
+})
+
+watch(selectedClusterId, () => {
+  createDialogVisible.value = false; editLabelDialogVisible.value = false; yamlDialogVisible.value = false; labelEditMode.value = false; selectedNamespace.value = null
+})
+watch(() => [can('namespaces.create'), can('namespaces.update'), can('namespaces.view')], ([create, update, view]) => {
+  if (accessLoading.value) return
+  if (!create) createDialogVisible.value = false
+  if (!update) labelEditMode.value = false
+  if (!view) yamlDialogVisible.value = false
 })
 </script>
 
@@ -1075,57 +1070,11 @@ onMounted(() => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .cluster-select {
   width: 280px;
@@ -1261,6 +1210,21 @@ onMounted(() => {
   gap: 12px;
 }
 
+.namespace-link-cell {
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.namespace-link-cell:hover .namespace-name {
+  color: #409eff;
+}
+
+.namespace-link-cell:hover .namespace-icon-wrapper {
+  border-color: #409eff;
+  box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.12);
+}
+
 .namespace-icon-wrapper {
   width: 36px;
   height: 36px;
@@ -1286,6 +1250,7 @@ onMounted(() => {
 .namespace-name {
   font-weight: 600;
   color: #303133;
+  transition: color 0.2s ease;
 }
 
 .namespace-name:hover {
@@ -1830,15 +1795,7 @@ onMounted(() => {
     grid-template-columns: 1fr;
   }
 
-  .page-header {
-    flex-direction: column;
-    gap: 16px;
-  }
 
-  .header-actions {
-    width: 100%;
-    flex-direction: column;
-  }
 
   .cluster-select {
     width: 100%;

@@ -29,6 +29,7 @@ import (
 
 	"github.com/ydcloud-dy/opshub/internal/plugin"
 	"github.com/ydcloud-dy/opshub/plugins/nginx/model"
+	"github.com/ydcloud-dy/opshub/plugins/nginx/repository"
 	"github.com/ydcloud-dy/opshub/plugins/nginx/server"
 )
 
@@ -72,33 +73,19 @@ func (p *Plugin) Enable(db *gorm.DB) error {
 	p.db = db
 
 	// 自动迁移所有插件相关的表
-	models := []interface{}{
-		// 数据源
-		&model.NginxSource{},
-
-		// 旧版表（兼容）
-		&model.NginxAccessLog{},
-		&model.NginxDailyStats{},
-		&model.NginxHourlyStats{},
-
-		// 维度表
-		&model.NginxDimIP{},
-		&model.NginxDimURL{},
-		&model.NginxDimReferer{},
-		&model.NginxDimUserAgent{},
-
-		// 事实表
-		&model.NginxFactAccessLog{},
-
-		// 新版聚合表
-		&model.NginxAggHourly{},
-		&model.NginxAggDaily{},
-	}
+	models := model.SchemaModels()
 
 	for _, m := range models {
 		if err := db.AutoMigrate(m); err != nil {
 			return err
 		}
+	}
+	if err := migrateStatusCodeColumns(db); err != nil {
+		return err
+	}
+
+	if err := repository.EnsureHistoryViews(db); err != nil {
+		return err
 	}
 
 	// 启动上下文
@@ -106,8 +93,87 @@ func (p *Plugin) Enable(db *gorm.DB) error {
 
 	// 启动日志采集调度器
 	go p.startLogCollectorScheduler()
+	go p.startNginxAlertScheduler()
+	go p.startNginxReportScheduler()
+	go p.startNginxRetentionScheduler()
 
 	return nil
+}
+
+func migrateStatusCodeColumns(db *gorm.DB) error {
+	tables := []string{
+		"nginx_agg_hourly",
+		"nginx_agg_daily",
+	}
+	for _, table := range tables {
+		for _, suffix := range []string{"2xx", "3xx", "4xx", "5xx"} {
+			oldColumn := "status" + suffix
+			newColumn := "status_" + suffix
+			if !db.Migrator().HasColumn(table, oldColumn) || !db.Migrator().HasColumn(table, newColumn) {
+				continue
+			}
+			if err := db.Exec(
+				fmt.Sprintf("UPDATE `%s` SET `%s` = `%s` WHERE (`%s` IS NULL OR `%s` = 0) AND `%s` <> 0", table, newColumn, oldColumn, newColumn, newColumn, oldColumn),
+			).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) startNginxAlertScheduler() {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+
+	handler := server.NewHandler(p.db)
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := handler.EvaluateEnabledAlertRules(p.ctx); err != nil {
+				fmt.Printf("[Nginx插件] 告警规则扫描失败: %v\n", err)
+			}
+		}
+	}
+}
+
+func (p *Plugin) startNginxReportScheduler() {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+
+	handler := server.NewHandler(p.db)
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := handler.RunDueReportSubscriptions(p.ctx); err != nil {
+				fmt.Printf("[Nginx插件] 报表推送扫描失败: %v\n", err)
+			}
+		}
+	}
+}
+
+func (p *Plugin) startNginxRetentionScheduler() {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+
+	handler := server.NewHandler(p.db)
+	if err := handler.RunDueRetentionCleanups(p.ctx); err != nil {
+		fmt.Printf("[Nginx插件] 启动时数据保留清理失败: %v\n", err)
+	}
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := handler.RunDueRetentionCleanups(p.ctx); err != nil {
+				fmt.Printf("[Nginx插件] 数据保留清理扫描失败: %v\n", err)
+			}
+		}
+	}
 }
 
 // Disable 禁用插件
@@ -121,8 +187,8 @@ func (p *Plugin) Disable(db *gorm.DB) error {
 
 // startLogCollectorScheduler 启动日志采集调度器
 func (p *Plugin) startLogCollectorScheduler() {
-	// 每小时执行一次
-	ticker := time.NewTicker(1 * time.Hour)
+	// 高频扫描到期数据源，每个数据源仍按自己的 collectInterval 执行。
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	handler := server.NewHandler(p.db)
@@ -144,7 +210,7 @@ func (p *Plugin) startLogCollectorScheduler() {
 func (p *Plugin) collectActiveSources(handler *server.Handler) {
 	// 获取所有活跃的数据源
 	var sources []model.NginxSource
-	if err := p.db.Where("status = ?", 1).Find(&sources).Error; err != nil {
+	if err := p.db.Where("status = ? AND deleted_at IS NULL", 1).Find(&sources).Error; err != nil {
 		fmt.Printf("获取活跃数据源失败: %v\n", err)
 		return
 	}
@@ -153,10 +219,40 @@ func (p *Plugin) collectActiveSources(handler *server.Handler) {
 		return
 	}
 
-	fmt.Printf("[Nginx插件] 开始定时采集日志，共 %d 个数据源\n", len(sources))
+	ingressIDs := make([]uint, 0, len(sources))
+	for _, source := range sources {
+		if source.Type == model.SourceTypeK8sIngress {
+			ingressIDs = append(ingressIDs, source.ID)
+		}
+	}
+	ingressHealth := make(map[uint]model.NginxSourceHealth, len(ingressIDs))
+	if len(ingressIDs) > 0 {
+		var health []model.NginxSourceHealth
+		if err := p.db.Select("source_id", "last_failure_at", "consecutive_failures").
+			Where("source_id IN ? AND consecutive_failures > 0", ingressIDs).Find(&health).Error; err != nil {
+			fmt.Printf("获取 Ingress 采集重试时间失败: %v\n", err)
+			return
+		}
+		for _, row := range health {
+			ingressHealth[row.SourceID] = row
+		}
+	}
+
+	dueSources := make([]model.NginxSource, 0, len(sources))
+	now := time.Now()
+	for _, source := range sources {
+		if nginxSourceCollectDue(source, ingressHealth[source.ID], now) {
+			dueSources = append(dueSources, source)
+		}
+	}
+	if len(dueSources) == 0 {
+		return
+	}
+
+	fmt.Printf("[Nginx插件] 开始定时采集日志，到期 %d/%d 个数据源\n", len(dueSources), len(sources))
 
 	// 并发采集各个数据源的日志
-	for _, source := range sources {
+	for _, source := range dueSources {
 		// 在后台执行采集，避免阻塞
 		go func(s model.NginxSource) {
 			if err := handler.CollectSourceLogs(&s); err != nil {
@@ -168,6 +264,20 @@ func (p *Plugin) collectActiveSources(handler *server.Handler) {
 	}
 }
 
+func nginxSourceCollectDue(source model.NginxSource, health model.NginxSourceHealth, now time.Time) bool {
+	interval := time.Duration(source.CollectInterval) * time.Second
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if health.LastFailureAt != nil && health.ConsecutiveFailures > 0 {
+		backoff := interval * (1 << min(health.ConsecutiveFailures, 5))
+		if now.Before(health.LastFailureAt.Add(max(interval, min(backoff, 15*time.Minute)))) {
+			return false
+		}
+	}
+	return source.LastCollectAt == nil || !now.Before(source.LastCollectAt.Add(interval))
+}
+
 // RegisterRoutes 注册路由
 func (p *Plugin) RegisterRoutes(router *gin.RouterGroup, db *gorm.DB) {
 	server.RegisterRoutes(router, db)
@@ -177,7 +287,7 @@ func (p *Plugin) RegisterRoutes(router *gin.RouterGroup, db *gorm.DB) {
 func (p *Plugin) GetMenus() []plugin.MenuConfig {
 	parentPath := "/nginx"
 
-	return []plugin.MenuConfig{
+	return append([]plugin.MenuConfig{
 		{
 			Name:       "Nginx统计",
 			Path:       parentPath,
@@ -226,5 +336,5 @@ func (p *Plugin) GetMenus() []plugin.MenuConfig {
 			Hidden:     false,
 			ParentPath: parentPath,
 		},
-	}
+	}, server.ActionMenus()...)
 }

@@ -2,8 +2,8 @@ server:
   mode: release  # debug, release, test
   http_port: 9876
   rpc_port: 9090
-  read_timeout: 60000  # 毫秒
-  write_timeout: 60000 # 毫秒
+  read_timeout: 1800000  # 毫秒，允许大文件上传持续 30 分钟
+  write_timeout: 1800000 # 毫秒，允许大文件上传持续 30 分钟
   jwt_secret: "your-secret-key-change-in-production"  # JWT密钥
 
 database:
@@ -27,13 +27,12 @@ redis:
 
 desktop:
   enabled: false
-  provider: guacamole
-  public_path: /guacamole/
-  token_ttl_seconds: 30
-  json_secret_key: "0123456789abcdef0123456789abcdef"
-  recording_path: /var/lib/guacamole/recordings
-  transfer_root_path: /var/lib/guacamole
-  drive_name: OpsHub Files
+  provider: ironrdp
+  token_ttl_seconds: 60
+  gateway_url: http://desktop-gateway:7171
+  gateway_provisioner_private_key_file: /run/secrets/opshub/desktop-gateway/provisioner.key
+  gateway_tls_ca_file: ""
+  recording_path: ./data/desktop-recordings
   disable_upload: false
   disable_download: false
 
@@ -48,6 +47,41 @@ agent:
   binary_name: opshub-agent
   service_prefix: opshub-agent
   report_interval_seconds: 60
+  site_gateway_windows_online_upgrade_enabled: false
+
+host_inspection:
+  worker_enabled: true
+  worker_interval_seconds: 5
+  max_batch_hosts: 200
+  default_batch_concurrency: 5
+  max_batch_concurrency: 20
+  prometheus_query_concurrency: 2
+  report_timeout_seconds: 120
+  agent_stale_multiplier: 3
+  agent_heartbeat_stale_seconds: 0
+  agent_inventory_stale_seconds: 0
+  host_collect_stale_hours: 24
+  retention_days: 180
+  max_reports_per_host: 50
+  batch_retention_days: 90
+
+# 云费用自动同步默认关闭；开启后按每日、月度策略读取已启用的阿里云、腾讯云账号。
+# 手工在“云费用管理”页面同步不受此开关影响。
+cloud_billing:
+  enabled: false
+  timezone: Asia/Shanghai
+  daily_sync_at: "02:20"
+  monthly_reconcile_at: "03:10"
+  monthly_reconcile_days: 7
+  worker_scan_seconds: 30
+  worker_concurrency: 3
+  task_timeout_seconds: 600
+  retry_max_attempts: 4
+  retry_initial_delay_minutes: 15
+  retry_max_delay_minutes: 240
+  sync_interval_minutes: 360
+  initial_delay_seconds: 30
+  max_records_per_sync: 200000
 
 virtualization:
   sync:
@@ -63,6 +97,8 @@ monitoring:
     base_url: http://prometheus:9090
     file_sd_dir: ./data/prometheus/file_sd
     query_timeout_seconds: 10
+    site_gateway_receiver_url: ""
+    site_agent_report_listen_addr: ""  # Optional private listener for site Agent report metrics
 
 log:
   level: info  # debug, info, warn, error

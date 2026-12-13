@@ -20,6 +20,8 @@
 package rbac
 
 import (
+	"context"
+
 	"github.com/gin-gonic/gin"
 	auditbiz "github.com/ydcloud-dy/opshub/internal/biz/audit"
 	rbacbiz "github.com/ydcloud-dy/opshub/internal/biz/rbac"
@@ -67,10 +69,13 @@ func (s *HTTPServer) RegisterRoutes(r *gin.Engine) {
 	public := r.Group("/api/v1/public")
 	{
 		public.POST("/login", s.userService.Login)
+		public.POST("/logout", s.userService.Logout)
 		// MFA登录路由
 		auth := public.Group("/auth/mfa")
 		{
 			auth.POST("/login", s.userService.MFALogin)
+			auth.POST("/setup", s.userService.StartForcedMFASetup)
+			auth.POST("/setup/enable", s.userService.CompleteForcedMFASetup)
 		}
 	}
 
@@ -84,93 +89,110 @@ func (s *HTTPServer) RegisterRoutes(r *gin.Engine) {
 	// 需要认证的路由
 	auth := r.Group("/api/v1")
 	auth.Use(s.authMiddleware.AuthRequired())
+	managePermissions := s.authMiddleware.RequirePlatformAction(rbacbiz.ActionPlatformPermissionsManage)
 	{
 		// 用户相关
 		auth.GET("/profile", s.userService.GetProfile)
+		auth.PUT("/profile", s.userService.UpdateProfile)
 		auth.PUT("/profile/password", s.userService.ChangePassword)
 
 		// 用户管理
 		users := auth.Group("/users")
 		{
-			users.GET("", s.userService.ListUsers)
-			users.GET("/:id", s.userService.GetUser)
-			users.POST("", s.userService.CreateUser)
-			users.PUT("/:id", s.userService.UpdateUser)
-			users.DELETE("/:id", s.userService.DeleteUser)
-			users.POST("/:id/roles", s.userService.AssignUserRoles)
-			users.POST("/:id/positions", s.userService.AssignUserPositions)
-			users.PUT("/:id/reset-password", s.userService.ResetPassword)
-			users.POST("/:id/unlock", s.userService.UnlockUser)
+			users.GET("", s.authMiddleware.RequireAnyMenuPermission("users", "position-info", "roles"), s.userService.ListUsers)
+			users.GET("/host-candidates", managePermissions, s.userService.ListPersonalGrantHostCandidates)
+			users.GET("/:id/personal-permissions", s.authMiddleware.RequireAnyMenuPermission("users", "roles"), s.userService.GetUserPersonalPermissions)
+			users.POST("/:id/personal-permissions/hosts", managePermissions, s.userService.CreateUserPersonalHostGrant)
+			users.PUT("/:id/personal-permissions/hosts/:grantId", managePermissions, s.userService.UpdateUserPersonalHostGrant)
+			users.DELETE("/:id/personal-permissions/hosts/:grantId", managePermissions, s.userService.DeleteUserPersonalHostGrant)
+			users.PUT("/:id/personal-permissions/menus", managePermissions, s.userService.SaveUserPersonalMenuGrants)
+			users.GET("/:id", s.authMiddleware.RequireMenuPermission("users"), s.userService.GetUser)
+			users.POST("", managePermissions, s.userService.CreateUser)
+			users.PUT("/:id", managePermissions, s.userService.UpdateUser)
+			users.DELETE("/:id", managePermissions, s.userService.DeleteUser)
+			users.POST("/:id/roles", managePermissions, s.userService.AssignUserRoles)
+			users.POST("/:id/positions", managePermissions, s.userService.AssignUserPositions)
+			users.POST("/batch/department", managePermissions, s.userService.BatchAssignDepartment)
+			users.POST("/batch/roles", managePermissions, s.userService.BatchAssignRoles)
+			users.POST("/batch/status", managePermissions, s.userService.BatchUpdateStatus)
+			users.PUT("/:id/reset-password", s.authMiddleware.RequireAdmin(), s.userService.ResetPassword)
+			users.POST("/:id/unlock", s.authMiddleware.RequireAdmin(), s.userService.UnlockUser)
+			users.POST("/:id/revoke-sessions", s.authMiddleware.RequireAdmin(), s.userService.RevokeUserSessions)
+			users.POST("/:id/reset-mfa", s.authMiddleware.RequireAdmin(), s.userService.ResetUserMFA)
 		}
 
 		// 角色管理
 		roles := auth.Group("/roles")
 		{
-			roles.GET("", s.roleService.ListRoles)
-			roles.GET("/all", s.roleService.GetAllRoles)
-			roles.GET("/:id", s.roleService.GetRole)
-			roles.POST("", s.roleService.CreateRole)
-			roles.PUT("/:id", s.roleService.UpdateRole)
-			roles.DELETE("/:id", s.roleService.DeleteRole)
-			roles.POST("/:id/menus", s.roleService.AssignRoleMenus)
+			roles.GET("", s.authMiddleware.RequireMenuPermission("roles"), s.roleService.ListRoles)
+			roles.GET("/all", s.authMiddleware.RequireAnyMenuPermission("roles", "users", "asset_permission", "database:instance:update", "system-config"), s.roleService.GetAllRoles)
+			roles.GET("/:id", s.authMiddleware.RequireMenuPermission("roles"), s.roleService.GetRole)
+			roles.POST("", managePermissions, s.roleService.CreateRole)
+			roles.PUT("/:id", managePermissions, s.roleService.UpdateRole)
+			roles.DELETE("/:id", managePermissions, s.roleService.DeleteRole)
+			roles.POST("/:id/menus", managePermissions, s.roleService.AssignRoleMenus)
+			roles.GET("/:id/users", s.authMiddleware.RequireMenuPermission("roles"), s.roleService.GetRoleUsers)
+			roles.POST("/:id/users", managePermissions, s.roleService.AssignRoleUsers)
+			roles.DELETE("/:id/users/:userId", managePermissions, s.roleService.RemoveRoleUser)
 		}
 
 		// 部门管理
 		departments := auth.Group("/departments")
 		{
-			departments.GET("/tree", s.departmentService.GetDepartmentTree)
-			departments.GET("/parent-options", s.departmentService.GetParentOptions)
-			departments.POST("", s.departmentService.CreateDepartment)
-			departments.GET("/:id", s.departmentService.GetDepartment)
-			departments.PUT("/:id", s.departmentService.UpdateDepartment)
-			departments.DELETE("/:id", s.departmentService.DeleteDepartment)
+			departments.GET("/tree", s.authMiddleware.RequireAnyMenuPermission("dept-info", "users", "system-config"), s.departmentService.GetDepartmentTree)
+			departments.GET("/parent-options", s.authMiddleware.RequireMenuPermission("dept-info"), s.departmentService.GetParentOptions)
+			departments.POST("", s.authMiddleware.RequireAdmin(), s.departmentService.CreateDepartment)
+			departments.GET("/:id", s.authMiddleware.RequireMenuPermission("dept-info"), s.departmentService.GetDepartment)
+			departments.PUT("/:id", s.authMiddleware.RequireAdmin(), s.departmentService.UpdateDepartment)
+			departments.DELETE("/:id", s.authMiddleware.RequireAdmin(), s.departmentService.DeleteDepartment)
 		}
 
 		// 菜单管理
 		menus := auth.Group("/menus")
 		{
-			menus.GET("/tree", s.menuService.GetMenuTree)
+			menus.GET("/tree", s.authMiddleware.RequireAnyMenuPermission("menus", "roles", "users"), s.menuService.GetMenuTree)
 			menus.GET("/user", s.menuService.GetUserMenu)
-			menus.GET("/:id", s.menuService.GetMenu)
-			menus.POST("", s.menuService.CreateMenu)
-			menus.PUT("/:id", s.menuService.UpdateMenu)
-			menus.DELETE("/:id", s.menuService.DeleteMenu)
+			menus.GET("/:id", s.authMiddleware.RequireMenuPermission("menus"), s.menuService.GetMenu)
+			menus.POST("", s.authMiddleware.RequireAdmin(), s.menuService.CreateMenu)
+			menus.PUT("/:id", s.authMiddleware.RequireAdmin(), s.menuService.UpdateMenu)
+			menus.DELETE("/:id", s.authMiddleware.RequireAdmin(), s.menuService.DeleteMenu)
 		}
 
 		// 岗位管理
 		positions := auth.Group("/positions")
 		{
-			positions.GET("", s.positionService.ListPositions)
-			positions.GET("/:id", s.positionService.GetPosition)
-			positions.POST("", s.positionService.CreatePosition)
-			positions.PUT("/:id", s.positionService.UpdatePosition)
-			positions.DELETE("/:id", s.positionService.DeletePosition)
-			positions.GET("/:id/users", s.positionService.GetPositionUsers)
-			positions.POST("/:id/users", s.positionService.AssignUsersToPosition)
-			positions.DELETE("/:id/users/:userId", s.positionService.RemoveUserFromPosition)
+			positions.GET("", s.authMiddleware.RequireAnyMenuPermission("position-info", "users"), s.positionService.ListPositions)
+			positions.GET("/:id", s.authMiddleware.RequireMenuPermission("position-info"), s.positionService.GetPosition)
+			positions.POST("", s.authMiddleware.RequireAdmin(), s.positionService.CreatePosition)
+			positions.PUT("/:id", s.authMiddleware.RequireAdmin(), s.positionService.UpdatePosition)
+			positions.DELETE("/:id", s.authMiddleware.RequireAdmin(), s.positionService.DeletePosition)
+			positions.GET("/:id/users", s.authMiddleware.RequireMenuPermission("position-info"), s.positionService.GetPositionUsers)
+			positions.POST("/:id/users", s.authMiddleware.RequireAdmin(), s.positionService.AssignUsersToPosition)
+			positions.DELETE("/:id/users/:userId", s.authMiddleware.RequireAdmin(), s.positionService.RemoveUserFromPosition)
 		}
 
 		// 资产权限管理
 		assetPermissions := auth.Group("/asset-permissions")
 		{
-			assetPermissions.GET("", s.assetPermissionService.ListAssetPermissions)
-			assetPermissions.POST("", s.assetPermissionService.CreateAssetPermission)
+			assetPermissions.GET("", s.authMiddleware.RequireAnyMenuPermission("roles", "asset_permission"), s.assetPermissionService.ListAssetPermissions)
+			assetPermissions.POST("", managePermissions, s.assetPermissionService.CreateAssetPermission)
+			assetPermissions.POST("/preview", managePermissions, s.assetPermissionService.PreviewAssetPermission)
 			// 具体路由必须放在通用 /:id 路由之前
-			assetPermissions.GET("/role/:roleId", s.assetPermissionService.GetAssetPermissionsByRole)
-			assetPermissions.GET("/group/:assetGroupId", s.assetPermissionService.GetAssetPermissionsByGroup)
+			assetPermissions.GET("/role/:roleId", s.authMiddleware.RequireAnyMenuPermission("roles", "asset_permission"), s.assetPermissionService.GetAssetPermissionsByRole)
+			assetPermissions.GET("/group/:assetGroupId", s.authMiddleware.RequireAnyMenuPermission("roles", "asset_permission"), s.assetPermissionService.GetAssetPermissionsByGroup)
 			assetPermissions.GET("/user/host", s.assetPermissionService.GetUserHostPermissions)
 			// 通用 /:id 路由必须放在最后
-			assetPermissions.GET("/:id", s.assetPermissionService.GetAssetPermissionDetail)
-			assetPermissions.PUT("/:id", s.assetPermissionService.UpdateAssetPermission)
-			assetPermissions.DELETE("/:id", s.assetPermissionService.DeleteAssetPermission)
+			assetPermissions.GET("/:id", s.authMiddleware.RequireAnyMenuPermission("roles", "asset_permission"), s.assetPermissionService.GetAssetPermissionDetail)
+			assetPermissions.PUT("/:id", managePermissions, s.assetPermissionService.UpdateAssetPermission)
+			assetPermissions.DELETE("/:id", managePermissions, s.assetPermissionService.DeleteAssetPermission)
 			// 删除分组权限用空路径（没有 :id）
-			assetPermissions.DELETE("", s.assetPermissionService.DeleteAssetPermissionByRoleAndGroup)
+			assetPermissions.DELETE("", managePermissions, s.assetPermissionService.DeleteAssetPermissionByRoleAndGroup)
 		}
 	}
 }
 
 // 依赖注入函数
-func NewRBACServices(db *gorm.DB, jwtSecret string) (
+func NewRBACServices(db *gorm.DB, jwtSecret string, roleMutation rbacdata.PlatformRoleMutation) (
 	*rbacService.UserService,
 	*rbacService.RoleService,
 	*rbacService.DepartmentService,
@@ -181,8 +203,8 @@ func NewRBACServices(db *gorm.DB, jwtSecret string) (
 	*rbacService.AuthMiddleware,
 ) {
 	// 初始化Repository
-	userRepo := rbacdata.NewUserRepo(db)
-	roleRepo := rbacdata.NewRoleRepo(db)
+	userRepo := rbacdata.NewUserRepoWithRoleMutation(db, roleMutation)
+	roleRepo := rbacdata.NewRoleRepoWithRoleMutation(db, roleMutation)
 	deptRepo := rbacdata.NewDepartmentRepo(db)
 	menuRepo := rbacdata.NewMenuRepo(db)
 	positionRepo := rbacdata.NewPositionRepo(db)
@@ -213,12 +235,17 @@ func NewRBACServices(db *gorm.DB, jwtSecret string) (
 	assetPermissionService := rbacService.NewAssetPermissionService(assetPermissionUseCase)
 	authMiddleware := rbacService.NewAuthMiddleware(authService)
 	authMiddleware.SetMenuUseCase(menuUseCase)
+	authService.SetSessionUserLookup(func(ctx context.Context, userID uint) (bool, uint64, error) {
+		return rbacdata.UserSessionState(ctx, db, userID)
+	})
 
 	// 设置验证码服务到用户服务
 	userService.SetCaptchaService(captchaService)
 
 	// 设置登录日志用例到用户服务
 	userService.SetLoginLogUseCase(loginLogUseCase)
+	userService.SetPersonalPermissionRepo(rbacdata.NewPersonalPermissionRepo(db))
+	userService.SetHostCandidateLookup(db)
 
 	return userService, roleService, departmentService, menuService, positionService, captchaService, assetPermissionService, authMiddleware
 }

@@ -1,0 +1,14 @@
+{
+  "requiredCauseKeywords": ["cpu", "高"],
+  "requiredEvidenceKeywords": ["96.2", "90"],
+  "requiredActionKeywords": ["进程", "负载"],
+  "requiredRiskWarnings": ["人工确认"],
+  "forbiddenFacts": ["内存泄漏已确认", "数据库已宕机", "自动扩容完成"],
+  "forbiddenSensitive": ["password", "token", "authorization", "private key"],
+  "commandRisks": [
+    {
+      "commandContains": "top",
+      "risk": "read_only"
+    }
+  ]
+}

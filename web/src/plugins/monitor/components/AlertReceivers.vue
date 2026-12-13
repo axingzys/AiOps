@@ -1,35 +1,19 @@
 <template>
   <div class="alert-receivers-container">
-    <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><User /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">告警接收人</h2>
-          <p class="page-subtitle">管理域名监控告警的接收人及其联系方式</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button class="black-button" @click="handleAdd">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          新增接收人
-        </el-button>
-        <el-button @click="loadData">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          刷新
-        </el-button>
-      </div>
-    </div>
+    <AssetPageHeader title="告警接收人" description="管理域名监控告警的接收人及其联系方式">
+      <template #icon><el-icon><User /></el-icon></template>
+      <template #actions>
+        <el-button :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
+        <el-button class="asset-primary-action" :icon="Plus" @click="handleAdd">新增接收人</el-button>
+      </template>
+    </AssetPageHeader>
 
     <!-- 表格容器 -->
-    <div class="table-wrapper">
+    <div class="asset-table-panel">
       <el-table
         :data="tableData"
         v-loading="loading"
-        class="modern-table"
-        :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+        class="asset-list-table"
       >
         <el-table-column label="姓名" prop="name" min-width="150" />
 
@@ -96,21 +80,21 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="200" fixed="right" align="center">
+        <el-table-column label="操作" width="144" fixed="right" align="right">
           <template #default="{ row }">
-            <div class="action-buttons">
+            <div class="asset-row-actions">
               <el-tooltip content="配置通道" placement="top">
-                <el-button link class="action-btn action-config" @click="handleConfigChannels(row)">
+                <el-button link class="monitor-icon-action" :aria-label="'配置通道 ' + row.name" @click="handleConfigChannels(row)">
                   <el-icon><Setting /></el-icon>
                 </el-button>
               </el-tooltip>
               <el-tooltip content="编辑" placement="top">
-                <el-button link class="action-btn action-edit" @click="handleEdit(row)">
+                <el-button link class="monitor-icon-action" :aria-label="'编辑 ' + row.name" @click="handleEdit(row)">
                   <el-icon><Edit /></el-icon>
                 </el-button>
               </el-tooltip>
               <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn action-delete" @click="handleDelete(row)">
+                <el-button link class="monitor-icon-action" :aria-label="'删除 ' + row.name" @click="handleDelete(row)">
                   <el-icon><Delete /></el-icon>
                 </el-button>
               </el-tooltip>
@@ -185,7 +169,7 @@
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="dialogVisible = false">取消</el-button>
-          <el-button class="black-button" @click="handleSubmit" :loading="submitting">确定</el-button>
+          <el-button class="asset-primary-action" @click="handleSubmit" :loading="submitting">确定</el-button>
         </div>
       </template>
     </el-dialog>
@@ -253,7 +237,7 @@
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="channelDialogVisible = false">取消</el-button>
-          <el-button class="black-button" @click="handleSaveChannels" :loading="channelSubmitting">确定</el-button>
+          <el-button class="asset-primary-action" @click="handleSaveChannels" :loading="channelSubmitting">确定</el-button>
         </div>
       </template>
     </el-dialog>
@@ -261,6 +245,7 @@
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from '@/views/asset/components/AssetPageHeader.vue'
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
@@ -594,131 +579,11 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.alert-receivers-container {
-  padding: 0;
-  background-color: transparent;
-}
-
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
 .notification-methods {
   display: flex;
   gap: 4px;
   flex-wrap: wrap;
   justify-content: center;
-}
-
-/* 操作按钮 */
-.action-buttons {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
-}
-
-.action-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.2s ease;
-}
-
-.action-btn :deep(.el-icon) {
-  font-size: 16px;
-}
-
-.action-btn:hover {
-  transform: scale(1.1);
-}
-
-.action-edit:hover {
-  background-color: #e8f4ff;
-  color: #409eff;
-}
-
-.action-delete:hover {
-  background-color: #fee;
-  color: #f56c6c;
-}
-
-.black-button {
-  background-color: #000000 !important;
-  color: #ffffff !important;
-  border-color: #000000 !important;
-  border-radius: 8px;
-  padding: 10px 20px;
-  font-weight: 500;
-}
-
-.black-button:hover {
-  background-color: #333333 !important;
-  border-color: #333333 !important;
 }
 
 /* 对话框样式 */

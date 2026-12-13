@@ -47,10 +47,10 @@
           <div class="input-group">
             <span class="input-label">监测点</span>
             <el-checkbox-group v-model="watchPoints" :disabled="watching">
-              <el-checkbox label="-b">方法入口 (before)</el-checkbox>
-              <el-checkbox label="-e">方法异常 (exception)</el-checkbox>
-              <el-checkbox label="-s">方法返回 (return)</el-checkbox>
-              <el-checkbox label="-f">方法结束 (finish)</el-checkbox>
+              <el-checkbox value="-b">方法入口 (before)</el-checkbox>
+              <el-checkbox value="-e">方法异常 (exception)</el-checkbox>
+              <el-checkbox value="-s">方法返回 (return)</el-checkbox>
+              <el-checkbox value="-f">方法结束 (finish)</el-checkbox>
             </el-checkbox-group>
           </div>
         </div>
@@ -92,7 +92,7 @@
             <el-input-number
               v-model="maxCount"
               :min="1"
-              :max="1000"
+              :max="100"
               size="default"
               :disabled="watching"
               style="width: 120px"
@@ -102,15 +102,15 @@
             <span class="input-label">展开层数</span>
             <el-input-number
               v-model="expandLevel"
-              :min="0"
-              :max="5"
+              :min="1"
+              :max="4"
               size="default"
               :disabled="watching"
               style="width: 100px"
             />
           </div>
           <el-checkbox v-model="sizeLimit" :disabled="watching">
-            限制字符串长度
+            限制单次结果大小（64 KiB）
           </el-checkbox>
         </div>
         <div class="toolbar-row actions">
@@ -125,7 +125,7 @@
           </el-button>
           <el-button
             @click="stopWatch"
-            :disabled="!watching"
+            :disabled="!watching && !starting"
             type="danger"
           >
             <el-icon><VideoPause /></el-icon> 停止监测
@@ -227,7 +227,7 @@
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, VideoPlay, VideoPause, Delete, Folder, Promotion, Filter, View, Loading } from '@element-plus/icons-vue'
-import { createArthasWebSocket, type ArthasWSMessage } from '@/api/arthas'
+import { useArthasCommand } from './composables/useArthasCommand'
 
 const props = defineProps<{
   clusterId: number | null
@@ -235,6 +235,7 @@ const props = defineProps<{
   pod: string
   container: string
   processId: string
+  podUid?: string
   attached: boolean
 }>()
 
@@ -249,61 +250,21 @@ const expandLevel = ref(2)
 const sizeLimit = ref(true)
 
 // 状态
-const watching = ref(false)
-const starting = ref(false)
-const watchCount = ref(0)
+const command = useArthasCommand(props, 'watch')
+const watching = command.running
+const starting = command.starting
+const watchCount = command.count
 const showHelp = ref<string[]>([])
-const rawOutput = ref('')  // 使用原始字符串
+const rawOutput = command.rawOutput
 const outputRef = ref<HTMLElement | null>(null)
 
-// WebSocket 连接
-let ws: WebSocket | null = null
-
-// 计算输出行数
+const cleanOutput = command.cleanOutput
 const outputLineCount = computed(() => {
-  return rawOutput.value.split('\n').length
+  const output = cleanOutput.value
+  if (!output) return 0
+  const lineCount = output.split('\n').length
+  return output.endsWith('\n') ? lineCount - 1 : lineCount
 })
-
-// 清理输出中的 ANSI 转义码
-const cleanOutput = computed(() => {
-  return rawOutput.value
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\[\d+;\d+m/g, '')
-    .replace(/\[\d+m/g, '')
-    .replace(/\[0m/g, '')
-    .replace(/\[m/g, '')
-})
-
-// 构建 watch 命令
-const buildWatchCommand = (): string => {
-  let cmd = `watch ${classPattern.value} ${methodPattern.value}`
-
-  // 添加观察表达式
-  if (expression.value) {
-    cmd += ` '${expression.value}'`
-  }
-
-  // 添加条件表达式
-  if (condition.value) {
-    cmd += ` '${condition.value}'`
-  }
-
-  // 添加监测点选项
-  watchPoints.value.forEach(point => {
-    cmd += ` ${point}`
-  })
-
-  // 添加其他选项
-  cmd += ` -n ${maxCount.value}`
-  cmd += ` -x ${expandLevel.value}`
-
-  if (sizeLimit.value) {
-    cmd += ' -M 256' // 限制字符串长度为256
-  }
-
-  return cmd
-}
 
 // 应用快捷模板
 const applyTemplate = (template: string) => {
@@ -331,118 +292,9 @@ const applyTemplate = (template: string) => {
   }
 }
 
-// 开始监测
-const startWatch = async () => {
-  if (!classPattern.value || !methodPattern.value) {
-    ElMessage.warning('请输入类名和方法名')
-    return
-  }
-
-  if (watchPoints.value.length === 0) {
-    ElMessage.warning('请至少选择一个监测点')
-    return
-  }
-
-  if (!props.clusterId || !props.namespace || !props.pod || !props.container) {
-    ElMessage.warning('请先选择 Pod 和容器')
-    return
-  }
-
-  starting.value = true
-  watchCount.value = 0
-  rawOutput.value = ''
-
-  try {
-    // 创建 WebSocket 连接
-    ws = createArthasWebSocket({
-      clusterId: props.clusterId,
-      namespace: props.namespace,
-      pod: props.pod,
-      container: props.container,
-      processId: props.processId
-    })
-
-    ws.onopen = () => {
-      // 发送 watch 命令
-      const command = buildWatchCommand()
-      rawOutput.value = `[INFO] 执行命令: ${command}\n\n`
-
-      const msg: ArthasWSMessage = {
-        type: 'command',
-        command: command
-      }
-      ws?.send(JSON.stringify(msg))
-      watching.value = true
-      starting.value = false
-      ElMessage.success('开始监测')
-    }
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data)
-        if (data.type === 'output') {
-          // 监测输出 - 直接追加到原始输出
-          const content = data.content
-          rawOutput.value += content
-
-          // 统计监测次数（通过检测特定模式）
-          if (content.includes('method=') || content.includes('ts=') || content.includes('@')) {
-            watchCount.value++
-          }
-
-          // 自动滚动到底部
-          scrollToBottom()
-        } else if (data.type === 'error') {
-          rawOutput.value += `\n[ERROR] ${data.content}\n`
-          ElMessage.error(data.content)
-        } else if (data.type === 'info') {
-          rawOutput.value += `[INFO] ${data.content}\n`
-        }
-      } catch (e) {
-        // 如果不是 JSON，直接追加原始数据
-        rawOutput.value += event.data
-      }
-    }
-
-    ws.onerror = (error) => {
-      rawOutput.value += '\n[ERROR] WebSocket 连接错误\n'
-      watching.value = false
-      starting.value = false
-      ElMessage.error('WebSocket 连接失败')
-    }
-
-    ws.onclose = () => {
-      watching.value = false
-      starting.value = false
-      rawOutput.value += '\n[INFO] 监测已停止\n'
-    }
-
-  } catch (error: any) {
-    ElMessage.error('启动监测失败: ' + (error.message || '未知错误'))
-    starting.value = false
-  }
-}
-
-// 停止监测
-const stopWatch = () => {
-  if (ws) {
-    const msg: ArthasWSMessage = {
-      type: 'stop'
-    }
-    ws.send(JSON.stringify(msg))
-    ws.close()
-    ws = null
-  }
-  watching.value = false
-  rawOutput.value += '\n[INFO] 用户停止监测\n'
-  ElMessage.info('已停止监测')
-}
-
-// 清空输出
-const clearOutput = () => {
-  rawOutput.value = ''
-  watchCount.value = 0
-}
+const startWatch = () => command.start({ classPattern: classPattern.value, methodPattern: methodPattern.value, condition: condition.value, expression: expression.value, watchPoints: watchPoints.value, maxCount: maxCount.value, expandLevel: expandLevel.value, sizeLimit: sizeLimit.value })
+const stopWatch = command.stop
+const clearOutput = command.clear
 
 // 滚动到底部
 const scrollToBottom = async () => {
@@ -452,22 +304,7 @@ const scrollToBottom = async () => {
   }
 }
 
-// 组件卸载时清理
-onUnmounted(() => {
-  if (ws) {
-    ws.close()
-    ws = null
-  }
-})
-
-// 监听 attached 状态变化
-watch(() => props.attached, (newVal) => {
-  if (!newVal && ws) {
-    ws.close()
-    ws = null
-    watching.value = false
-  }
-})
+watch(rawOutput, scrollToBottom)
 </script>
 
 <style scoped>

@@ -1,10 +1,13 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	assetdata "github.com/ydcloud-dy/opshub/internal/data/asset"
 	"github.com/ydcloud-dy/opshub/plugins/monitor/model"
 	"gorm.io/gorm"
 )
@@ -36,7 +39,11 @@ func (d *AlertDispatcher) Dispatch(message AlertMessage, channelIDs ...uint) (st
 		return summarizeChannelTypes(channels), err
 	}
 
-	emailReceivers := collectEmailReceivers(receivers)
+	return d.dispatchLoaded(message, channels, receivers, relations)
+}
+
+func (d *AlertDispatcher) dispatchLoaded(message AlertMessage, channels []model.AlertChannel, receivers []model.AlertReceiver, relations []ReceiverChannelRelation) (string, error) {
+	emailReceivers := selectEmailReceivers(receivers, message.DirectEmails)
 	hasDirectTarget := hasDirectWebhookChannel(channels)
 	if len(emailReceivers) == 0 && len(relations) == 0 && !hasDirectTarget {
 		return summarizeChannelTypes(channels), fmt.Errorf("未配置可用的告警接收目标")
@@ -46,6 +53,12 @@ func (d *AlertDispatcher) Dispatch(message AlertMessage, channelIDs ...uint) (st
 	var successCount int
 
 	for _, channel := range channels {
+		config, err := d.readChannelConfig(channel)
+		if err != nil {
+			dispatchErrors = append(dispatchErrors, fmt.Errorf("%s 配置解密失败", channel.Name))
+			continue
+		}
+		channel.Config = config
 		channelConfig := AlertChannelConfig{}
 		if err := applyAlertChannelConfig(&channelConfig, &channel); err != nil {
 			dispatchErrors = append(dispatchErrors, fmt.Errorf("%s 配置解析失败: %w", channel.Name, err))
@@ -96,6 +109,18 @@ func (d *AlertDispatcher) Dispatch(message AlertMessage, channelIDs ...uint) (st
 		return summarizeChannelTypes(channels), fmt.Errorf("所有告警通道发送失败: %v", dispatchErrors)
 	}
 	return summarizeChannelTypes(channels), nil
+}
+
+func (d *AlertDispatcher) readChannelConfig(channel model.AlertChannel) (string, error) {
+	ctx := context.Background()
+	if d.db != nil && d.db.Statement != nil && d.db.Statement.Context != nil {
+		ctx = d.db.Statement.Context
+	}
+	config, err := assetdata.ReadCompatibleResourceSecret(ctx, d.db, assetdata.AlertChannelConfigScope, channel.ID, channel.Config)
+	if err != nil {
+		return "", errors.New("告警通道配置解密失败")
+	}
+	return config, nil
 }
 
 func (d *AlertDispatcher) loadEnabledChannels(channelIDs []uint) ([]model.AlertChannel, error) {
@@ -163,6 +188,15 @@ func (d *AlertDispatcher) loadReceiversAndRelations(channels []model.AlertChanne
 			continue
 		}
 
+		decodedConfig := rc.Config
+		if strings.TrimSpace(decodedConfig) != "" {
+			plain, decErr := assetdata.ReadCompatibleResourceSecret(context.Background(), d.db, assetdata.AlertReceiverChannelConfigScope, rc.ID, decodedConfig)
+			if decErr != nil {
+				return nil, nil, fmt.Errorf("解密接收人通道关联配置失败: %w", decErr)
+			}
+			decodedConfig = plain
+		}
+
 		relations = append(relations, ReceiverChannelRelation{
 			ReceiverID:  rc.ReceiverID,
 			ChannelID:   rc.ChannelID,
@@ -176,7 +210,7 @@ func (d *AlertDispatcher) loadReceiversAndRelations(channels []model.AlertChanne
 				DingTalkID: receiver.DingTalkID,
 				WeChatID:   receiver.WeChatID,
 			},
-			ChannelConfig: rc.Config,
+			ChannelConfig: decodedConfig,
 		})
 	}
 	return receivers, relations, nil
@@ -198,6 +232,9 @@ func applyAlertChannelConfig(cfg *AlertChannelConfig, channel *model.AlertChanne
 		}
 		if smtpPort, ok := config["smtpPort"].(float64); ok {
 			cfg.SMTPPort = int(smtpPort)
+		}
+		if smtpSecurity, ok := config["smtpSecurity"].(string); ok {
+			cfg.SMTPSecurity = smtpSecurity
 		}
 		if smtpUser, ok := config["smtpUser"].(string); ok {
 			cfg.SMTPUser = smtpUser
@@ -240,6 +277,32 @@ func collectEmailReceivers(receivers []model.AlertReceiver) []string {
 		if receiver.EnableEmail && strings.TrimSpace(receiver.Email) != "" {
 			items = append(items, strings.TrimSpace(receiver.Email))
 		}
+	}
+	return items
+}
+
+func selectEmailReceivers(receivers []model.AlertReceiver, direct []string) []string {
+	directReceivers := uniqueTrimmedStrings(direct)
+	if len(directReceivers) > 0 {
+		return directReceivers
+	}
+	return collectEmailReceivers(receivers)
+}
+
+func uniqueTrimmedStrings(values []string) []string {
+	items := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		key := strings.ToLower(value)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		items = append(items, value)
 	}
 	return items
 }

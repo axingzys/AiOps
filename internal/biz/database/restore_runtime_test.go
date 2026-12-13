@@ -1,155 +1,192 @@
 package database
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestBuildRestoreCommandSpec(t *testing.T) {
-	mysqlSpec, err := buildRestoreCommandSpec(&DatabaseInstance{
-		DBType: DBTypeMariaDB,
-		Host:   "127.0.0.1",
-		Port:   3306,
-	}, &ConnectionCredential{
-		Username: "root",
-		Password: "secret",
-	}, "restore_db", DatabaseBackupTypeLogical, DatabaseRestoreStrategyObjectReplace)
-	if err != nil {
-		t.Fatalf("buildRestoreCommandSpec(mysql) error = %v", err)
+func TestNormalizeRestoreRuntimeConfigRejectsSecretsAndDangerousVolumes(t *testing.T) {
+	if _, err := normalizeRestoreRuntimeConfig(DBTypePostgreSQL, &DatabaseRestoreRuntimeConfig{
+		ContainerImage: "postgres:17",
+		Env: map[string]string{
+			"POSTGRES_PASSWORD": "secret",
+		},
+	}); err == nil {
+		t.Fatalf("expected password-like env to be rejected")
 	}
-	if len(mysqlSpec.Commands) == 0 || mysqlSpec.Commands[0] != "mysql" {
-		t.Fatalf("unexpected mysql commands: %#v", mysqlSpec.Commands)
-	}
-	if !containsString(mysqlSpec.Env, "MYSQL_PWD=secret") {
-		t.Fatalf("expected MYSQL_PWD env, got %#v", mysqlSpec.Env)
-	}
-	if !containsString(mysqlSpec.Args, "restore_db") {
-		t.Fatalf("expected database name in args, got %#v", mysqlSpec.Args)
-	}
-
-	pgSpec, err := buildRestoreCommandSpec(&DatabaseInstance{
-		DBType:     DBTypePostgreSQL,
-		Host:       "127.0.0.1",
-		Port:       5432,
-		TLSEnabled: true,
-	}, &ConnectionCredential{
-		Username: "postgres",
-		Password: "secret",
-	}, "restore_db", DatabaseBackupTypeLogical, DatabaseRestoreStrategyDatabaseClean)
-	if err != nil {
-		t.Fatalf("buildRestoreCommandSpec(postgresql) error = %v", err)
-	}
-	if len(pgSpec.Commands) != 1 || pgSpec.Commands[0] != "psql" {
-		t.Fatalf("unexpected postgresql commands: %#v", pgSpec.Commands)
-	}
-	if !containsString(pgSpec.Env, "PGPASSWORD=secret") {
-		t.Fatalf("expected PGPASSWORD env, got %#v", pgSpec.Env)
-	}
-	if !containsString(pgSpec.Env, "PGSSLMODE=require") {
-		t.Fatalf("expected PGSSLMODE=require, got %#v", pgSpec.Env)
-	}
-	if !containsString(pgSpec.Args, "--single-transaction") {
-		t.Fatalf("expected single transaction psql arg, got %#v", pgSpec.Args)
-	}
-	if pgSpec.InputMode != restoreInputModeStdin {
-		t.Fatalf("unexpected postgresql plain input mode: %s", pgSpec.InputMode)
-	}
-	if pgSpec.PreRun == nil {
-		t.Fatalf("expected postgresql clean strategy pre-run")
-	}
-
-	pgCustomSpec, err := buildRestoreCommandSpec(&DatabaseInstance{
-		DBType: DBTypePostgreSQL,
-		Host:   "127.0.0.1",
-		Port:   5432,
-	}, &ConnectionCredential{
-		Username: "postgres",
-		Password: "secret",
-	}, "restore_db", DatabaseBackupTypeLogicalCustom, DatabaseRestoreStrategyObjectReplace)
-	if err != nil {
-		t.Fatalf("buildRestoreCommandSpec(postgresql custom) error = %v", err)
-	}
-	if len(pgCustomSpec.Commands) != 1 || pgCustomSpec.Commands[0] != "pg_restore" {
-		t.Fatalf("unexpected postgresql custom commands: %#v", pgCustomSpec.Commands)
-	}
-	if pgCustomSpec.InputMode != restoreInputModeFileArg {
-		t.Fatalf("unexpected postgresql custom input mode: %s", pgCustomSpec.InputMode)
-	}
-	if !containsString(pgCustomSpec.Args, "--exit-on-error") {
-		t.Fatalf("expected pg_restore exit-on-error arg, got %#v", pgCustomSpec.Args)
-	}
-	if !containsString(pgCustomSpec.Args, "--clean") || !containsString(pgCustomSpec.Args, "--if-exists") {
-		t.Fatalf("expected pg_restore clean args for object replace, got %#v", pgCustomSpec.Args)
-	}
-
-	redisSpec, err := buildRestoreCommandSpec(&DatabaseInstance{
-		DBType: DBTypeRedis,
-		Host:   "127.0.0.1",
-		Port:   6379,
-	}, &ConnectionCredential{}, "all-dbs", DatabaseBackupTypeLogical, DatabaseRestoreStrategyObjectReplace)
-	if err != nil {
-		t.Fatalf("buildRestoreCommandSpec(redis) error = %v", err)
-	}
-	if redisSpec.Runner == nil {
-		t.Fatalf("expected redis restore runner")
+	if _, err := normalizeRestoreRuntimeConfig(DBTypePostgreSQL, &DatabaseRestoreRuntimeConfig{
+		ContainerImage: "postgres:17",
+		VolumeMounts: []DatabaseRestoreRuntimeVolumeMount{{
+			SourcePath:     "/var/run/docker.sock",
+			ContainerPath:  "/var/run/docker.sock",
+			ReadOnly:       true,
+			RequiredOnHost: true,
+		}},
+	}); err == nil {
+		t.Fatalf("expected docker socket mount to be rejected")
 	}
 }
 
-func TestResolveRestoreDatabaseName(t *testing.T) {
-	tests := []struct {
-		name       string
-		item       *DatabaseInstance
-		credential *ConnectionCredential
-		want       string
-		wantErr    bool
-	}{
-		{
-			name: "mysql uses default database",
-			item: &DatabaseInstance{
-				DBType:          DBTypeMySQL,
-				DefaultDatabase: "restore_db",
-			},
-			credential: &ConnectionCredential{Username: "root"},
-			want:       "restore_db",
-		},
-		{
-			name: "postgres falls back to username",
-			item: &DatabaseInstance{
-				DBType: DBTypePostgreSQL,
-			},
-			credential: &ConnectionCredential{Username: "postgres"},
-			want:       "postgres",
-		},
-		{
-			name: "mysql requires default database",
-			item: &DatabaseInstance{
-				DBType: DBTypeMySQL,
-			},
-			credential: &ConnectionCredential{Username: "root"},
-			wantErr:    true,
-		},
-		{
-			name: "redis uses all dbs label",
-			item: &DatabaseInstance{
-				DBType: DBTypeRedis,
-			},
-			credential: &ConnectionCredential{},
-			want:       "all-dbs",
+func TestMatchPostgreSQLRestoreRuntimeRequiresMajorAndExtensions(t *testing.T) {
+	manifest := DatabaseRuntimeManifestPayload{
+		Engine:                 DBTypePostgreSQL,
+		Version:                "17.5",
+		ServerVersionNum:       170005,
+		SharedPreloadLibraries: []string{"timescaledb"},
+		InstalledExtensions: []DatabaseRuntimeExtension{
+			{Name: "postgis", Version: "3.5"},
+			{Name: "timescaledb", Version: "2.17"},
 		},
 	}
+	capability := DatabaseRestoreRuntimeCapability{
+		Engine:              DBTypePostgreSQL,
+		ContainerImage:      "postgres:16",
+		Version:             "16.9",
+		ServerVersionNum:    160009,
+		AvailableExtensions: []string{"postgis"},
+	}
+	result := matchRestoreRuntime(manifest, capability)
+	if result.Status != DatabaseRestoreRuntimeMatchFailed {
+		t.Fatalf("status=%s, want failed: %+v", result.Status, result)
+	}
+	if !runtimeMatchHasBlockingIssue(result, "version_major_mismatch") {
+		t.Fatalf("expected version major blocking issue: %+v", result.Checks)
+	}
+	if !runtimeMatchHasBlockingIssue(result, "missing_preload_library") || !runtimeMatchHasBlockingIssue(result, "missing_extension") {
+		t.Fatalf("expected extension/preload blocking issues: %+v", result.Checks)
+	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveRestoreDatabaseName(tt.item, tt.credential)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("resolveRestoreDatabaseName() error = %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("resolveRestoreDatabaseName() = %q, want %q", got, tt.want)
-			}
-		})
+func TestMatchPostgreSQLRestoreRuntimeReportsPassingPreloadAndExtensions(t *testing.T) {
+	manifest := DatabaseRuntimeManifestPayload{
+		Engine:                 DBTypePostgreSQL,
+		Version:                "14.23",
+		ServerVersionNum:       140023,
+		SharedPreloadLibraries: []string{"pg_stat_statements"},
+		InstalledExtensions: []DatabaseRuntimeExtension{
+			{Name: "hstore", Version: "1.8"},
+			{Name: "pg_stat_statements", Version: "1.9"},
+			{Name: "pgcrypto", Version: "1.3"},
+			{Name: "uuid-ossp", Version: "1.1"},
+			{Name: "plpgsql", Version: "1.0"},
+		},
 	}
+	capability := DatabaseRestoreRuntimeCapability{
+		Engine:                 DBTypePostgreSQL,
+		ContainerImage:         "postgres:14",
+		CommandArgs:            []string{"-c", "shared_preload_libraries=pg_stat_statements"},
+		Version:                "postgres (PostgreSQL) 14.23",
+		ServerVersionNum:       140023,
+		AvailableExtensions:    []string{"hstore", "pg_stat_statements", "pgcrypto", "uuid-ossp", "plpgsql"},
+		SharedPreloadLibraries: []string{"pg_stat_statements"},
+	}
+	result := matchRestoreRuntime(manifest, capability)
+	if result.Status != DatabaseRestoreRuntimeMatchPassed {
+		t.Fatalf("status=%s, want passed: %+v", result.Status, result)
+	}
+	if !runtimeMatchHasPassedCheck(result, "preload_libraries") {
+		t.Fatalf("expected passed preload check: %+v", result.Checks)
+	}
+	if !runtimeMatchHasPassedCheck(result, "postgresql_extensions") {
+		t.Fatalf("expected passed extension check: %+v", result.Checks)
+	}
+}
+
+func TestBuildBarmanRestoreScriptUsesRuntimeDataDirAndArgs(t *testing.T) {
+	script, err := buildBarmanRestoreScript(barmanRestoreScriptInput{
+		RestoreJobID:     12,
+		RestorePlanID:    7,
+		RunnerHostID:     3,
+		WorkRoot:         "/var/lib/opshub/database-runner",
+		ContainerName:    "opshub-pg-restore-12",
+		ContainerImage:   "postgis-timescaledb:17-3.5",
+		ListenPort:       25432,
+		DatabaseName:     "postgres",
+		DBUsername:       "postgres",
+		DBPassword:       "secret",
+		BarmanServerName: "pg-main",
+		BackupID:         "20260429T010203",
+		TargetType:       "time",
+		TargetValue:      "2026-04-29 10:00:00",
+		TargetAction:     "pause",
+		GetWAL:           true,
+		StartInstance:    true,
+		RuntimeConfig: DatabaseRestoreRuntimeConfig{
+			DataDirMountPath:    "/var/lib/postgresql/custom-data",
+			ListenContainerPort: 5433,
+			CommandArgs:         []string{"-c", "shared_preload_libraries=timescaledb"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("build script: %v", err)
+	}
+	for _, want := range []string{
+		`RESTORE_DATADIR_MOUNT='/var/lib/postgresql/custom-data'`,
+		`RESTORE_CONTAINER_PORT=5433`,
+		`restore_command = 'cp ''/var/lib/postgresql/custom-data/barman_wal/%f'' ''%p'''`,
+		`-p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT"`,
+		`-v "$DEST_DIR:$RESTORE_DATADIR_MOUNT"`,
+		`"$CONTAINER_IMAGE" -c listen_addresses='*' -c port="$RESTORE_CONTAINER_PORT" -c shared_preload_libraries=timescaledb`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestBuildPhysicalRestoreScriptUsesRuntimeDataDir(t *testing.T) {
+	script, err := buildPhysicalRestoreScript(physicalRestoreScriptInput{
+		RestoreJobID:    11,
+		RestorePlanID:   22,
+		RunnerHostID:    7,
+		WorkRoot:        "/var/lib/opshub/database-runner",
+		ContainerName:   "opshub-restore-22",
+		ContainerImage:  "mysql:8.0",
+		ListenPort:      24306,
+		ToolName:        "xtrabackup",
+		TargetTime:      "2026-04-29 10:00:00",
+		BackupBinlogPos: 4,
+		Base: physicalRestoreArtifact{
+			Kind:           "base",
+			ID:             1,
+			FileName:       "base.physical.tar.gz",
+			SourcePath:     "/backup/base.physical.tar.gz",
+			ChecksumSHA256: strings.Repeat("a", 64),
+			FileSize:       1024,
+		},
+		RuntimeConfig: DatabaseRestoreRuntimeConfig{
+			DataDirMountPath: "/custom/mysql-data",
+			CommandArgs:      []string{"--lower_case_table_names=1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("build script: %v", err)
+	}
+	for _, want := range []string{
+		`RESTORE_DATADIR_MOUNT='/custom/mysql-data'`,
+		`-v "$BASE_DIR:$RESTORE_DATADIR_MOUNT"`,
+		`--skip-grant-tables --skip-networking=OFF --port=3306 --bind-address=0.0.0.0 --lower_case_table_names=1`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func runtimeMatchHasBlockingIssue(result DatabaseRestoreRuntimeMatchResult, id string) bool {
+	for _, check := range result.Checks {
+		if check.ID == id && check.Blocking {
+			return true
+		}
+	}
+	return false
+}
+
+func runtimeMatchHasPassedCheck(result DatabaseRestoreRuntimeMatchResult, id string) bool {
+	for _, check := range result.Checks {
+		if check.ID == id && check.Status == DatabaseRestoreRuntimeMatchPassed {
+			return true
+		}
+	}
+	return false
 }

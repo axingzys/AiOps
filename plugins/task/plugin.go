@@ -125,5 +125,10 @@ func (p *Plugin) GetMenus() []plugin.MenuConfig {
 			Sort:       3,
 			ParentPath: "/task",
 		},
+		{Name: "执行任务", ParentPath: "/task/execute", Permission: server.ExecutePermission},
+		{Name: "管理任务模板", ParentPath: "/task/templates", Permission: server.TemplateManagePermission},
+		{Name: "查看执行历史", ParentPath: "/task/execute", Permission: server.HistoryViewPermission},
+		{Name: "导出执行历史", ParentPath: "/task/execute", Permission: server.HistoryExportPermission},
+		{Name: "管理任务作业", ParentPath: "/task", Permission: server.JobsManagePermission},
 	}
 }

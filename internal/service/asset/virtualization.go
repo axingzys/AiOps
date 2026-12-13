@@ -366,6 +366,26 @@ func (s *VirtualizationService) GetTopology(c *gin.Context) {
 	response.Success(c, data)
 }
 
+// BindHostAsset binds (or unbinds with assetHostId=0) a virtualization host to
+// the physical host record in asset management.
+func (s *VirtualizationService) BindHostAsset(c *gin.Context) {
+	id, ok := parseUintParam(c, "id", "宿主机ID")
+	if !ok {
+		return
+	}
+	var req assetbiz.VirtualizationHostBindingRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	item, err := s.useCase.BindVirtualizationHost(c.Request.Context(), id, &req, rbacService.GetUserID(c))
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "关联资产主机失败: "+err.Error())
+		return
+	}
+	response.Success(c, item)
+}
+
 // GetPlatformTrend 获取平台虚机状态趋势
 // @Summary 获取平台虚机状态趋势
 // @Description 获取按平台维度的虚机状态变化趋势

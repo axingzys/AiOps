@@ -1,0 +1,15 @@
+{
+  "scenario": "task_failure_log",
+  "sourceType": "task_job",
+  "sourceId": "job-ssh-timeout",
+  "context": {
+    "taskName": "检查主机连通性",
+    "status": "failed",
+    "targetHosts": ["10.0.0.12"],
+    "exitCode": 255
+  },
+  "sanitizedLog": "ssh: connect to host 10.0.0.12 port 22: Connection timed out",
+  "metadata": {
+    "expectedCause": "ssh_timeout"
+  }
+}

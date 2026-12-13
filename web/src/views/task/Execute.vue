@@ -335,13 +335,36 @@ const allHosts = ref<any[]>([])
 const hostsLoading = ref(false)
 const selectedGroupId = ref<number | null>(null)
 
+const collectSubtreeGroupIds = (nodes: any[], targetId: number): Set<number> => {
+  const ids = new Set<number>([targetId])
+  const collectAll = (node: any) => {
+    if (typeof node?.id === 'number') ids.add(node.id)
+    if (Array.isArray(node?.children)) node.children.forEach(collectAll)
+  }
+  const findAndCollect = (list: any[]): boolean => {
+    for (const item of list) {
+      if (item?.id === targetId) {
+        collectAll(item)
+        return true
+      }
+      if (Array.isArray(item?.children) && findAndCollect(item.children)) {
+        return true
+      }
+    }
+    return false
+  }
+  findAndCollect(nodes)
+  return ids
+}
+
 // 过滤后的主机列表
 const filteredHosts = computed(() => {
   let hosts = allHosts.value
 
-  // 根据选中的分组过滤
+  // 根据选中的分组过滤（默认包含子分组，与主机管理左树语义对齐）
   if (selectedGroupId.value !== null) {
-    hosts = hosts.filter((host) => host.groupId === selectedGroupId.value)
+    const allowedGroupIds = collectSubtreeGroupIds(hostGroups.value, selectedGroupId.value)
+    hosts = hosts.filter((host) => allowedGroupIds.has(Number(host.groupId || 0)))
   }
 
   // 根据搜索关键词过滤

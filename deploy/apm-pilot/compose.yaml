@@ -1,0 +1,50 @@
+# Each pilot identity has separate credentials, storage, and service aliases.
+name: ${APM_STACK:?set APM_STACK}
+services:
+  collector:
+    build: {context: ., target: collector}
+    image: ${APM_COLLECTOR_IMAGE:?set APM_COLLECTOR_IMAGE}
+    restart: unless-stopped
+    mem_limit: 320m
+    environment:
+      APM_SERVICE: ${APM_SERVICE:?set APM_SERVICE}
+      APM_NAMESPACE: ${APM_NAMESPACE:?set APM_NAMESPACE}
+      APM_CLUSTER_UID: ${APM_CLUSTER_UID:?set APM_CLUSTER_UID}
+      APM_TEMPO_PORT: "4317"
+      APM_TEMPO_INGEST: ${APM_STACK}-tempo-ingest
+    volumes:
+      - ${APM_STATE:?set APM_STATE}/ingest:/run/apm:ro
+    ports:
+      - "${APM_BIND_IP:?set APM_BIND_IP}:${APM_GRPC_PORT:-14317}:4317"
+      - "${APM_BIND_IP}:${APM_HTTP_PORT:-14318}:4318"
+    networks:
+      pilot: {}
+      opshub:
+        aliases: ["${APM_STACK}-metrics"]
+    logging: &logging {driver: json-file, options: {max-size: "8m", max-file: "2"}}
+  tempo:
+    build: {context: ., target: tempo}
+    image: ${APM_TEMPO_IMAGE:?set APM_TEMPO_IMAGE}
+    restart: unless-stopped
+    mem_limit: 1536m
+    environment:
+      GOMEMLIMIT: 1024MiB
+      GOMAXPROCS: "2"
+      APM_TEMPO_PORT: "4317"
+      APM_TEMPO_INGEST: ${APM_STACK}-tempo-ingest
+    volumes:
+      - ${APM_STATE:?set APM_STATE}/tempo:/var/tempo
+    networks:
+      pilot:
+        aliases: ["${APM_STACK}-tempo-ingest"]
+      opshub:
+        aliases: ["${APM_STACK}-tempo"]
+    logging: *logging
+networks:
+  pilot:
+    internal: true
+    ipam:
+      config: [{subnet: "${APM_INTERNAL_SUBNET:?reserve an unused pilot subnet}"}]
+  opshub:
+    external: true
+    name: ${APM_OPSHUB_NETWORK:-opshub-main_opshub-network}

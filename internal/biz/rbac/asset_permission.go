@@ -44,6 +44,9 @@ type UintArray []uint
 
 // Value 实现 driver.Valuer 接口，用于数据库存储
 func (ua UintArray) Value() (driver.Value, error) {
+	if ua == nil {
+		return "[]", nil
+	}
 	return json.Marshal(ua)
 }
 
@@ -73,14 +76,15 @@ func (ua *UintArray) Scan(value interface{}) error {
 // SysRoleAssetPermission 角色资产权限模型
 // 用于配置角色对资产分组和主机的访问权限
 type SysRoleAssetPermission struct {
-	ID           uint           `gorm:"primarykey" json:"id"`
-	CreatedAt    time.Time      `json:"createdAt"`
-	UpdatedAt    time.Time      `json:"updatedAt"`
-	DeletedAt    gorm.DeletedAt `gorm:"index" json:"-"`
-	RoleID       uint           `gorm:"not null;index:idx_role_asset" json:"roleId"`       // 角色ID
-	AssetGroupID uint           `gorm:"not null;index:idx_role_asset" json:"assetGroupId"` // 资产分组ID
-	HostIDs      UintArray      `gorm:"type:json" json:"hostIds"`                          // 主机ID列表（为空表示整个分组）
-	Permissions  uint           `gorm:"type:int unsigned;default:1;comment:操作权限位掩码：1=查看,2=编辑,4=删除,8=终端,16=文件,32=采集,64=桌面;index" json:"permissions"`
+	ID              uint           `gorm:"primarykey" json:"id"`
+	CreatedAt       time.Time      `json:"createdAt"`
+	UpdatedAt       time.Time      `json:"updatedAt"`
+	DeletedAt       gorm.DeletedAt `gorm:"index" json:"-"`
+	RoleID          uint           `gorm:"not null;index:idx_role_asset" json:"roleId"`       // 角色ID
+	AssetGroupID    uint           `gorm:"not null;index:idx_role_asset" json:"assetGroupId"` // 资产分组ID
+	HostIDs         UintArray      `gorm:"type:json" json:"hostIds"`                          // 主机ID列表（为空表示整个分组）
+	IncludeChildren bool           `gorm:"not null;default:false" json:"includeChildren"`
+	Permissions     uint           `gorm:"type:int unsigned;default:1;comment:操作权限位掩码：1=查看,2=编辑,4=删除,8=终端,16=文件,32=采集,64=桌面;index" json:"permissions"`
 }
 
 // TableName 指定表名
@@ -90,17 +94,18 @@ func (SysRoleAssetPermission) TableName() string {
 
 // AssetPermissionInfo 资产权限信息（用于前端展示）
 type AssetPermissionInfo struct {
-	ID             uint      `json:"id"`
-	RoleID         uint      `json:"roleId"`
-	RoleName       string    `json:"roleName"`
-	RoleCode       string    `json:"roleCode"`
-	AssetGroupID   uint      `json:"assetGroupId"`
-	AssetGroupName string    `json:"assetGroupName"`
-	HostIDs        UintArray `gorm:"column:host_ids;type:json" json:"hostIds"` // 主机ID列表（为空表示整个分组）
-	HostNames      []string  `gorm:"-" json:"hostNames,omitempty"`             // 主机名称列表
-	IsAllHosts     bool      `gorm:"-" json:"isAllHosts"`                      // 是否授权所有主机
-	Permissions    uint      `json:"permissions"`
-	CreatedAt      time.Time `json:"createdAt"`
+	ID              uint      `json:"id"`
+	RoleID          uint      `json:"roleId"`
+	RoleName        string    `json:"roleName"`
+	RoleCode        string    `json:"roleCode"`
+	AssetGroupID    uint      `json:"assetGroupId"`
+	AssetGroupName  string    `json:"assetGroupName"`
+	HostIDs         UintArray `gorm:"column:host_ids;type:json" json:"hostIds"` // 主机ID列表（为空表示整个分组）
+	HostNames       []string  `gorm:"-" json:"hostNames,omitempty"`             // 主机名称列表
+	IsAllHosts      bool      `gorm:"-" json:"isAllHosts"`                      // 是否授权所有主机
+	IncludeChildren bool      `json:"includeChildren"`
+	Permissions     uint      `json:"permissions"`
+	CreatedAt       time.Time `json:"createdAt"`
 }
 
 // AssetPermissionCreateReq 创建资产权限请求
@@ -118,22 +123,32 @@ type AssetPermissionUpdateReq struct {
 
 // AssetPermissionCreateReqWithPermissions 创建资产权限请求（支持操作权限）
 type AssetPermissionCreateReqWithPermissions struct {
-	RoleID       uint   `json:"roleId" binding:"required"`
-	AssetGroupID uint   `json:"assetGroupId" binding:"required"`
-	HostIDs      []uint `json:"hostIds"` // 空数组表示整个分组，非空表示指定主机
-	Permissions  uint   `json:"permissions"`
+	RoleID          uint   `json:"roleId" binding:"required"`
+	AssetGroupID    uint   `json:"assetGroupId" binding:"required"`
+	HostIDs         []uint `json:"hostIds"` // 空数组表示整个分组，非空表示指定主机
+	Permissions     uint   `json:"permissions"`
+	IncludeChildren *bool  `json:"includeChildren"`
+}
+
+// AssetPermissionPreviewHost contains only the identity needed to review a grant.
+type AssetPermissionPreviewHost struct {
+	ID      uint   `json:"id"`
+	Name    string `json:"name"`
+	IP      string `json:"ip"`
+	GroupID uint   `json:"groupId"`
 }
 
 // AssetPermissionDetailVO 资产权限详情（用于编辑）
 type AssetPermissionDetailVO struct {
-	ID             uint      `json:"id"`
-	RoleID         uint      `json:"roleId"`
-	RoleName       string    `json:"roleName"`
-	AssetGroupID   uint      `json:"assetGroupId"`
-	AssetGroupName string    `json:"assetGroupName"`
-	HostIDs        []uint    `json:"hostIds"` // 指定的主机ID列表（为空表示全部）
-	Permissions    uint      `json:"permissions"`
-	CreatedAt      time.Time `json:"createdAt"`
+	ID              uint      `json:"id"`
+	RoleID          uint      `json:"roleId"`
+	RoleName        string    `json:"roleName"`
+	AssetGroupID    uint      `json:"assetGroupId"`
+	AssetGroupName  string    `json:"assetGroupName"`
+	HostIDs         []uint    `json:"hostIds"` // 指定的主机ID列表（为空表示全部）
+	IncludeChildren bool      `json:"includeChildren"`
+	Permissions     uint      `json:"permissions"`
+	CreatedAt       time.Time `json:"createdAt"`
 }
 
 // HasPermission 检查是否具有指定权限

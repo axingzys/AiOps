@@ -24,6 +24,7 @@ const (
 	hostHistoryRange24H = "24h"
 	hostHistoryRange7D  = "7d"
 	hostHistoryRange15D = "15d"
+	hostHistoryRange30D = "30d"
 )
 
 type HostMonitorStats struct {
@@ -76,31 +77,53 @@ type HostMonitorListResult struct {
 }
 
 type HostMonitorOverview struct {
-	Host       *HostMonitorSummary       `json:"host"`
-	Inventory  *assetbiz.HostInventoryVO `json:"inventory"`
-	AlertRules []model.HostAlertRule     `json:"alertRules"`
+	Host                 *HostMonitorSummary       `json:"host"`
+	Inventory            *assetbiz.HostInventoryVO `json:"inventory"`
+	AlertRules           []model.HostAlertRule     `json:"alertRules"`
+	ActiveAlertIncidents []model.AlertIncident     `json:"activeAlertIncidents"`
 }
 
 type HostMetricHistory struct {
-	HostID      uint               `json:"hostId"`
-	Range       string             `json:"range"`
-	StepSeconds int64              `json:"stepSeconds"`
-	Start       string             `json:"start"`
-	End         string             `json:"end"`
-	Points      []*HostMetricPoint `json:"points"`
+	HostID              uint                                   `json:"hostId"`
+	Range               string                                 `json:"range"`
+	StepSeconds         int64                                  `json:"stepSeconds"`
+	Start               string                                 `json:"start"`
+	End                 string                                 `json:"end"`
+	Points              []*HostMetricPoint                     `json:"points"`
+	DiskPressureDevices []assetbiz.HostDiskPressureDevicePoint `json:"diskPressureDevices,omitempty"`
 }
 
 type HostMetricPoint struct {
-	Timestamp       int64    `json:"timestamp"`
-	Time            string   `json:"time"`
-	CPUUsage        *float64 `json:"cpuUsage"`
-	MemoryUsage     *float64 `json:"memoryUsage"`
-	DiskUsage       *float64 `json:"diskUsage"`
-	Load1           *float64 `json:"load1"`
-	NetworkRecvRate *float64 `json:"networkRecvRate"`
-	NetworkSendRate *float64 `json:"networkSendRate"`
-	DiskReadRate    *float64 `json:"diskReadRate"`
-	DiskWriteRate   *float64 `json:"diskWriteRate"`
+	Timestamp               int64    `json:"timestamp"`
+	Time                    string   `json:"time"`
+	CPUUsage                *float64 `json:"cpuUsage"`
+	MemoryUsage             *float64 `json:"memoryUsage"`
+	DiskUsage               *float64 `json:"diskUsage"`
+	Load1                   *float64 `json:"load1"`
+	NetworkRecvRate         *float64 `json:"networkRecvRate"`
+	NetworkSendRate         *float64 `json:"networkSendRate"`
+	DiskReadRate            *float64 `json:"diskReadRate"`
+	DiskWriteRate           *float64 `json:"diskWriteRate"`
+	CPUIOWaitRatio          *float64 `json:"cpuIOWaitRatio"`
+	DiskBusyRatio           *float64 `json:"diskBusyRatio"`
+	DiskAwaitSeconds        *float64 `json:"diskAwaitSeconds"`
+	DiskReadAwaitSeconds    *float64 `json:"diskReadAwaitSeconds"`
+	DiskWriteAwaitSeconds   *float64 `json:"diskWriteAwaitSeconds"`
+	DiskIOPS                *float64 `json:"diskIOPS"`
+	DiskQueueDepth          *float64 `json:"diskQueueDepth"`
+	DiskInFlight            *float64 `json:"diskInFlight"`
+	InodeUsage              *float64 `json:"inodeUsage"`
+	FilesystemReadonlyCount *float64 `json:"filesystemReadonlyCount"`
+}
+
+type diskPressureHistorySeries struct {
+	BusyRatio         map[int64]float64
+	AwaitSeconds      map[int64]float64
+	ReadAwaitSeconds  map[int64]float64
+	WriteAwaitSeconds map[int64]float64
+	IOPS              map[int64]float64
+	QueueDepth        map[int64]float64
+	InFlight          map[int64]float64
 }
 
 type hostHistoryWindow struct {
@@ -126,6 +149,10 @@ func NewHostMonitorService(db *gorm.DB) *HostMonitorService {
 }
 
 func (s *HostMonitorService) ListHosts(ctx context.Context, keyword, health, osType string, page, pageSize int) (*HostMonitorListResult, error) {
+	return s.ListHostsForScope(ctx, keyword, health, osType, page, pageSize, nil)
+}
+
+func (s *HostMonitorService) ListHostsForScope(ctx context.Context, keyword, health, osType string, page, pageSize int, allowedHostIDs []uint) (*HostMonitorListResult, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -134,8 +161,11 @@ func (s *HostMonitorService) ListHosts(ctx context.Context, keyword, health, osT
 	}
 
 	var hosts []assetbiz.Host
-	if err := applyAgentManagedHostScope(s.db.WithContext(ctx), osType).
-		Order("updated_at DESC").
+	query := applyAgentManagedHostScope(s.db.WithContext(ctx), osType)
+	if allowedHostIDs != nil {
+		query = query.Where("id IN ?", allowedHostIDs)
+	}
+	if err := query.Order("updated_at DESC").
 		Find(&hosts).Error; err != nil {
 		return nil, err
 	}
@@ -211,22 +241,40 @@ func (s *HostMonitorService) GetOverview(ctx context.Context, hostID uint) (*Hos
 
 	var rules []model.HostAlertRule
 	if err := s.db.WithContext(ctx).
-		Where("host_id IS NULL OR host_id = ?", hostID).
 		Order("enabled DESC, updated_at DESC").
 		Find(&rules).Error; err != nil {
 		return nil, err
 	}
+	rules = filterHostAlertRulesForHost(rules, hostID)
 
 	triggered, err := s.countTriggeredRules(ctx, []assetbiz.Host{*host})
 	if err != nil {
 		return nil, err
 	}
+	activeIncidents, err := s.listActiveAlertIncidents(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
 
 	return &HostMonitorOverview{
-		Host:       s.toSummary(host, triggered[host.ID]),
-		Inventory:  inventory,
-		AlertRules: rules,
+		Host:                 s.toSummary(host, triggered[host.ID]),
+		Inventory:            inventory,
+		AlertRules:           rules,
+		ActiveAlertIncidents: activeIncidents,
 	}, nil
+}
+
+func filterHostAlertRulesForHost(rules []model.HostAlertRule, hostID uint) []model.HostAlertRule {
+	filtered := make([]model.HostAlertRule, 0, len(rules))
+	for i := range rules {
+		rule := &rules[i]
+		decodeHostAlertRuleRuntimeFields(rule)
+		hostIDs := effectiveHostAlertRuleHostIDs(rule)
+		if len(hostIDs) == 0 || containsUintID(hostIDs, hostID) {
+			filtered = append(filtered, *rule)
+		}
+	}
+	return filtered
 }
 
 func (s *HostMonitorService) GetProcesses(ctx context.Context, hostID uint) ([]assetbiz.AgentProcessInfo, error) {
@@ -317,20 +365,84 @@ func (s *HostMonitorService) GetHistory(ctx context.Context, hostID uint, rangeK
 	if err != nil {
 		return nil, err
 	}
+	cpuSecondsSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_cpu_seconds_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskReadCountSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_reads_completed_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskWriteCountSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_writes_completed_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskReadTimeSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_read_time_seconds_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskWriteTimeSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_write_time_seconds_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskIOTimeSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_io_time_seconds_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskWeightedIOTimeSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_io_weighted_time_seconds_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskInFlightSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_io_in_flight{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	diskDeviceInfoSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_disk_device_info{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	inodeUsedSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_filesystem_files_used{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	inodeTotalSeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_filesystem_files_total{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
+	readonlySeries, err := s.queryPrometheusRange(ctx, fmt.Sprintf(`opshub_agent_filesystem_readonly{host_id=%q}`, hostLabel), start, end, window.Step)
+	if err != nil {
+		return nil, err
+	}
 	diskReadSeries = filterMonitorDiskIOSeries(diskReadSeries, diskIODeviceSet)
 	diskWriteSeries = filterMonitorDiskIOSeries(diskWriteSeries, diskIODeviceSet)
+	diskReadCountSeries = filterMonitorDiskIOSeries(diskReadCountSeries, diskIODeviceSet)
+	diskWriteCountSeries = filterMonitorDiskIOSeries(diskWriteCountSeries, diskIODeviceSet)
+	diskReadTimeSeries = filterMonitorDiskIOSeries(diskReadTimeSeries, diskIODeviceSet)
+	diskWriteTimeSeries = filterMonitorDiskIOSeries(diskWriteTimeSeries, diskIODeviceSet)
+	diskIOTimeSeries = filterMonitorDiskIOSeries(diskIOTimeSeries, diskIODeviceSet)
+	diskWeightedIOTimeSeries = filterMonitorDiskIOSeries(diskWeightedIOTimeSeries, diskIODeviceSet)
+	diskInFlightSeries = filterMonitorDiskIOSeries(diskInFlightSeries, diskIODeviceSet)
+	diskDeviceInfoSeries = filterMonitorDiskIOSeries(diskDeviceInfoSeries, diskIODeviceSet)
 
 	cpuValues := flattenPrometheusSeries(cpuSeries)
 	memoryValues := flattenPrometheusSeries(memorySeries)
-	diskValues := aggregateDiskUsageSeries(diskUsedSeries, diskTotalSeries, true)
-	if len(diskValues) == 0 {
-		diskValues = aggregateDiskUsageSeries(diskUsedSeries, diskTotalSeries, false)
-	}
+	diskValues := assetbiz.AggregateLocalDiskUsage(diskUsedSeries, diskTotalSeries)
 	loadValues := flattenPrometheusSeries(loadSeries)
 	netRecvRate := counterRateSeries(sumPrometheusSeries(netRecvSeries))
 	netSendRate := counterRateSeries(sumPrometheusSeries(netSendSeries))
 	diskReadRate := counterRateSeries(sumPrometheusSeries(diskReadSeries))
 	diskWriteRate := counterRateSeries(sumPrometheusSeries(diskWriteSeries))
+	cpuIOWaitRatio := buildMonitorCPUIOWaitRatioSeries(cpuSecondsSeries)
+	diskPressure := buildMonitorDiskPressureSeries(diskReadCountSeries, diskWriteCountSeries, diskReadTimeSeries, diskWriteTimeSeries, diskIOTimeSeries, diskWeightedIOTimeSeries, diskInFlightSeries)
+	result.DiskPressureDevices = buildMonitorDiskPressureDeviceSummary(diskReadCountSeries, diskWriteCountSeries, diskReadTimeSeries, diskWriteTimeSeries, diskIOTimeSeries, diskWeightedIOTimeSeries, diskInFlightSeries, diskDeviceInfoSeries)
+	inodeUsage := buildMonitorInodeUsageSeries(inodeUsedSeries, inodeTotalSeries, true)
+	if len(inodeUsage) == 0 {
+		inodeUsage = buildMonitorInodeUsageSeries(inodeUsedSeries, inodeTotalSeries, false)
+	}
+	filesystemReadonlyCount := buildMonitorFilesystemReadonlyCountSeries(readonlySeries, true)
+	if len(filesystemReadonlyCount) == 0 {
+		filesystemReadonlyCount = buildMonitorFilesystemReadonlyCountSeries(readonlySeries, false)
+	}
 
 	for ts := start.Unix(); ts <= end.Unix(); ts += int64(window.Step / time.Second) {
 		point := &HostMetricPoint{
@@ -369,6 +481,46 @@ func (s *HostMonitorService) GetHistory(ctx context.Context, hostID uint, rangeK
 			v := roundMetricValue(value)
 			point.DiskWriteRate = &v
 		}
+		if value, ok := cpuIOWaitRatio[ts]; ok {
+			v := roundMetricValue(value)
+			point.CPUIOWaitRatio = &v
+		}
+		if value, ok := diskPressure.BusyRatio[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskBusyRatio = &v
+		}
+		if value, ok := diskPressure.AwaitSeconds[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskAwaitSeconds = &v
+		}
+		if value, ok := diskPressure.ReadAwaitSeconds[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskReadAwaitSeconds = &v
+		}
+		if value, ok := diskPressure.WriteAwaitSeconds[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskWriteAwaitSeconds = &v
+		}
+		if value, ok := diskPressure.IOPS[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskIOPS = &v
+		}
+		if value, ok := diskPressure.QueueDepth[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskQueueDepth = &v
+		}
+		if value, ok := diskPressure.InFlight[ts]; ok {
+			v := roundMetricValue(value)
+			point.DiskInFlight = &v
+		}
+		if value, ok := inodeUsage[ts]; ok {
+			v := roundMetricValue(value)
+			point.InodeUsage = &v
+		}
+		if value, ok := filesystemReadonlyCount[ts]; ok {
+			v := roundMetricValue(value)
+			point.FilesystemReadonlyCount = &v
+		}
 		result.Points = append(result.Points, point)
 	}
 
@@ -406,6 +558,7 @@ func (s *HostMonitorService) getInventory(ctx context.Context, hostID uint) (*as
 	decodeJSONString(item.InterfacesJSON, &vo.Interfaces)
 	decodeJSONString(item.DisksJSON, &vo.Disks)
 	decodeJSONString(item.TopProcessesJSON, &vo.TopProcesses)
+	assetbiz.ApplyTopIOProcesses(vo)
 	decodeJSONString(item.ListeningPortsJSON, &vo.ListeningPorts)
 	decodeJSONString(item.ConfigSummaryJSON, &vo.ConfigSummary)
 	if item.CollectedAt != nil {
@@ -549,27 +702,41 @@ func (s *HostMonitorService) countTriggeredRules(ctx context.Context, hosts []as
 		return result, nil
 	}
 
-	var rules []model.HostAlertRule
-	if err := s.db.WithContext(ctx).Where("enabled = ?", true).Find(&rules).Error; err != nil {
-		return nil, err
-	}
-	if len(rules) == 0 {
-		return result, nil
+	hostIDs := make([]uint, 0, len(hosts))
+	for _, host := range hosts {
+		hostIDs = append(hostIDs, host.ID)
+		result[host.ID] = 0
 	}
 
-	for _, host := range hosts {
-		count := 0
-		for _, rule := range rules {
-			if rule.HostID != nil && *rule.HostID > 0 && *rule.HostID != host.ID {
-				continue
-			}
-			if evaluateHostAlertRule(&host, &rule) {
-				count++
-			}
-		}
-		result[host.ID] = count
+	type countRow struct {
+		HostID uint
+		Count  int
+	}
+	var rows []countRow
+	if err := applyActiveFiringHostAlertFilter(
+		s.db.WithContext(ctx).Model(&model.AlertIncident{}).
+			Select("host_id, COUNT(*) AS count").
+			Where("host_id IN ? AND status = ?", hostIDs, model.AlertIncidentStatusFiring),
+	).Group("host_id").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.HostID] = row.Count
 	}
 	return result, nil
+}
+
+func (s *HostMonitorService) listActiveAlertIncidents(ctx context.Context, hostID uint) ([]model.AlertIncident, error) {
+	var incidents []model.AlertIncident
+	if err := applyActiveFiringHostAlertFilter(
+		s.db.WithContext(ctx).
+			Where("host_id = ? AND status = ?", hostID, model.AlertIncidentStatusFiring),
+	).Order("last_state_change_at DESC, id DESC").
+		Find(&incidents).Error; err != nil {
+		return nil, err
+	}
+	return incidents, nil
 }
 
 func resolveHostHistoryWindow(rangeKey string) hostHistoryWindow {
@@ -592,6 +759,12 @@ func resolveHostHistoryWindow(rangeKey string) hostHistoryWindow {
 			Duration: 15 * 24 * time.Hour,
 			Step:     2 * time.Hour,
 		}
+	case hostHistoryRange30D:
+		return hostHistoryWindow{
+			Key:      hostHistoryRange30D,
+			Duration: 30 * 24 * time.Hour,
+			Step:     4 * time.Hour,
+		}
 	default:
 		return hostHistoryWindow{
 			Key:      hostHistoryRange1H,
@@ -611,10 +784,7 @@ type prometheusQueryRangeResponse struct {
 	} `json:"data"`
 }
 
-type prometheusMatrixSeries struct {
-	Metric map[string]string `json:"metric"`
-	Values [][]interface{}   `json:"values"`
-}
+type prometheusMatrixSeries = assetbiz.PrometheusMatrixSeries
 
 type prometheusSample struct {
 	Timestamp int64
@@ -729,36 +899,289 @@ func counterRateSeries(values map[int64]float64) map[int64]float64 {
 	return rates
 }
 
-func aggregateDiskUsageSeries(usedSeries, totalSeries []prometheusMatrixSeries, filtered bool) map[int64]float64 {
-	usedValues := make(map[int64]float64)
-	totalValues := make(map[int64]float64)
+func buildMonitorDiskPressureSeries(readCountSeries, writeCountSeries, readTimeSeries, writeTimeSeries, ioTimeSeries, weightedIOTimeSeries, inFlightSeries []prometheusMatrixSeries) diskPressureHistorySeries {
+	readOps := monitorCounterRateSeriesByLabel(readCountSeries, "device")
+	writeOps := monitorCounterRateSeriesByLabel(writeCountSeries, "device")
+	readTime := monitorCounterRateSeriesByLabel(readTimeSeries, "device")
+	writeTime := monitorCounterRateSeriesByLabel(writeTimeSeries, "device")
+	ioTime := monitorCounterRateSeriesByLabel(ioTimeSeries, "device")
+	weightedIOTime := monitorCounterRateSeriesByLabel(weightedIOTimeSeries, "device")
+	inFlight := monitorGaugeSeriesByLabel(inFlightSeries, "device")
 
-	for _, item := range usedSeries {
-		if filtered && shouldIgnoreTrendDiskMetric(item.Metric) {
-			continue
-		}
-		for _, sample := range parsePrometheusSamples(item.Values) {
-			usedValues[sample.Timestamp] += sample.Value
+	result := diskPressureHistorySeries{
+		BusyRatio:         make(map[int64]float64),
+		AwaitSeconds:      make(map[int64]float64),
+		ReadAwaitSeconds:  make(map[int64]float64),
+		WriteAwaitSeconds: make(map[int64]float64),
+		IOPS:              make(map[int64]float64),
+		QueueDepth:        make(map[int64]float64),
+		InFlight:          make(map[int64]float64),
+	}
+	for _, device := range monitorUnionSeriesLabels(readOps, writeOps, readTime, writeTime, ioTime, weightedIOTime, inFlight) {
+		for _, ts := range monitorUnionSeriesTimestamps(readOps[device], writeOps[device], readTime[device], writeTime[device], ioTime[device], weightedIOTime[device], inFlight[device]) {
+			readRate := readOps[device][ts]
+			writeRate := writeOps[device][ts]
+			readTimeRate := readTime[device][ts]
+			writeTimeRate := writeTime[device][ts]
+			opRate := readRate + writeRate
+			if opRate > 0 {
+				monitorSetSeriesMax(result.AwaitSeconds, ts, (readTimeRate+writeTimeRate)/opRate)
+			}
+			if readRate > 0 {
+				monitorSetSeriesMax(result.ReadAwaitSeconds, ts, readTimeRate/readRate)
+			}
+			if writeRate > 0 {
+				monitorSetSeriesMax(result.WriteAwaitSeconds, ts, writeTimeRate/writeRate)
+			}
+			if opRate > 0 {
+				result.IOPS[ts] += opRate
+			}
+			if value, ok := ioTime[device][ts]; ok {
+				monitorSetSeriesMax(result.BusyRatio, ts, value*100)
+			}
+			if value, ok := weightedIOTime[device][ts]; ok {
+				monitorSetSeriesMax(result.QueueDepth, ts, value)
+			}
+			if value, ok := inFlight[device][ts]; ok {
+				monitorSetSeriesMax(result.InFlight, ts, value)
+			}
 		}
 	}
+	return result
+}
 
-	for _, item := range totalSeries {
-		if filtered && shouldIgnoreTrendDiskMetric(item.Metric) {
+func buildMonitorDiskPressureDeviceSummary(readCountSeries, writeCountSeries, readTimeSeries, writeTimeSeries, ioTimeSeries, weightedIOTimeSeries, inFlightSeries, deviceInfoSeries []prometheusMatrixSeries) []assetbiz.HostDiskPressureDevicePoint {
+	readOps := monitorCounterRateSeriesByLabel(readCountSeries, "device")
+	writeOps := monitorCounterRateSeriesByLabel(writeCountSeries, "device")
+	readTime := monitorCounterRateSeriesByLabel(readTimeSeries, "device")
+	writeTime := monitorCounterRateSeriesByLabel(writeTimeSeries, "device")
+	ioTime := monitorCounterRateSeriesByLabel(ioTimeSeries, "device")
+	weightedIOTime := monitorCounterRateSeriesByLabel(weightedIOTimeSeries, "device")
+	inFlight := monitorGaugeSeriesByLabel(inFlightSeries, "device")
+	deviceTypes := monitorDiskDeviceTypesByDevice(deviceInfoSeries)
+
+	devices := monitorUnionSeriesLabels(readOps, writeOps, readTime, writeTime, ioTime, weightedIOTime, inFlight)
+	result := make([]assetbiz.HostDiskPressureDevicePoint, 0, len(devices))
+	for _, device := range devices {
+		item := assetbiz.HostDiskPressureDevicePoint{
+			Device: device,
+			Type:   deviceTypes[device],
+		}
+		for _, ts := range monitorUnionSeriesTimestamps(readOps[device], writeOps[device], readTime[device], writeTime[device], ioTime[device], weightedIOTime[device], inFlight[device]) {
+			readRate := readOps[device][ts]
+			writeRate := writeOps[device][ts]
+			readTimeRate := readTime[device][ts]
+			writeTimeRate := writeTime[device][ts]
+			opRate := readRate + writeRate
+			if opRate > 0 {
+				monitorSetFloatPointerMax(&item.AwaitSecondsMax, (readTimeRate+writeTimeRate)/opRate)
+				monitorSetFloatPointerMax(&item.IOPSMax, opRate)
+			}
+			if readRate > 0 {
+				monitorSetFloatPointerMax(&item.ReadAwaitSecondsMax, readTimeRate/readRate)
+			}
+			if writeRate > 0 {
+				monitorSetFloatPointerMax(&item.WriteAwaitSecondsMax, writeTimeRate/writeRate)
+			}
+			if value, ok := ioTime[device][ts]; ok {
+				monitorSetFloatPointerMax(&item.BusyRatioMax, value*100)
+			}
+			if value, ok := weightedIOTime[device][ts]; ok {
+				monitorSetFloatPointerMax(&item.QueueDepthMax, value)
+			}
+			if value, ok := inFlight[device][ts]; ok {
+				monitorSetFloatPointerMax(&item.InFlightMax, value)
+			}
+		}
+		if item.BusyRatioMax == nil && item.AwaitSecondsMax == nil && item.IOPSMax == nil && item.QueueDepthMax == nil && item.InFlightMax == nil {
 			continue
 		}
-		for _, sample := range parsePrometheusSamples(item.Values) {
-			totalValues[sample.Timestamp] += sample.Value
-		}
+		result = append(result, item)
 	}
 
-	values := make(map[int64]float64, len(totalValues))
-	for ts, total := range totalValues {
+	sort.Slice(result, func(i, j int) bool {
+		leftBusy := monitorPointerFloatValue(result[i].BusyRatioMax)
+		rightBusy := monitorPointerFloatValue(result[j].BusyRatioMax)
+		if leftBusy != rightBusy {
+			return leftBusy > rightBusy
+		}
+		leftAwait := monitorPointerFloatValue(result[i].AwaitSecondsMax)
+		rightAwait := monitorPointerFloatValue(result[j].AwaitSecondsMax)
+		if leftAwait != rightAwait {
+			return leftAwait > rightAwait
+		}
+		return result[i].Device < result[j].Device
+	})
+	return result
+}
+
+func monitorDiskDeviceTypesByDevice(series []prometheusMatrixSeries) map[string]string {
+	values := make(map[string]string)
+	for _, item := range series {
+		device := strings.TrimSpace(item.Metric["device"])
+		deviceType := strings.TrimSpace(item.Metric["type"])
+		if device == "" || deviceType == "" {
+			continue
+		}
+		values[device] = deviceType
+	}
+	return values
+}
+
+func buildMonitorCPUIOWaitRatioSeries(series []prometheusMatrixSeries) map[int64]float64 {
+	modeRates := monitorCounterRateSeriesByLabel(series, "mode")
+	values := make(map[int64]float64)
+	timestamps := make(map[int64]struct{})
+	for _, samples := range modeRates {
+		for ts := range samples {
+			timestamps[ts] = struct{}{}
+		}
+	}
+	for ts := range timestamps {
+		var total float64
+		for _, samples := range modeRates {
+			total += samples[ts]
+		}
 		if total <= 0 {
 			continue
 		}
-		values[ts] = usedValues[ts] / total * 100
+		values[ts] = modeRates["iowait"][ts] / total * 100
 	}
 	return values
+}
+
+func buildMonitorInodeUsageSeries(usedSeries, totalSeries []prometheusMatrixSeries, filtered bool) map[int64]float64 {
+	usedByMount := monitorGaugeSeriesByLabelFiltered(usedSeries, "mount_point", filtered)
+	totalByMount := monitorGaugeSeriesByLabelFiltered(totalSeries, "mount_point", filtered)
+	values := make(map[int64]float64)
+	for mountPoint, totalSamples := range totalByMount {
+		for ts, total := range totalSamples {
+			if total <= 0 {
+				continue
+			}
+			monitorSetSeriesMax(values, ts, usedByMount[mountPoint][ts]/total*100)
+		}
+	}
+	return values
+}
+
+func buildMonitorFilesystemReadonlyCountSeries(series []prometheusMatrixSeries, filtered bool) map[int64]float64 {
+	values := make(map[int64]float64)
+	for _, item := range series {
+		if filtered && shouldIgnoreTrendDiskMetric(item.Metric) {
+			continue
+		}
+		for _, sample := range parsePrometheusSamples(item.Values) {
+			if sample.Value > 0 {
+				values[sample.Timestamp] += 1
+			}
+		}
+	}
+	return values
+}
+
+func monitorCounterRateSeriesByLabel(series []prometheusMatrixSeries, label string) map[string]map[int64]float64 {
+	values := make(map[string]map[int64]float64)
+	for _, item := range series {
+		key := strings.TrimSpace(item.Metric[label])
+		if key == "" {
+			key = "unknown"
+		}
+		rates := counterRateSeries(monitorSeriesSamplesMap(item))
+		if len(rates) == 0 {
+			continue
+		}
+		if values[key] == nil {
+			values[key] = make(map[int64]float64)
+		}
+		for ts, value := range rates {
+			values[key][ts] += value
+		}
+	}
+	return values
+}
+
+func monitorGaugeSeriesByLabel(series []prometheusMatrixSeries, label string) map[string]map[int64]float64 {
+	return monitorGaugeSeriesByLabelFiltered(series, label, false)
+}
+
+func monitorGaugeSeriesByLabelFiltered(series []prometheusMatrixSeries, label string, filtered bool) map[string]map[int64]float64 {
+	values := make(map[string]map[int64]float64)
+	for _, item := range series {
+		if filtered && shouldIgnoreTrendDiskMetric(item.Metric) {
+			continue
+		}
+		key := strings.TrimSpace(item.Metric[label])
+		if key == "" {
+			key = "unknown"
+		}
+		if values[key] == nil {
+			values[key] = make(map[int64]float64)
+		}
+		for _, sample := range parsePrometheusSamples(item.Values) {
+			values[key][sample.Timestamp] = sample.Value
+		}
+	}
+	return values
+}
+
+func monitorSeriesSamplesMap(item prometheusMatrixSeries) map[int64]float64 {
+	values := make(map[int64]float64)
+	for _, sample := range parsePrometheusSamples(item.Values) {
+		values[sample.Timestamp] = sample.Value
+	}
+	return values
+}
+
+func monitorUnionSeriesLabels(items ...map[string]map[int64]float64) []string {
+	seen := make(map[string]struct{})
+	for _, item := range items {
+		for key := range item {
+			seen[key] = struct{}{}
+		}
+	}
+	keys := make([]string, 0, len(seen))
+	for key := range seen {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func monitorUnionSeriesTimestamps(items ...map[int64]float64) []int64 {
+	seen := make(map[int64]struct{})
+	for _, item := range items {
+		for ts := range item {
+			seen[ts] = struct{}{}
+		}
+	}
+	timestamps := make([]int64, 0, len(seen))
+	for ts := range seen {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+	return timestamps
+}
+
+func monitorSetSeriesMax(values map[int64]float64, timestamp int64, value float64) {
+	if existing, ok := values[timestamp]; !ok || value > existing {
+		values[timestamp] = value
+	}
+}
+
+func monitorSetFloatPointerMax(target **float64, value float64) {
+	value = roundMetricValue(value)
+	if *target == nil || value > **target {
+		v := value
+		*target = &v
+	}
+}
+
+func monitorPointerFloatValue(value *float64) float64 {
+	if value == nil {
+		return -math.MaxFloat64
+	}
+	return *value
 }
 
 func shouldIgnoreTrendDiskMetric(metric map[string]string) bool {
@@ -865,34 +1288,5 @@ func evaluateHostHealth(host *assetbiz.Host) (string, string) {
 		return "warning", "告警"
 	default:
 		return "healthy", "健康"
-	}
-}
-
-func evaluateHostAlertRule(host *assetbiz.Host, rule *model.HostAlertRule) bool {
-	if host == nil || rule == nil || !rule.Enabled {
-		return false
-	}
-	if strings.TrimSpace(host.AgentID) == "" && rule.Metric != "agent_offline" {
-		return false
-	}
-
-	switch rule.Metric {
-	case "cpu_usage":
-		return host.CPUUsage >= rule.Threshold
-	case "memory_usage":
-		return host.MemoryUsage >= rule.Threshold
-	case "disk_usage":
-		return host.DiskUsage >= rule.Threshold
-	case "agent_offline":
-		timeout := time.Duration(rule.Threshold) * time.Second
-		if timeout <= 0 {
-			timeout = 3 * time.Minute
-		}
-		if host.AgentLastHeartbeatAt == nil {
-			return true
-		}
-		return time.Since(*host.AgentLastHeartbeatAt) > timeout
-	default:
-		return false
 	}
 }

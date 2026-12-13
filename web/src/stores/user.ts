@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { login, register, getProfile } from '@/api/auth'
 import type { LoginParams, RegisterParams } from '@/api/auth'
+import { useInvestigationWorkspace } from './investigationWorkspace'
+import { usePermissionStore } from './permission'
 
 interface UserState {
   token: string
@@ -25,9 +27,8 @@ export const useUserStore = defineStore('user', {
       const res = await login(params)
       // 仅在获取到有效token时才更新store（MFA验证时token为空）
       if (res.token) {
-        this.token = res.token
+        this.setToken(res.token)
         this.userInfo = res.user
-        localStorage.setItem('token', res.token)
       }
       return res
     },
@@ -49,10 +50,15 @@ export const useUserStore = defineStore('user', {
 
     // 退出登录
     logout() {
+      useInvestigationWorkspace().clear()
+      usePermissionStore().reset()
       this.token = ''
       this.userInfo = null
       localStorage.removeItem('token')
       localStorage.removeItem('mfa_setup_required')
+      sessionStorage.removeItem('mfaToken')
+      sessionStorage.removeItem('mfaSetupToken')
+      void fetch('/api/v1/public/logout', { method: 'POST', keepalive: true }).catch(() => {})
     },
 
     // 更新头像
@@ -69,6 +75,7 @@ export const useUserStore = defineStore('user', {
 
     // 设置Token
     setToken(token: string) {
+      if (this.token !== token) usePermissionStore().reset()
       this.token = token
       localStorage.setItem('token', token)
     },

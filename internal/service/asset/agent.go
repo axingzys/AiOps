@@ -1,6 +1,8 @@
 package asset
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -9,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	assetbiz "github.com/ydcloud-dy/opshub/internal/biz/asset"
@@ -22,24 +26,54 @@ type AgentService struct {
 	useCase                *assetbiz.AgentUseCase
 	assetPermissionUseCase *rbacbiz.AssetPermissionUseCase
 	cfg                    *conf.Config
+	deployRunner           agentLifecycleRunner
+	reinstallRunner        agentLifecycleRunner
+	upgradeWorkerMu        sync.Mutex
+	upgradeWorkerCancel    context.CancelFunc
+	upgradeWorkerDone      chan struct{}
 }
+
+type agentLifecycleRunner func(ctx context.Context, hostIDs []uint, operatorID uint, baseURL string) ([]*assetbiz.AgentJobVO, error)
 
 func NewAgentService(useCase *assetbiz.AgentUseCase, assetPermissionUseCase *rbacbiz.AssetPermissionUseCase, cfg *conf.Config) *AgentService {
 	return &AgentService{
 		useCase:                useCase,
 		assetPermissionUseCase: assetPermissionUseCase,
 		cfg:                    cfg,
+		deployRunner:           useCase.Deploy,
+		reinstallRunner:        useCase.Reinstall,
 	}
+}
+
+func (s *AgentService) SetWatchConfigProvider(provider assetbiz.AgentWatchConfigProvider) {
+	if s == nil || s.useCase == nil {
+		return
+	}
+	s.useCase.SetWatchConfigProvider(provider)
+}
+
+func (s *AgentService) SetSiteAgentReportMetricRecorder(recorder assetbiz.SiteAgentReportMetricRecorder) {
+	s.useCase.SetSiteAgentReportMetricRecorder(recorder)
+}
+
+func (s *AgentService) AuthenticateRuntime(ctx context.Context, accessToken string) (uint, error) {
+	return s.useCase.AuthenticateRuntime(ctx, accessToken)
 }
 
 func (s *AgentService) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
-	keyword := strings.TrimSpace(c.Query("keyword"))
-	status := strings.TrimSpace(c.Query("status"))
-
-	accessibleHostIDs := s.getAccessibleHostIDs(c)
-	data, total, err := s.useCase.List(c.Request.Context(), page, pageSize, keyword, status, accessibleHostIDs)
+	needsAttention, _ := strconv.ParseBool(c.Query("needsAttention"))
+	data, total, err := s.useCase.List(c.Request.Context(), assetbiz.AgentListQuery{
+		Page:              page,
+		PageSize:          pageSize,
+		Keyword:           strings.TrimSpace(c.Query("keyword")),
+		Status:            strings.TrimSpace(c.Query("status")),
+		VersionStatus:     strings.TrimSpace(c.Query("versionStatus")),
+		HeartbeatStatus:   strings.TrimSpace(c.Query("heartbeatStatus")),
+		NeedsAttention:    needsAttention,
+		AccessibleHostIDs: s.getAccessibleHostIDs(c),
+	})
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "查询 Agent 列表失败: "+err.Error())
 		return
@@ -53,6 +87,107 @@ func (s *AgentService) List(c *gin.Context) {
 	})
 }
 
+func (s *AgentService) Governance(c *gin.Context) {
+	data, err := s.useCase.GetGovernanceSummary(c.Request.Context(), s.getAccessibleHostIDs(c))
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "查询 Agent 治理概览失败: "+err.Error())
+		return
+	}
+	response.Success(c, data)
+}
+
+func (s *AgentService) SafeUpgrade(c *gin.Context) {
+	var req assetbiz.AgentSafeUpgradeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+
+	editableHostIDs := s.getAccessibleHostIDsWithPermission(c, rbacbiz.PermissionEdit)
+	requestedHostIDs := req.HostIDs
+	if len(requestedHostIDs) > 0 {
+		requestedHostIDs = filterAgentHostIDs(requestedHostIDs, editableHostIDs)
+		if len(requestedHostIDs) == 0 {
+			response.ErrorCode(c, http.StatusForbidden, "没有可升级的主机")
+			return
+		}
+	}
+
+	req.HostIDs = requestedHostIDs
+	batch, err := s.useCase.SubmitSafeUpgrade(
+		c.Request.Context(),
+		&req,
+		editableHostIDs,
+		rbacService.GetUserID(c),
+		s.resolveBaseURL(c),
+	)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, assetbiz.ErrAgentUpgradeRequestConflict) {
+			status = http.StatusConflict
+		}
+		response.ErrorCode(c, status, "提交升级任务失败: "+err.Error())
+		return
+	}
+	response.SuccessWithMessage(c, "升级任务已保存，后台预检并执行", batch)
+}
+
+func (s *AgentService) ListSafeUpgrades(c *gin.Context) {
+	data, err := s.useCase.ListSafeUpgrades(c.Request.Context(), rbacService.GetUserID(c), s.getAccessibleHostIDs(c))
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "查询升级任务失败: "+err.Error())
+		return
+	}
+	response.Success(c, data)
+}
+
+func (s *AgentService) GetSafeUpgrade(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的升级任务ID")
+		return
+	}
+	data, err := s.useCase.GetSafeUpgrade(c.Request.Context(), uint(id), rbacService.GetUserID(c), s.getAccessibleHostIDs(c))
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "升级任务不存在或无访问权限")
+		return
+	}
+	response.Success(c, data)
+}
+
+func (s *AgentService) StartUpgradeWorker(ctx context.Context) {
+	s.upgradeWorkerMu.Lock()
+	defer s.upgradeWorkerMu.Unlock()
+	if s.upgradeWorkerCancel != nil {
+		return
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.upgradeWorkerCancel, s.upgradeWorkerDone = cancel, done
+	go func() { defer close(done); s.useCase.RunSafeUpgradeWorkers(workerCtx) }()
+}
+
+func (s *AgentService) StopUpgradeWorker(ctx context.Context) error {
+	s.upgradeWorkerMu.Lock()
+	cancel, done := s.upgradeWorkerCancel, s.upgradeWorkerDone
+	s.upgradeWorkerMu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		s.upgradeWorkerMu.Lock()
+		if s.upgradeWorkerDone == done {
+			s.upgradeWorkerCancel, s.upgradeWorkerDone = nil, nil
+		}
+		s.upgradeWorkerMu.Unlock()
+		return nil
+	}
+}
+
 func (s *AgentService) Deploy(c *gin.Context) {
 	var req assetbiz.AgentDeployRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -60,20 +195,17 @@ func (s *AgentService) Deploy(c *gin.Context) {
 		return
 	}
 
-	filteredHostIDs := s.filterHostIDs(c, req.HostIDs)
+	filteredHostIDs := s.filterHostIDsWithPermission(c, req.HostIDs, rbacbiz.PermissionEdit)
 	if len(filteredHostIDs) == 0 {
 		response.ErrorCode(c, http.StatusForbidden, "没有可部署的主机")
 		return
 	}
 
 	operatorID := rbacService.GetUserID(c)
-	data, err := s.useCase.Deploy(c.Request.Context(), filteredHostIDs, operatorID, s.resolveBaseURL(c))
-	if err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "部署 Agent 失败: "+err.Error())
-		return
-	}
+	data := buildSubmittedAgentJobVOs(filteredHostIDs, assetbiz.AgentJobTypeDeploy)
+	s.runAgentLifecycleAsync(s.deployRunner, filteredHostIDs, operatorID, s.resolveBaseURL(c))
 
-	response.SuccessWithMessage(c, "部署任务已执行", data)
+	response.SuccessWithMessage(c, "部署任务已提交", data)
 }
 
 func (s *AgentService) Reinstall(c *gin.Context) {
@@ -83,20 +215,44 @@ func (s *AgentService) Reinstall(c *gin.Context) {
 		return
 	}
 
-	filteredHostIDs := s.filterHostIDs(c, req.HostIDs)
+	filteredHostIDs := s.filterHostIDsWithPermission(c, req.HostIDs, rbacbiz.PermissionEdit)
 	if len(filteredHostIDs) == 0 {
 		response.ErrorCode(c, http.StatusForbidden, "没有可重新部署的主机")
 		return
 	}
 
 	operatorID := rbacService.GetUserID(c)
-	data, err := s.useCase.Reinstall(c.Request.Context(), filteredHostIDs, operatorID, s.resolveBaseURL(c))
-	if err != nil {
-		response.ErrorCode(c, http.StatusInternalServerError, "重新部署 Agent 失败: "+err.Error())
+	data := buildSubmittedAgentJobVOs(filteredHostIDs, assetbiz.AgentJobTypeReinstall)
+	s.runAgentLifecycleAsync(s.reinstallRunner, filteredHostIDs, operatorID, s.resolveBaseURL(c))
+
+	response.SuccessWithMessage(c, "重新部署任务已提交", data)
+}
+
+func (s *AgentService) runAgentLifecycleAsync(runner agentLifecycleRunner, hostIDs []uint, operatorID uint, baseURL string) {
+	if runner == nil {
 		return
 	}
+	ids := append([]uint(nil), hostIDs...)
+	go func() {
+		_, _ = runner(context.Background(), ids, operatorID, baseURL)
+	}()
+}
 
-	response.SuccessWithMessage(c, "重新部署任务已执行", data)
+func buildSubmittedAgentJobVOs(hostIDs []uint, jobType string) []*assetbiz.AgentJobVO {
+	now := time.Now().Format("2006-01-02 15:04:05")
+	items := make([]*assetbiz.AgentJobVO, 0, len(hostIDs))
+	for _, hostID := range hostIDs {
+		items = append(items, &assetbiz.AgentJobVO{
+			HostID:     hostID,
+			JobType:    jobType,
+			Status:     assetbiz.AgentJobStatusPending,
+			Progress:   0,
+			Stage:      "submitted",
+			Message:    "任务已提交，后台执行中",
+			UpdateTime: now,
+		})
+	}
+	return items
 }
 
 func (s *AgentService) Uninstall(c *gin.Context) {
@@ -106,7 +262,7 @@ func (s *AgentService) Uninstall(c *gin.Context) {
 		return
 	}
 
-	filteredHostIDs := s.filterHostIDs(c, req.HostIDs)
+	filteredHostIDs := s.filterHostIDsWithPermission(c, req.HostIDs, rbacbiz.PermissionEdit)
 	if len(filteredHostIDs) == 0 {
 		response.ErrorCode(c, http.StatusForbidden, "没有可卸载的主机")
 		return
@@ -153,6 +309,38 @@ func (s *AgentService) GetInventory(c *gin.Context) {
 	data, err := s.useCase.GetInventory(c.Request.Context(), uint(id64))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取库存信息失败: "+err.Error())
+		return
+	}
+
+	response.Success(c, data)
+}
+
+func (s *AgentService) GetMonitoringCapability(c *gin.Context) {
+	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的主机ID")
+		return
+	}
+
+	data, err := s.useCase.GetMonitoringCapability(c.Request.Context(), uint(id64))
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "获取监控能力自检失败: "+err.Error())
+		return
+	}
+
+	response.Success(c, data)
+}
+
+func (s *AgentService) GetMonitoringRecommendations(c *gin.Context) {
+	id64, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.ErrorCode(c, http.StatusBadRequest, "无效的主机ID")
+		return
+	}
+
+	data, err := s.useCase.GetMonitoringRecommendations(c.Request.Context(), uint(id64))
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "获取监控启用建议失败: "+err.Error())
 		return
 	}
 
@@ -256,12 +444,13 @@ func (s *AgentService) Report(c *gin.Context) {
 		return
 	}
 
-	if err := s.useCase.Report(c.Request.Context(), accessToken, &req); err != nil {
+	data, err := s.useCase.Report(c.Request.Context(), accessToken, &req)
+	if err != nil {
 		response.ErrorCode(c, http.StatusUnauthorized, err.Error())
 		return
 	}
 
-	response.SuccessWithMessage(c, "Agent 上报成功", nil)
+	response.SuccessWithMessage(c, "Agent 上报成功", data)
 }
 
 func (s *AgentService) EchoIP(c *gin.Context) {
@@ -516,8 +705,23 @@ func (s *AgentService) getAccessibleHostIDs(c *gin.Context) []uint {
 	return hostIDs
 }
 
-func (s *AgentService) filterHostIDs(c *gin.Context, hostIDs []uint) []uint {
-	accessibleHostIDs := s.getAccessibleHostIDs(c)
+func (s *AgentService) filterHostIDsWithPermission(c *gin.Context, hostIDs []uint, permission uint) []uint {
+	return filterAgentHostIDs(hostIDs, s.getAccessibleHostIDsWithPermission(c, permission))
+}
+
+func (s *AgentService) getAccessibleHostIDsWithPermission(c *gin.Context, permission uint) []uint {
+	userID := rbacService.GetUserID(c)
+	if userID == 0 || s.assetPermissionUseCase == nil {
+		return []uint{}
+	}
+	hostIDs, err := s.assetPermissionUseCase.GetUserAccessibleHostIDsWithPermission(c.Request.Context(), userID, permission)
+	if err != nil || hostIDs == nil {
+		return []uint{}
+	}
+	return hostIDs
+}
+
+func filterAgentHostIDs(hostIDs, accessibleHostIDs []uint) []uint {
 	if accessibleHostIDs == nil {
 		return hostIDs
 	}

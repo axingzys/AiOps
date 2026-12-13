@@ -90,6 +90,7 @@ interface Props {
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
+  yaml: [row: RoleInfo]
   'count-update': [count: number]
 }>()
 const loading = ref(false)
@@ -168,6 +169,11 @@ rules:
 
 // 编辑 YAML
 const handleEdit = async (row: RoleInfo) => {
+  if (props.clusterId) {
+    emit('yaml', row)
+    return
+  }
+
   selectedRole.value = row
   isCreateMode.value = false
 

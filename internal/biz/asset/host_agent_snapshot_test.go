@@ -8,15 +8,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ydcloud-dy/opshub/pkg/collector"
 )
 
 type fakeSnapshotAgentRepo struct {
-	item *AssetAgent
-	err  error
+	item        *AssetAgent
+	err         error
+	updateCount int
 }
 
 func (r *fakeSnapshotAgentRepo) Create(ctx context.Context, agent *AssetAgent) error {
@@ -24,6 +27,8 @@ func (r *fakeSnapshotAgentRepo) Create(ctx context.Context, agent *AssetAgent) e
 }
 
 func (r *fakeSnapshotAgentRepo) Update(ctx context.Context, agent *AssetAgent) error {
+	r.updateCount++
+	r.item = agent
 	return nil
 }
 
@@ -41,8 +46,16 @@ func (r *fakeSnapshotAgentRepo) GetByAgentID(ctx context.Context, agentID string
 	return nil, errors.New("not implemented")
 }
 
-func (r *fakeSnapshotAgentRepo) List(ctx context.Context, page, pageSize int, keyword string, accessibleHostIDs []uint, status string) ([]*AssetAgent, int64, error) {
+func (r *fakeSnapshotAgentRepo) List(ctx context.Context, query AgentListQuery) ([]*AssetAgent, int64, error) {
 	return nil, 0, nil
+}
+
+func (r *fakeSnapshotAgentRepo) ListGovernance(ctx context.Context, accessibleHostIDs []uint) ([]*AgentGovernanceRecord, error) {
+	return nil, nil
+}
+
+func (r *fakeSnapshotAgentRepo) ListUnconfirmedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]*AssetAgent, error) {
+	return nil, nil
 }
 
 func (r *fakeSnapshotAgentRepo) DeleteByHostID(ctx context.Context, hostID uint) error {
@@ -106,6 +119,90 @@ func TestCollectAgentSnapshotUsesLiveAgentEndpoint(t *testing.T) {
 	if info.Hostname != "agent-host" || len(info.Disk) != 1 {
 		t.Fatalf("unexpected system info: %#v", info)
 	}
+	expectedEndpoint := "http://" + net.JoinHostPort(host, portText(t, port))
+	if uc.agentRepo.(*fakeSnapshotAgentRepo).item.LastEndpoint != expectedEndpoint {
+		t.Fatalf("last endpoint = %q, want %q", uc.agentRepo.(*fakeSnapshotAgentRepo).item.LastEndpoint, expectedEndpoint)
+	}
+}
+
+func TestCollectAgentSnapshotFallsBackToReachableAddress(t *testing.T) {
+	const token = "agent-access-token"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(AgentReportRequest{
+			Hostname: "fallback-host",
+			CPU:      collector.CPUInfo{Threads: 2, Usage: 12},
+			Memory:   collector.MemoryInfo{Total: 8, Used: 4, Usage: 50},
+		})
+	}))
+	defer server.Close()
+
+	host, port := splitTestServerHostPort(t, server.URL)
+	secretKey := []byte("jwt-secret")
+	encryptedToken, err := encryptAgentSecret(secretKey, token)
+	if err != nil {
+		t.Fatalf("encryptAgentSecret() error = %v", err)
+	}
+
+	repo := &fakeSnapshotAgentRepo{item: &AssetAgent{ListenPort: port, AccessToken: encryptedToken}}
+	uc := &HostUseCase{
+		agentRepo:      repo,
+		agentSecretKey: secretKey,
+	}
+	info, err := uc.collectAgentSnapshot(context.Background(), &Host{
+		PrimaryPrivateIP: "127.0.0.2",
+		IP:               host,
+	})
+	if err != nil {
+		t.Fatalf("collectAgentSnapshot() error = %v", err)
+	}
+	if info.Hostname != "fallback-host" {
+		t.Fatalf("hostname = %q, want fallback-host", info.Hostname)
+	}
+	expectedEndpoint := "http://" + net.JoinHostPort(host, portText(t, port))
+	if repo.item.LastEndpoint != expectedEndpoint {
+		t.Fatalf("last endpoint = %q, want %q", repo.item.LastEndpoint, expectedEndpoint)
+	}
+	if repo.updateCount != 1 {
+		t.Fatalf("updateCount = %d, want 1", repo.updateCount)
+	}
+}
+
+func TestCollectAgentSnapshotPrefersLastEndpoint(t *testing.T) {
+	const token = "agent-access-token"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(AgentReportRequest{
+			Hostname: "remembered-host",
+			CPU:      collector.CPUInfo{Threads: 2, Usage: 12},
+			Memory:   collector.MemoryInfo{Total: 8, Used: 4, Usage: 50},
+		})
+	}))
+	defer server.Close()
+
+	host, port := splitTestServerHostPort(t, server.URL)
+	endpoint := "http://" + net.JoinHostPort(host, portText(t, port))
+	secretKey := []byte("jwt-secret")
+	encryptedToken, err := encryptAgentSecret(secretKey, token)
+	if err != nil {
+		t.Fatalf("encryptAgentSecret() error = %v", err)
+	}
+
+	repo := &fakeSnapshotAgentRepo{item: &AssetAgent{ListenPort: port, LastEndpoint: endpoint, AccessToken: encryptedToken}}
+	uc := &HostUseCase{
+		agentRepo:      repo,
+		agentSecretKey: secretKey,
+	}
+	info, err := uc.collectAgentSnapshot(context.Background(), &Host{PrimaryPrivateIP: "127.0.0.2"})
+	if err != nil {
+		t.Fatalf("collectAgentSnapshot() error = %v", err)
+	}
+	if info.Hostname != "remembered-host" {
+		t.Fatalf("hostname = %q, want remembered-host", info.Hostname)
+	}
+	if repo.updateCount != 0 {
+		t.Fatalf("updateCount = %d, want 0", repo.updateCount)
+	}
 }
 
 func TestCollectAgentSnapshotReportsUnsupportedAgent(t *testing.T) {
@@ -147,4 +244,9 @@ func splitTestServerHostPort(t *testing.T, rawURL string) (string, int) {
 		t.Fatalf("parse server port: %v", err)
 	}
 	return host, port
+}
+
+func portText(t *testing.T, port int) string {
+	t.Helper()
+	return net.JoinHostPort("", strconv.Itoa(port))[1:]
 }

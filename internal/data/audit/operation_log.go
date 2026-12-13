@@ -23,7 +23,9 @@ import (
 	"context"
 	"time"
 
+	"fmt"
 	"github.com/ydcloud-dy/opshub/internal/biz/audit"
+	"github.com/ydcloud-dy/opshub/pkg/logpolicy"
 	"gorm.io/gorm"
 )
 
@@ -95,7 +97,7 @@ func (r *operationLogRepo) List(ctx context.Context, page, pageSize int, usernam
 		return nil, 0, err
 	}
 
-	err = query.Offset((page-1)*pageSize).Limit(pageSize).
+	err = query.Offset((page - 1) * pageSize).Limit(pageSize).
 		Order("created_at DESC").
 		Find(&logs).Error
 
@@ -103,10 +105,16 @@ func (r *operationLogRepo) List(ctx context.Context, page, pageSize int, usernam
 }
 
 func (r *operationLogRepo) Delete(ctx context.Context, id uint) error {
+	if !logpolicy.DeletionEnabled(r.db) {
+		return fmt.Errorf("删除执行已暂停，请先查看清理预览")
+	}
 	return r.db.WithContext(ctx).Delete(&audit.SysOperationLog{}, id).Error
 }
 
 func (r *operationLogRepo) DeleteBatch(ctx context.Context, ids []uint) error {
+	if !logpolicy.DeletionEnabled(r.db) {
+		return fmt.Errorf("删除执行已暂停，请先查看清理预览")
+	}
 	if len(ids) == 0 {
 		return nil
 	}

@@ -208,14 +208,6 @@ export const getExecutionHistoryDetail = (id: number) => {
   return request.get<any, ExecutionHistory>(`/api/v1/plugins/task/execution-history/${id}`)
 }
 
-export const deleteExecutionHistory = (id: number) => {
-  return request.delete<any, any>(`/api/v1/plugins/task/execution-history/${id}`)
-}
-
-export const batchDeleteExecutionHistory = (ids: number[]) => {
-  return request.post<any, any>('/api/v1/plugins/task/execution-history/batch-delete', { ids })
-}
-
 export const exportExecutionHistory = (ids?: number[]) => {
   return request.post<any, any>('/api/v1/plugins/task/execution-history/export', { ids })
 }

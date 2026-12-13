@@ -17,7 +17,7 @@ export const PERMISSION = {
  * @returns 是否拥有该权限
  */
 export function hasPermission(userPermissions: number, requiredPermission: number): boolean {
-  return (userPermissions & requiredPermission) > 0
+  return requiredPermission !== 0 && (userPermissions & requiredPermission) === requiredPermission
 }
 
 /**

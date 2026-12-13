@@ -20,63 +20,90 @@
 package server
 
 import (
+	"context"
+	"net/http"
+
 	"github.com/gin-gonic/gin"
+	rbacservice "github.com/ydcloud-dy/opshub/internal/service/rbac"
+	"github.com/ydcloud-dy/opshub/pkg/response"
 	"github.com/ydcloud-dy/opshub/plugins/task/model"
 	"gorm.io/gorm"
 )
 
+const (
+	ExecutePermission        = "task:execute"
+	TemplateManagePermission = "task:template:manage"
+	HistoryViewPermission    = "task:history:view"
+	HistoryExportPermission  = "task:history:export"
+	JobsManagePermission     = "task:job:manage"
+
+	templateMenuCode     = "_task_task_templates"
+	distributionMenuCode = "_task_task_file_distribution"
+)
+
 func RegisterRoutes(router *gin.RouterGroup, db *gorm.DB) {
 	handler := NewHandler(db)
+	registerTaskRoutes(router, handler, handler.checkMenu)
+}
 
-	// 任务插件路由组 - 使用 /task 前缀
+func registerTaskRoutes(router *gin.RouterGroup, handler *Handler, checkPermission func(context.Context, uint, string) (bool, error)) {
+	require := func(code string) gin.HandlerFunc {
+		return requireTaskPermission(checkPermission, code)
+	}
 	taskGroup := router.Group("/task")
-	{
-		// 任务执行
-		taskGroup.POST("/execute", handler.ExecuteTask)
 
-		// 文件分发
-		taskGroup.POST("/distribute", handler.DistributeFiles)
+	taskGroup.POST("/execute", require(ExecutePermission), handler.ExecuteTask)
+	taskGroup.POST("/distribute", require(distributionMenuCode), handler.DistributeFiles)
 
-		// 任务作业
-		jobs := taskGroup.Group("/jobs")
-		{
-			jobs.GET("", handler.ListJobTasks)
-			jobs.GET("/:id", handler.GetJobTask)
-			jobs.POST("", handler.CreateJobTask)
-			jobs.PUT("/:id", handler.UpdateJobTask)
-			jobs.DELETE("/:id", handler.DeleteJobTask)
+	jobs := taskGroup.Group("/jobs")
+	jobs.GET("", require(HistoryViewPermission), handler.ListJobTasks)
+	jobs.GET("/:id", require(HistoryViewPermission), handler.GetJobTask)
+	jobs.POST("", require(JobsManagePermission), handler.CreateJobTask)
+	jobs.PUT("/:id", require(JobsManagePermission), handler.UpdateJobTask)
+
+	templates := taskGroup.Group("/templates")
+	templates.GET("", require(templateMenuCode), handler.ListJobTemplates)
+	templates.GET("/all", requireTaskPermission(checkPermission, templateMenuCode, ExecutePermission), handler.GetAllJobTemplates)
+	templates.GET("/:id", require(templateMenuCode), handler.GetJobTemplate)
+	templates.POST("", require(TemplateManagePermission), handler.CreateJobTemplate)
+	templates.PUT("/:id", require(TemplateManagePermission), handler.UpdateJobTemplate)
+	templates.DELETE("/:id", require(TemplateManagePermission), handler.DeleteJobTemplate)
+
+	ansible := taskGroup.Group("/ansible", require(JobsManagePermission))
+	ansible.GET("", handler.ListAnsibleTasks)
+	ansible.GET("/:id", handler.GetAnsibleTask)
+	ansible.POST("", handler.CreateAnsibleTask)
+	ansible.PUT("/:id", handler.UpdateAnsibleTask)
+	ansible.DELETE("/:id", handler.DeleteAnsibleTask)
+
+	executionHistory := taskGroup.Group("/execution-history", require(HistoryViewPermission))
+	executionHistory.GET("", handler.ListExecutionHistory)
+	executionHistory.GET("/:id", handler.GetExecutionHistory)
+	executionHistory.POST("/export", require(HistoryExportPermission), handler.ExportExecutionHistory)
+}
+
+func requireTaskPermission(check func(context.Context, uint, string) (bool, error), codes ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID := rbacservice.GetUserID(c)
+		if userID == 0 {
+			response.ErrorCode(c, http.StatusUnauthorized, "未登录")
+			c.Abort()
+			return
 		}
-
-		// 任务模板
-		templates := taskGroup.Group("/templates")
-		{
-			templates.GET("", handler.ListJobTemplates)
-			templates.GET("/all", handler.GetAllJobTemplates)
-			templates.GET("/:id", handler.GetJobTemplate)
-			templates.POST("", handler.CreateJobTemplate)
-			templates.PUT("/:id", handler.UpdateJobTemplate)
-			templates.DELETE("/:id", handler.DeleteJobTemplate)
+		for _, code := range codes {
+			allowed, err := check(c.Request.Context(), userID, code)
+			if err != nil {
+				response.ErrorCode(c, http.StatusInternalServerError, "权限检查失败")
+				c.Abort()
+				return
+			}
+			if allowed {
+				c.Next()
+				return
+			}
 		}
-
-		// Ansible任务
-		ansible := taskGroup.Group("/ansible")
-		{
-			ansible.GET("", handler.ListAnsibleTasks)
-			ansible.GET("/:id", handler.GetAnsibleTask)
-			ansible.POST("", handler.CreateAnsibleTask)
-			ansible.PUT("/:id", handler.UpdateAnsibleTask)
-			ansible.DELETE("/:id", handler.DeleteAnsibleTask)
-		}
-
-		// 执行记录
-		executionHistory := taskGroup.Group("/execution-history")
-		{
-			executionHistory.GET("", handler.ListExecutionHistory)
-			executionHistory.GET("/:id", handler.GetExecutionHistory)
-			executionHistory.DELETE("/:id", handler.DeleteExecutionHistory)
-			executionHistory.POST("/batch-delete", handler.BatchDeleteExecutionHistory)
-			executionHistory.POST("/export", handler.ExportExecutionHistory)
-		}
+		response.ErrorCode(c, http.StatusForbidden, "权限不足")
+		c.Abort()
 	}
 }
 

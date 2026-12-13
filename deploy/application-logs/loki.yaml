@@ -1,0 +1,50 @@
+auth_enabled: true
+server:
+  http_listen_port: 3100
+  log_level: warn
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: application_logs_
+        period: 24h
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+ingester:
+  # Loki accepts unordered entries within half of max_chunk_age. Match the
+  # 14-day Agent backfill and retention window, including interleaved files.
+  max_chunk_age: 672h
+  chunk_idle_period: 30m
+  chunk_target_size: 1572864
+querier:
+  # Backfilled entries can still be in memory even when their timestamps are old.
+  query_ingesters_within: 0s
+limits_config:
+  retention_period: 336h
+  reject_old_samples: true
+  reject_old_samples_max_age: 336h
+  max_line_size: 128KB
+  max_line_size_truncate: false
+  ingestion_rate_mb: 4
+  ingestion_burst_size_mb: 8
+  max_query_length: 337h
+  max_entries_limit_per_query: 1000
+  max_query_parallelism: 4
+  allow_structured_metadata: false
+analytics:
+  reporting_enabled: false

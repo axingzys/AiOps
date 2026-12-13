@@ -123,16 +123,77 @@ func NewHandler(db *gorm.DB) *Handler {
 func (h *Handler) ListSources(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 10
+	}
 	sourceType := c.Query("type")
 	statusStr := c.Query("status")
+	namespace := c.Query("namespace")
 
 	var status *int
 	if statusStr != "" {
 		s, _ := strconv.Atoi(statusStr)
 		status = &s
 	}
+	var clusterID *uint
+	if clusterIDStr := c.Query("clusterId"); clusterIDStr != "" {
+		if id, err := strconv.ParseUint(clusterIDStr, 10, 32); err == nil && id > 0 {
+			value := uint(id)
+			clusterID = &value
+		}
+	}
 
-	sources, total, err := h.repo.ListSources(page, pageSize, sourceType, status)
+	allowedIDs, isAdmin, err := h.accessibleSourceIDs(c)
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "校验数据源权限失败")
+		return
+	}
+	if !isAdmin {
+		if len(allowedIDs) == 0 {
+			response.Success(c, gin.H{
+				"list":     []model.NginxSource{},
+				"total":    0,
+				"page":     page,
+				"pageSize": pageSize,
+			})
+			return
+		}
+		var sources []model.NginxSource
+		var total int64
+		query := h.db.Model(&model.NginxSource{}).Where("id IN ?", allowedIDs)
+		if sourceType != "" {
+			query = query.Where("type = ?", sourceType)
+		}
+		if status != nil {
+			query = query.Where("status = ?", *status)
+		}
+		if clusterID != nil && *clusterID > 0 {
+			query = query.Where("cluster_id = ?", *clusterID)
+		}
+		if ns := strings.TrimSpace(namespace); ns != "" {
+			query = query.Where("namespace = ?", ns)
+		}
+		if err := query.Count(&total).Error; err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "获取数据源列表失败")
+			return
+		}
+		if err := query.Offset((page - 1) * pageSize).Limit(pageSize).Order("id DESC").Find(&sources).Error; err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "获取数据源列表失败")
+			return
+		}
+		response.Success(c, gin.H{
+			"list":     sources,
+			"total":    total,
+			"page":     page,
+			"pageSize": pageSize,
+		})
+		return
+	}
+
+	sources, total, err := h.repo.ListSources(page, pageSize, sourceType, status, clusterID, namespace)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取数据源列表失败")
 		return
@@ -164,6 +225,9 @@ func (h *Handler) GetSource(c *gin.Context) {
 		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
 		return
 	}
+	if !h.requireSourceReadAccess(c, source) {
+		return
+	}
 	response.Success(c, source)
 }
 
@@ -179,12 +243,19 @@ func (h *Handler) GetSource(c *gin.Context) {
 // @Failure 400 {object} response.Response "参数错误"
 // @Router /nginx/sources [post]
 func (h *Handler) CreateSource(c *gin.Context) {
+	if !h.requireNginxPermission(c, nginxPermSourceManage) {
+		return
+	}
 	var source model.NginxSource
 	if err := c.ShouldBindJSON(&source); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
 
+	if !h.requireSourceAccess(c, &source) {
+		return
+	}
+	source.ID = 0
 	if err := h.repo.CreateSource(&source); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "创建数据源失败: "+err.Error())
 		return
@@ -205,22 +276,34 @@ func (h *Handler) CreateSource(c *gin.Context) {
 // @Failure 404 {object} response.Response "数据源不存在"
 // @Router /nginx/sources/{id} [put]
 func (h *Handler) UpdateSource(c *gin.Context) {
+	if !h.requireNginxPermission(c, nginxPermSourceManage) {
+		return
+	}
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	source, err := h.repo.GetSourceByID(uint(id))
 	if err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
 		return
 	}
+	if !h.requireSourceAccess(c, source) {
+		return
+	}
+	before := *source
 
 	if err := c.ShouldBindJSON(source); err != nil {
 		response.ErrorCode(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
 
+	source.ID = before.ID
+	if !h.requireSourceAccess(c, source) {
+		return
+	}
 	if err := h.repo.UpdateSource(source); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "更新数据源失败: "+err.Error())
 		return
 	}
+	h.recordSourcePolicyAudits(c, &before, source)
 	response.Success(c, source)
 }
 
@@ -235,7 +318,18 @@ func (h *Handler) UpdateSource(c *gin.Context) {
 // @Success 200 {object} response.Response "删除成功"
 // @Router /nginx/sources/{id} [delete]
 func (h *Handler) DeleteSource(c *gin.Context) {
+	if !h.requireNginxPermission(c, nginxPermSourceManage) {
+		return
+	}
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
+	source, err := h.repo.GetSourceByID(uint(id))
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
+		return
+	}
+	if !h.requireSourceAccess(c, source) {
+		return
+	}
 	if err := h.repo.DeleteSource(uint(id)); err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "删除数据源失败")
 		return
@@ -318,6 +412,7 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	sourceIDStr := c.Query("sourceId")
 	startDateStr := c.Query("startDate")
 	endDateStr := c.Query("endDate")
+	hostFilter := strings.TrimSpace(c.Query("host"))
 
 	// 必须选择数据源
 	if sourceIDStr == "" {
@@ -326,7 +421,7 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	}
 
 	sourceID, _ := strconv.ParseUint(sourceIDStr, 10, 32)
-	_, err := h.repo.GetSourceByID(uint(sourceID))
+	source, err := h.repo.GetSourceByID(uint(sourceID))
 	if err != nil {
 		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
 		return
@@ -347,6 +442,20 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	} else {
 		endDate = now
 	}
+	if hostFilter != "" {
+		result, err := h.queryDailyReportByHost(source, startDate, endDate, hostFilter)
+		if err != nil {
+			response.ErrorCode(c, http.StatusInternalServerError, "获取域名日报失败: "+err.Error())
+			return
+		}
+		response.Success(c, result)
+		return
+	}
+	requestTimingByDate, err := h.queryDailyRequestTimingSummary(uint(sourceID), startDate, endDate, "")
+	if err != nil {
+		response.ErrorCode(c, http.StatusInternalServerError, "获取日报耗时状态失败: "+err.Error())
+		return
+	}
 
 	// 从数据库查询已聚合的统计数据
 	stats, err := h.repo.ListDailyStats(uint(sourceID), startDate, endDate)
@@ -358,20 +467,147 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	// 转换为前端期望的格式
 	result := make([]map[string]interface{}, 0, len(stats))
 	for _, s := range stats {
+		dateKey := s.Date.Format("2006-01-02")
+		timingSummary := requestTimingByDate[dateKey]
+		avgResponseTime := s.AvgResponseTime
+		if timingSummary.Observed {
+			avgResponseTime = timingSummary.AvgResponseTime
+		}
 		result = append(result, map[string]interface{}{
-			"date":            s.Date.Format("2006-01-02"),
-			"totalRequests":   s.TotalRequests,
-			"uniqueVisitors":  s.UniqueVisitors,
-			"totalBandwidth":  s.TotalBandwidth,
-			"avgResponseTime": s.AvgResponseTime,
-			"status2xx":       s.Status2xx,
-			"status3xx":       s.Status3xx,
-			"status4xx":       s.Status4xx,
-			"status5xx":       s.Status5xx,
+			"date":                   dateKey,
+			"totalRequests":          s.TotalRequests,
+			"uniqueVisitors":         s.UniqueVisitors,
+			"totalBandwidth":         s.TotalBandwidth,
+			"avgResponseTime":        avgResponseTime,
+			"requestTimingAvailable": timingSummary.Observed,
+			"requestTimingObserved":  timingSummary.Observed,
+			"status2xx":              s.Status2xx,
+			"status3xx":              s.Status3xx,
+			"status4xx":              s.Status4xx,
+			"status5xx":              s.Status5xx,
 		})
 	}
 
 	response.Success(c, result)
+}
+
+func (h *Handler) queryDailyReportByHost(source *model.NginxSource, startDate, endDate time.Time, host string) ([]map[string]interface{}, error) {
+	start := time.Date(startDate.Year(), startDate.Month(), startDate.Day(), 0, 0, 0, 0, time.Local)
+	end := time.Date(endDate.Year(), endDate.Month(), endDate.Day(), 0, 0, 0, 0, time.Local).Add(24 * time.Hour)
+	type row struct {
+		Date               string
+		TotalRequests      int64
+		UniqueVisitors     int64
+		TotalBandwidth     int64
+		AvgResponseTime    float64
+		RequestTimingCount int64
+		Status2xx          int64
+		Status3xx          int64
+		Status4xx          int64
+		Status5xx          int64
+	}
+	sourceID := source.ID
+	rows := make([]row, 0)
+	if h.repo.TableExists("nginx_fact_access_logs") && h.repo.TableExists("nginx_dim_url") {
+		query := h.db.Table("nginx_fact_history_v1 f").
+			Select(`DATE(f.timestamp) AS date,
+				COUNT(*) AS total_requests,
+				COUNT(DISTINCT NULLIF(f.visitor_key_hash, '')) AS unique_visitors,
+				COALESCE(SUM(f.body_bytes_sent), 0) AS total_bandwidth,
+				COALESCE(AVG(NULLIF(f.request_time, 0)), 0) AS avg_response_time,
+				SUM(CASE WHEN f.request_time > 0 THEN 1 ELSE 0 END) AS request_timing_count,
+				SUM(CASE WHEN f.status >= 200 AND f.status < 300 THEN 1 ELSE 0 END) AS status2xx,
+				SUM(CASE WHEN f.status >= 300 AND f.status < 400 THEN 1 ELSE 0 END) AS status3xx,
+				SUM(CASE WHEN f.status >= 400 AND f.status < 500 THEN 1 ELSE 0 END) AS status4xx,
+				SUM(CASE WHEN f.status >= 500 AND f.status < 600 THEN 1 ELSE 0 END) AS status5xx`).
+			Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? AND COALESCE(u.host,f.legacy_host) = ?", sourceID, start, end, host).
+			Group("DATE(f.timestamp)").Order("date DESC")
+		if err := query.Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+	} else {
+		query := h.db.Table(repository.AccessHistoryTable).
+			Select(`DATE(timestamp) AS date,
+				COUNT(*) AS total_requests,
+				COUNT(DISTINCT remote_addr) AS unique_visitors,
+				COALESCE(SUM(body_bytes_sent), 0) AS total_bandwidth,
+				COALESCE(AVG(NULLIF(request_time, 0)), 0) AS avg_response_time,
+				SUM(CASE WHEN request_time > 0 THEN 1 ELSE 0 END) AS request_timing_count,
+				SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS status2xx,
+				SUM(CASE WHEN status >= 300 AND status < 400 THEN 1 ELSE 0 END) AS status3xx,
+				SUM(CASE WHEN status >= 400 AND status < 500 THEN 1 ELSE 0 END) AS status4xx,
+				SUM(CASE WHEN status >= 500 AND status < 600 THEN 1 ELSE 0 END) AS status5xx`).
+			Where("source_id = ? AND timestamp >= ? AND timestamp < ? AND host = ?", sourceID, start, end, host).
+			Group("DATE(timestamp)").Order("date DESC")
+		if err := query.Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+	}
+	result := make([]map[string]interface{}, 0, len(rows))
+	for _, item := range rows {
+		requestTimingObserved := item.RequestTimingCount > 0
+		result = append(result, map[string]interface{}{
+			"date":                   item.Date,
+			"host":                   host,
+			"totalRequests":          item.TotalRequests,
+			"uniqueVisitors":         item.UniqueVisitors,
+			"totalBandwidth":         item.TotalBandwidth,
+			"avgResponseTime":        item.AvgResponseTime,
+			"requestTimingAvailable": requestTimingObserved,
+			"requestTimingObserved":  requestTimingObserved,
+			"status2xx":              item.Status2xx,
+			"status3xx":              item.Status3xx,
+			"status4xx":              item.Status4xx,
+			"status5xx":              item.Status5xx,
+		})
+	}
+	return result, nil
+}
+
+type dailyRequestTimingSummary struct {
+	Observed        bool
+	AvgResponseTime float64
+}
+
+func (h *Handler) queryDailyRequestTimingSummary(sourceID uint, startDate, endDate time.Time, host string) (map[string]dailyRequestTimingSummary, error) {
+	start := time.Date(startDate.Year(), startDate.Month(), startDate.Day(), 0, 0, 0, 0, time.Local)
+	end := time.Date(endDate.Year(), endDate.Month(), endDate.Day(), 0, 0, 0, 0, time.Local).Add(24 * time.Hour)
+	type row struct {
+		Date            string
+		Count           int64
+		AvgResponseTime float64
+	}
+	rows := make([]row, 0)
+	if h.repo.TableExists("nginx_fact_access_logs") {
+		query := h.db.Table("nginx_fact_history_v1 f").
+			Select("DATE(f.timestamp) AS date, COUNT(*) AS count, COALESCE(AVG(f.request_time), 0) AS avg_response_time").
+			Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ? AND f.request_time > 0", sourceID, start, end)
+		if host != "" && h.repo.TableExists("nginx_dim_url") {
+			query = query.Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").Where("COALESCE(u.host,f.legacy_host) = ?", host)
+		}
+		if err := query.Group("DATE(f.timestamp)").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+	} else {
+		query := h.db.Table(repository.AccessHistoryTable).
+			Select("DATE(timestamp) AS date, COUNT(*) AS count, COALESCE(AVG(request_time), 0) AS avg_response_time").
+			Where("source_id = ? AND timestamp >= ? AND timestamp < ? AND request_time > 0", sourceID, start, end)
+		if host != "" {
+			query = query.Where("host = ?", host)
+		}
+		if err := query.Group("DATE(timestamp)").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+	}
+	result := make(map[string]dailyRequestTimingSummary, len(rows))
+	for _, item := range rows {
+		result[item.Date] = dailyRequestTimingSummary{
+			Observed:        item.Count > 0,
+			AvgResponseTime: item.AvgResponseTime,
+		}
+	}
+	return result, nil
 }
 
 // ==================== 访问明细 ====================
@@ -402,6 +638,14 @@ func (h *Handler) ListAccessLogs(c *gin.Context) {
 
 	if sourceID == 0 {
 		response.ErrorCode(c, http.StatusBadRequest, "请指定数据源ID")
+		return
+	}
+	source, err := h.repo.GetSourceByID(uint(sourceID))
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
+		return
+	}
+	if !h.requireSourceReadAccess(c, source) {
 		return
 	}
 
@@ -438,17 +682,21 @@ func (h *Handler) ListAccessLogs(c *gin.Context) {
 		filters["host"] = v
 	}
 
-	logs, total, err := h.repo.ListAccessLogs(uint(sourceID), page, pageSize, startTime, endTime, filters)
+	logs, total, requestTimingObserved, err := h.repo.ListAccessLogs(uint(sourceID), page, pageSize, startTime, endTime, filters)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取访问日志失败")
 		return
 	}
+	maskAccessLogsForSource(source, logs)
+	requestTimingAvailable := requestTimingObserved || sourceRequestTimingConfigured(source)
 
 	response.Success(c, gin.H{
-		"list":     logs,
-		"total":    total,
-		"page":     page,
-		"pageSize": pageSize,
+		"list":                   logs,
+		"total":                  total,
+		"page":                   page,
+		"pageSize":               pageSize,
+		"requestTimingAvailable": requestTimingAvailable,
+		"requestTimingObserved":  requestTimingObserved,
 	})
 }
 
@@ -468,6 +716,7 @@ func (h *Handler) ListAccessLogs(c *gin.Context) {
 func (h *Handler) GetTopURIs(c *gin.Context) {
 	sourceID, _ := strconv.ParseUint(c.Query("sourceId"), 10, 32)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	scope := c.DefaultQuery("scope", "request")
 
 	if sourceID == 0 {
 		response.ErrorCode(c, http.StatusBadRequest, "请指定数据源ID")
@@ -489,7 +738,7 @@ func (h *Handler) GetTopURIs(c *gin.Context) {
 		}
 	}
 
-	results, err := h.repo.GetTopURIs(uint(sourceID), startTime, endTime, limit)
+	results, err := h.repo.GetTopURIs(uint(sourceID), startTime, endTime, limit, scope)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取Top URI失败")
 		return
@@ -513,6 +762,7 @@ func (h *Handler) GetTopURIs(c *gin.Context) {
 func (h *Handler) GetTopIPs(c *gin.Context) {
 	sourceID, _ := strconv.ParseUint(c.Query("sourceId"), 10, 32)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	scope := c.DefaultQuery("scope", "request")
 
 	if sourceID == 0 {
 		response.ErrorCode(c, http.StatusBadRequest, "请指定数据源ID")
@@ -534,7 +784,7 @@ func (h *Handler) GetTopIPs(c *gin.Context) {
 		}
 	}
 
-	results, err := h.repo.GetTopIPs(uint(sourceID), startTime, endTime, limit)
+	results, err := h.repo.GetTopIPs(uint(sourceID), startTime, endTime, limit, scope)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取Top IP失败")
 		return
@@ -554,19 +804,13 @@ func (h *Handler) fetchNginxStatsFromHost(source *model.NginxSource, startDate, 
 		return nil, fmt.Errorf("获取主机信息失败: %w", err)
 	}
 
-	// 获取凭证信息
-	var credential assetbiz.Credential
-	if err := h.db.First(&credential, host.CredentialID).Error; err != nil {
-		return nil, fmt.Errorf("获取凭证信息失败: %w", err)
-	}
-
-	// 解密凭证
-	if err := decryptCredential(&credential); err != nil {
+	credential, err := resolveCredential(h.db, host.CredentialID)
+	if err != nil {
 		return nil, fmt.Errorf("解密凭证失败: %w", err)
 	}
 
 	// 创建SSH连接
-	sshClient, err := createSSHClient(&host, &credential)
+	sshClient, err := createSSHClient(&host, credential)
 	if err != nil {
 		return nil, fmt.Errorf("SSH连接失败: %w", err)
 	}
@@ -577,6 +821,10 @@ func (h *Handler) fetchNginxStatsFromHost(source *model.NginxSource, startDate, 
 	if logPath == "" {
 		logPath = "/var/log/nginx/access.log"
 	}
+	logPath = strings.TrimSpace(logPath)
+	if err := validateRemoteLogPath(logPath); err != nil {
+		return nil, err
+	}
 
 	// 读取日志文件
 	session, err := sshClient.NewSession()
@@ -586,7 +834,7 @@ func (h *Handler) fetchNginxStatsFromHost(source *model.NginxSource, startDate, 
 	defer session.Close()
 
 	// 读取整个日志文件
-	output, err := session.CombinedOutput(fmt.Sprintf("cat %s 2>&1", logPath))
+	output, err := session.CombinedOutput(fmt.Sprintf("cat %s 2>&1", shellQuote(logPath)))
 	if err != nil {
 		return nil, fmt.Errorf("读取日志文件失败: %s", string(output))
 	}
@@ -1110,6 +1358,7 @@ func (h *Handler) GetDeviceDistribution(c *gin.Context) {
 func (h *Handler) GetTopIPsWithGeo(c *gin.Context) {
 	sourceID, _ := strconv.ParseUint(c.Query("sourceId"), 10, 32)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	scope := c.DefaultQuery("scope", "request")
 
 	if sourceID == 0 {
 		response.ErrorCode(c, http.StatusBadRequest, "请指定数据源ID")
@@ -1131,7 +1380,7 @@ func (h *Handler) GetTopIPsWithGeo(c *gin.Context) {
 		}
 	}
 
-	results, err := h.repo.GetTopIPsWithGeo(uint(sourceID), startTime, endTime, limit)
+	results, err := h.repo.GetTopIPsWithGeo(uint(sourceID), startTime, endTime, limit, scope)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取Top IP失败")
 		return
@@ -1158,6 +1407,14 @@ func (h *Handler) ListAccessLogsWithDimensions(c *gin.Context) {
 
 	if sourceID == 0 {
 		response.ErrorCode(c, http.StatusBadRequest, "请指定数据源ID")
+		return
+	}
+	source, err := h.repo.GetSourceByID(uint(sourceID))
+	if err != nil {
+		response.ErrorCode(c, http.StatusNotFound, "数据源不存在")
+		return
+	}
+	if !h.requireSourceReadAccess(c, source) {
 		return
 	}
 
@@ -1194,18 +1451,34 @@ func (h *Handler) ListAccessLogsWithDimensions(c *gin.Context) {
 		filters["host"] = v
 	}
 
-	logs, total, err := h.repo.ListFactAccessLogsWithDimensions(uint(sourceID), page, pageSize, startTime, endTime, filters)
+	logs, total, requestTimingObserved, err := h.repo.ListFactAccessLogsWithDimensions(uint(sourceID), page, pageSize, startTime, endTime, filters)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取访问日志失败")
 		return
 	}
+	maskAccessLogViewsForSource(source, logs)
+	requestTimingAvailable := requestTimingObserved || sourceRequestTimingConfigured(source)
 
 	response.Success(c, gin.H{
-		"list":     logs,
-		"total":    total,
-		"page":     page,
-		"pageSize": pageSize,
+		"list":                   logs,
+		"total":                  total,
+		"page":                   page,
+		"pageSize":               pageSize,
+		"requestTimingAvailable": requestTimingAvailable,
+		"requestTimingObserved":  requestTimingObserved,
 	})
+}
+
+func sourceRequestTimingConfigured(source *model.NginxSource) bool {
+	if source == nil {
+		return false
+	}
+	config := strings.ToLower(source.LogFormatConfig)
+	return strings.Contains(config, "request_time") ||
+		strings.Contains(config, "upstream_response_time") ||
+		strings.Contains(config, "upstream_time") ||
+		strings.Contains(config, "duration") ||
+		strings.Contains(config, "latency")
 }
 
 // BackfillGeoData 回填地理位置数据
@@ -1220,6 +1493,9 @@ func (h *Handler) ListAccessLogsWithDimensions(c *gin.Context) {
 // @Success 200 {object} response.Response "回填成功"
 // @Router /nginx/backfill-geo [post]
 func (h *Handler) BackfillGeoData(c *gin.Context) {
+	if !h.requireNginxPermission(c, nginxPermAggregationRun) {
+		return
+	}
 	sourceIDStr := c.Query("sourceId")
 	batchSize, _ := strconv.Atoi(c.DefaultQuery("batchSize", "1000"))
 	if batchSize <= 0 || batchSize > 5000 {
@@ -1234,7 +1510,7 @@ func (h *Handler) BackfillGeoData(c *gin.Context) {
 		var logs []model.NginxAccessLog
 
 		// 构建查询条件：country 为空或为 "-" 的日志，按 ID 分页
-		query := h.db.Model(&model.NginxAccessLog{}).
+		query := h.db.Table(repository.AccessHistoryTable).
 			Where("(country = '' OR country = '-' OR country IS NULL)").
 			Where("id > ?", lastID).
 			Order("id ASC").
@@ -1300,7 +1576,7 @@ func (h *Handler) BackfillGeoData(c *gin.Context) {
 			}
 
 			if len(updates) > 0 {
-				if err := h.db.Model(&model.NginxAccessLog{}).Where("id = ?", log.ID).Updates(updates).Error; err != nil {
+				if err := h.db.Table(repository.AccessHistoryTable).Where("id = ?", log.ID).Updates(updates).Error; err != nil {
 					fmt.Printf("更新日志 %d 失败: %v\n", log.ID, err)
 					continue
 				}
@@ -1334,7 +1610,7 @@ func (h *Handler) GetActiveVisitors(c *gin.Context) {
 		return
 	}
 
-	count, err := h.repo.GetActiveVisitors(uint(sourceID), 15)
+	count, err := h.getOverviewActiveVisitors(uint(sourceID), c.DefaultQuery("scope", "request"), c.Query("domain"), 15)
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取活跃访客失败")
 		return
@@ -1359,7 +1635,7 @@ func (h *Handler) GetCoreMetrics(c *gin.Context) {
 		return
 	}
 
-	metrics, err := h.repo.GetCoreMetrics(uint(sourceID))
+	metrics, err := h.getOverviewCoreMetrics(uint(sourceID), c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取核心指标失败")
 		return
@@ -1389,7 +1665,7 @@ func (h *Handler) GetOverviewTrend(c *gin.Context) {
 	mode := c.DefaultQuery("mode", "hour")
 	date := c.DefaultQuery("date", time.Now().Local().Format("2006-01-02"))
 
-	points, err := h.repo.GetOverviewTrend(uint(sourceID), mode, date)
+	points, err := h.getOverviewTrendPoints(uint(sourceID), mode, date, c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取趋势数据失败")
 		return
@@ -1414,7 +1690,7 @@ func (h *Handler) GetNewVsReturning(c *gin.Context) {
 		return
 	}
 
-	vc, err := h.repo.GetNewVsReturningVisitors(uint(sourceID))
+	vc, err := h.getOverviewVisitorComparison(uint(sourceID), c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取新老访客数据失败")
 		return
@@ -1446,7 +1722,7 @@ func (h *Handler) GetTopReferers(c *gin.Context) {
 	start, _ := time.ParseInLocation("2006-01-02", now.Format("2006-01-02"), time.Local)
 	end := start.Add(24 * time.Hour)
 
-	items, err := h.repo.GetTopReferersByVisitors(uint(sourceID), start, end, limit)
+	items, err := h.getOverviewTopReferers(uint(sourceID), start, end, limit, c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取来路排行失败")
 		return
@@ -1477,7 +1753,7 @@ func (h *Handler) GetTopPages(c *gin.Context) {
 	start, _ := time.ParseInLocation("2006-01-02", now.Format("2006-01-02"), time.Local)
 	end := start.Add(24 * time.Hour)
 
-	items, err := h.repo.GetTopVisitedPages(uint(sourceID), start, end, limit)
+	items, err := h.getOverviewTopPages(uint(sourceID), start, end, limit, c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取受访页面排行失败")
 		return
@@ -1508,7 +1784,7 @@ func (h *Handler) GetTopEntryPages(c *gin.Context) {
 	start, _ := time.ParseInLocation("2006-01-02", now.Format("2006-01-02"), time.Local)
 	end := start.Add(24 * time.Hour)
 
-	items, err := h.repo.GetTopEntryPages(uint(sourceID), start, end, limit)
+	items, err := h.getOverviewTopEntryPages(uint(sourceID), start, end, limit, c.DefaultQuery("scope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取入口页面排行失败")
 		return
@@ -1539,7 +1815,7 @@ func (h *Handler) GetOverviewGeo(c *gin.Context) {
 	start, _ := time.ParseInLocation("2006-01-02", now.Format("2006-01-02"), time.Local)
 	end := start.Add(24 * time.Hour)
 
-	stats, err := h.repo.GetOverviewGeo(uint(sourceID), start, end, scope)
+	stats, err := h.getOverviewGeoStats(uint(sourceID), start, end, scope, c.DefaultQuery("metricScope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取地域分布失败")
 		return
@@ -1568,7 +1844,7 @@ func (h *Handler) GetOverviewDevices(c *gin.Context) {
 	start, _ := time.ParseInLocation("2006-01-02", now.Format("2006-01-02"), time.Local)
 	end := start.Add(24 * time.Hour)
 
-	stats, err := h.repo.GetOverviewDevices(uint(sourceID), start, end)
+	stats, err := h.getOverviewDeviceStats(uint(sourceID), start, end, c.DefaultQuery("metricScope", "request"), c.Query("domain"))
 	if err != nil {
 		response.ErrorCode(c, http.StatusInternalServerError, "获取终端设备分布失败")
 		return
@@ -1598,10 +1874,12 @@ func (h *Handler) GetOverviewAll(c *gin.Context) {
 
 	trendMode := c.DefaultQuery("trendMode", "hour")
 	trendDate := c.DefaultQuery("trendDate", time.Now().Local().Format("2006-01-02"))
+	scope := c.DefaultQuery("scope", "request")
+	domain := strings.TrimSpace(c.Query("domain"))
 	forceRefresh := c.Query("refresh") == "true"
 
 	// 缓存键
-	cacheKey := fmt.Sprintf("overview:%d:%s:%s", sourceID, trendMode, trendDate)
+	cacheKey := fmt.Sprintf("overview:%d:%s:%s:%s:%s", sourceID, trendMode, trendDate, scope, domain)
 
 	// 尝试从缓存获取（非强制刷新时）
 	if !forceRefresh {
@@ -1622,57 +1900,67 @@ func (h *Handler) GetOverviewAll(c *gin.Context) {
 		value interface{}
 		err   error
 	}
-	results := make(chan result, 9)
+	results := make(chan result, 11)
 
 	// 并行查询所有数据
 	go func() {
-		count, err := h.repo.GetActiveVisitors(uint(sourceID), 15)
+		count, err := h.getOverviewActiveVisitors(uint(sourceID), scope, domain, 15)
 		results <- result{"activeVisitors", count, err}
 	}()
 
 	go func() {
-		metrics, err := h.repo.GetCoreMetrics(uint(sourceID))
+		metrics, err := h.getOverviewCoreMetrics(uint(sourceID), scope, domain)
 		results <- result{"coreMetrics", metrics, err}
 	}()
 
 	go func() {
-		trend, err := h.repo.GetOverviewTrend(uint(sourceID), trendMode, trendDate)
+		trend, err := h.getOverviewTrendPoints(uint(sourceID), trendMode, trendDate, scope, domain)
 		results <- result{"trend", trend, err}
 	}()
 
 	go func() {
-		visitors, err := h.repo.GetNewVsReturningVisitors(uint(sourceID))
+		visitors, err := h.getOverviewVisitorComparison(uint(sourceID), scope, domain)
 		results <- result{"visitors", visitors, err}
 	}()
 
 	go func() {
-		referers, err := h.repo.GetTopReferersByVisitors(uint(sourceID), todayStart, todayEnd, 10)
+		referers, err := h.getOverviewTopReferers(uint(sourceID), todayStart, todayEnd, 10, scope, domain)
 		results <- result{"topReferers", referers, err}
 	}()
 
 	go func() {
-		pages, err := h.repo.GetTopVisitedPages(uint(sourceID), todayStart, todayEnd, 10)
+		pages, err := h.getOverviewTopPages(uint(sourceID), todayStart, todayEnd, 10, scope, domain)
 		results <- result{"topPages", pages, err}
 	}()
 
 	go func() {
-		entryPages, err := h.repo.GetTopEntryPages(uint(sourceID), todayStart, todayEnd, 10)
+		entryPages, err := h.getOverviewTopEntryPages(uint(sourceID), todayStart, todayEnd, 10, scope, domain)
 		results <- result{"topEntryPages", entryPages, err}
 	}()
 
 	go func() {
-		geo, err := h.repo.GetOverviewGeo(uint(sourceID), todayStart, todayEnd, "global")
+		geo, err := h.getOverviewGeoStats(uint(sourceID), todayStart, todayEnd, "global", scope, domain)
 		results <- result{"geo", geo, err}
 	}()
 
 	go func() {
-		devices, err := h.repo.GetOverviewDevices(uint(sourceID), todayStart, todayEnd)
+		devices, err := h.getOverviewDeviceStats(uint(sourceID), todayStart, todayEnd, scope, domain)
 		results <- result{"devices", devices, err}
+	}()
+
+	go func() {
+		summary, err := h.getOverviewSessionSummary(uint(sourceID), todayStart, todayEnd, scope, domain)
+		results <- result{"sessionSummary", summary, err}
+	}()
+
+	go func() {
+		metrics, err := h.getOverviewScopeMetrics(uint(sourceID), todayStart, todayEnd, domain)
+		results <- result{"scopeMetrics", metrics, err}
 	}()
 
 	// 收集所有结果
 	data := make(map[string]interface{})
-	for i := 0; i < 9; i++ {
+	for i := 0; i < 11; i++ {
 		r := <-results
 		if r.err != nil {
 			// 某个查询失败不影响其他数据，记录空值
@@ -1686,4 +1974,697 @@ func (h *Handler) GetOverviewAll(c *gin.Context) {
 	h.cache.set(cacheKey, data, 30*time.Second)
 
 	response.Success(c, data)
+}
+
+func (h *Handler) getOverviewScopeMetrics(sourceID uint, start, end time.Time, domain string) (gin.H, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") {
+		return gin.H{}, nil
+	}
+	base := h.overviewFactQuery(overviewQueryFilter{
+		sourceID: sourceID,
+		start:    start,
+		end:      end,
+		domain:   domain,
+	}, false)
+	countWhere := func(condition string, args ...interface{}) (int64, error) {
+		var count int64
+		query := base.Session(&gorm.Session{})
+		if condition != "" {
+			query = query.Where(condition, args...)
+		}
+		if err := query.Count(&count).Error; err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+	total, err := countWhere("")
+	if err != nil {
+		return nil, err
+	}
+	pv, _ := countWhere("f.include_in_pv = ?", true)
+	api, _ := countWhere("f.is_api_request = ?", true)
+	staticAssets, _ := countWhere("f.is_static_asset = ?", true)
+	bot, _ := countWhere("f.is_bot = ?", true)
+	security, _ := countWhere("f.include_in_security_stats = ?", true)
+	errors, _ := countWhere("f.include_in_error_stats = ?", true)
+	return gin.H{
+		"request":  total,
+		"page":     pv,
+		"api":      api,
+		"static":   staticAssets,
+		"bot":      bot,
+		"security": security,
+		"errors":   errors,
+	}, nil
+}
+
+type overviewQueryFilter struct {
+	sourceID uint
+	start    time.Time
+	end      time.Time
+	scope    string
+	domain   string
+}
+
+func normalizeOverviewMetricScope(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "page", "pv":
+		return "page"
+	case "session":
+		return "session"
+	case "security":
+		return "security"
+	case "error", "errors":
+		return "error"
+	case "api":
+		return "api"
+	case "static":
+		return "static"
+	case "bot":
+		return "bot"
+	default:
+		return "request"
+	}
+}
+
+func applyOverviewFactScope(query *gorm.DB, alias, scope string) *gorm.DB {
+	scope = normalizeOverviewMetricScope(scope)
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	switch scope {
+	case "page":
+		return query.Where(prefix+"include_in_pv = ?", true)
+	case "session":
+		return query.Where(prefix+"include_in_session = ?", true)
+	case "security":
+		return query.Where(prefix+"include_in_security_stats = ?", true)
+	case "error":
+		return query.Where(prefix+"include_in_error_stats = ?", true)
+	case "api":
+		return query.Where(prefix+"is_api_request = ?", true)
+	case "static":
+		return query.Where(prefix+"is_static_asset = ?", true)
+	case "bot":
+		return query.Where(prefix+"is_bot = ?", true)
+	default:
+		return query
+	}
+}
+
+func applyOverviewLegacyScope(query *gorm.DB, scope string) *gorm.DB {
+	switch normalizeOverviewMetricScope(scope) {
+	case "page":
+		return query.Where("status >= ? AND status < ? AND request_type = ? AND is_static_asset = ? AND is_api_request = ? AND is_health_check = ? AND is_bot = ?", 200, 400, "page", false, false, false, false)
+	case "api":
+		return query.Where("is_api_request = ?", true)
+	case "static":
+		return query.Where("is_static_asset = ?", true)
+	case "bot":
+		return query.Where("is_bot = ?", true)
+	case "error":
+		return query.Where("status >= ?", 400)
+	default:
+		return query
+	}
+}
+
+func applyOverviewDomainFilter(query *gorm.DB, alias, domain string) *gorm.DB {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return query
+	}
+	hostExpr := "host"
+	if alias != "" {
+		hostExpr = "COALESCE(" + alias + ".host,f.legacy_host)"
+	}
+	if isUnknownOverviewDomain(domain) {
+		return query.Where("(" + hostExpr + " IS NULL OR " + hostExpr + " = '')")
+	}
+	return query.Where(hostExpr+" = ?", domain)
+}
+
+func isUnknownOverviewDomain(domain string) bool {
+	value := strings.ToLower(strings.TrimSpace(domain))
+	return value == "(unknown)" || value == "__unknown__" || value == "unknown"
+}
+
+func (h *Handler) overviewFactQuery(filter overviewQueryFilter, joinURL bool) *gorm.DB {
+	filter.scope = normalizeOverviewMetricScope(filter.scope)
+	query := h.db.Table("nginx_fact_history_v1 f").
+		Where("f.source_id = ? AND f.timestamp >= ? AND f.timestamp < ?", filter.sourceID, filter.start, filter.end)
+
+	needsURLJoin := joinURL || strings.TrimSpace(filter.domain) != ""
+	if needsURLJoin {
+		if h.repo.TableExists("nginx_dim_url") {
+			query = query.Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id")
+		} else if strings.TrimSpace(filter.domain) != "" {
+			query = query.Where("1 = 0")
+		}
+	}
+	query = applyOverviewFactScope(query, "f", filter.scope)
+	if strings.TrimSpace(filter.domain) != "" && h.repo.TableExists("nginx_dim_url") {
+		query = applyOverviewDomainFilter(query, "u", filter.domain)
+	}
+	return query
+}
+
+func (h *Handler) overviewLegacyQuery(filter overviewQueryFilter) *gorm.DB {
+	query := h.db.Table(repository.AccessHistoryTable).
+		Where("source_id = ? AND timestamp >= ? AND timestamp < ?", filter.sourceID, filter.start, filter.end)
+	if strings.TrimSpace(filter.domain) != "" {
+		query = applyOverviewDomainFilter(query, "", filter.domain)
+	}
+	return applyOverviewLegacyScope(query, filter.scope)
+}
+
+func (h *Handler) getOverviewActiveVisitors(sourceID uint, scope, domain string, minutes int) (int64, error) {
+	since := time.Now().Add(-time.Duration(minutes) * time.Minute)
+	filter := overviewQueryFilter{
+		sourceID: sourceID,
+		start:    since,
+		end:      time.Now(),
+		scope:    scope,
+		domain:   domain,
+	}
+	if h.repo.TableExists("nginx_fact_access_logs") {
+		var count int64
+		err := h.overviewFactQuery(filter, false).
+			Where("f.ip_id <> 0").
+			Distinct("f.ip_id").
+			Count(&count).Error
+		return count, err
+	}
+	if strings.TrimSpace(domain) == "" && normalizeOverviewMetricScope(scope) == "request" {
+		return h.repo.GetActiveVisitors(sourceID, minutes)
+	}
+	var count int64
+	err := h.overviewLegacyQuery(filter).
+		Where("remote_addr <> ''").
+		Distinct("remote_addr").
+		Count(&count).Error
+	return count, err
+}
+
+func (h *Handler) getOverviewCoreMetrics(sourceID uint, scope, domain string) (*model.CoreMetrics, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") {
+		return h.repo.GetCoreMetrics(sourceID)
+	}
+
+	now := time.Now().Local()
+	todayStart := truncateToDay(now)
+	tomorrowStart := todayStart.Add(24 * time.Hour)
+	yesterdayStart := todayStart.AddDate(0, 0, -1)
+	yesterdayNowEnd := yesterdayStart.Add(now.Sub(todayStart))
+	if yesterdayNowEnd.After(todayStart) {
+		yesterdayNowEnd = todayStart
+	}
+
+	today, err := h.getOverviewMetricSet(overviewQueryFilter{sourceID: sourceID, start: todayStart, end: tomorrowStart, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+	yesterday, err := h.getOverviewMetricSet(overviewQueryFilter{sourceID: sourceID, start: yesterdayStart, end: todayStart, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+	yesterdayNow, err := h.getOverviewMetricSet(overviewQueryFilter{sourceID: sourceID, start: yesterdayStart, end: yesterdayNowEnd, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+
+	realtime, err := h.getOverviewCount(overviewQueryFilter{sourceID: sourceID, start: now.Add(-time.Minute), end: now, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+	today.RealtimeOps = float64(realtime) / 60.0
+
+	peakToday, err := h.getOverviewPeakOps(overviewQueryFilter{sourceID: sourceID, start: todayStart, end: tomorrowStart, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+	today.PeakOps = peakToday
+	peakYesterday, err := h.getOverviewPeakOps(overviewQueryFilter{sourceID: sourceID, start: yesterdayStart, end: todayStart, scope: scope, domain: domain})
+	if err != nil {
+		return nil, err
+	}
+	yesterday.PeakOps = peakYesterday
+
+	elapsedSeconds := now.Sub(todayStart).Seconds()
+	if elapsedSeconds < 3600 {
+		elapsedSeconds = 3600
+	}
+	factor := (24 * 3600) / elapsedSeconds
+	predictToday := model.MetricSet{
+		StatusHits:  int64(float64(today.StatusHits) * factor),
+		PV:          int64(float64(today.PV) * factor),
+		UV:          int64(float64(today.UV) * factor),
+		RealtimeOps: today.RealtimeOps,
+		PeakOps:     today.PeakOps,
+		Status2xx:   int64(float64(today.Status2xx) * factor),
+		Status3xx:   int64(float64(today.Status3xx) * factor),
+		Status4xx:   int64(float64(today.Status4xx) * factor),
+		Status5xx:   int64(float64(today.Status5xx) * factor),
+	}
+
+	return &model.CoreMetrics{
+		Today:        today,
+		Yesterday:    yesterday,
+		PredictToday: predictToday,
+		YesterdayNow: yesterdayNow,
+	}, nil
+}
+
+func (h *Handler) getOverviewMetricSet(filter overviewQueryFilter) (model.MetricSet, error) {
+	type row struct {
+		StatusHits int64
+		UV         int64
+		Status2xx  int64
+		Status3xx  int64
+		Status4xx  int64
+		Status5xx  int64
+	}
+	var result row
+	err := h.overviewFactQuery(filter, false).
+		Select(`COUNT(*) AS status_hits,
+			COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS uv,
+			SUM(CASE WHEN f.status >= 200 AND f.status < 300 THEN 1 ELSE 0 END) AS status2xx,
+			SUM(CASE WHEN f.status >= 300 AND f.status < 400 THEN 1 ELSE 0 END) AS status3xx,
+			SUM(CASE WHEN f.status >= 400 AND f.status < 500 THEN 1 ELSE 0 END) AS status4xx,
+			SUM(CASE WHEN f.status >= 500 THEN 1 ELSE 0 END) AS status5xx`).
+		Scan(&result).Error
+	if err != nil {
+		return model.MetricSet{}, err
+	}
+	return model.MetricSet{
+		StatusHits: result.StatusHits,
+		PV:         result.StatusHits,
+		UV:         result.UV,
+		Status2xx:  result.Status2xx,
+		Status3xx:  result.Status3xx,
+		Status4xx:  result.Status4xx,
+		Status5xx:  result.Status5xx,
+	}, nil
+}
+
+func (h *Handler) getOverviewCount(filter overviewQueryFilter) (int64, error) {
+	var count int64
+	err := h.overviewFactQuery(filter, false).Count(&count).Error
+	return count, err
+}
+
+func (h *Handler) getOverviewPeakOps(filter overviewQueryFilter) (float64, error) {
+	type row struct {
+		Requests int64
+	}
+	var rows []row
+	err := h.overviewFactQuery(filter, false).
+		Select("COUNT(*) AS requests").
+		Group("DATE_FORMAT(f.timestamp, '%Y-%m-%d %H:00:00')").
+		Order("requests DESC").
+		Limit(1).
+		Scan(&rows).Error
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	return float64(rows[0].Requests) / 3600.0, nil
+}
+
+func (h *Handler) getOverviewTrendPoints(sourceID uint, mode, date, scope, domain string) ([]model.OverviewTrendPoint, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") {
+		return h.repo.GetOverviewTrend(sourceID, mode, date)
+	}
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "day" {
+		mode = "hour"
+	}
+
+	if mode == "hour" {
+		dateTime, err := time.ParseInLocation("2006-01-02", date, time.Local)
+		if err != nil {
+			dateTime = truncateToDay(time.Now().Local())
+		}
+		endTime := dateTime.Add(24 * time.Hour)
+		filter := overviewQueryFilter{sourceID: sourceID, start: dateTime, end: endTime, scope: scope, domain: domain}
+		type trendRow struct {
+			Time string
+			PV   int64
+			UV   int64
+		}
+		var rows []trendRow
+		if err := h.overviewFactQuery(filter, false).
+			Select("DATE_FORMAT(f.timestamp, '%H:00') AS time, COUNT(*) AS pv, COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS uv").
+			Group("time").
+			Order("time ASC").
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		data := make(map[string]model.OverviewTrendPoint, len(rows))
+		for _, item := range rows {
+			data[item.Time] = model.OverviewTrendPoint{Time: item.Time, PV: item.PV, UV: item.UV}
+		}
+		now := time.Now().Local()
+		maxHour := 23
+		if dateTime.Format("2006-01-02") == now.Format("2006-01-02") {
+			maxHour = now.Hour()
+		}
+		points := make([]model.OverviewTrendPoint, 0, maxHour+1)
+		for hour := 0; hour <= maxHour; hour++ {
+			key := fmt.Sprintf("%02d:00", hour)
+			if point, ok := data[key]; ok {
+				points = append(points, point)
+				continue
+			}
+			points = append(points, model.OverviewTrendPoint{Time: key})
+		}
+		return points, nil
+	}
+
+	end := truncateToDay(time.Now().Local()).Add(24 * time.Hour)
+	start := truncateToDay(time.Now().Local().AddDate(0, 0, -30))
+	filter := overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}
+	type trendRow struct {
+		Time string
+		PV   int64
+		UV   int64
+	}
+	var rows []trendRow
+	if err := h.overviewFactQuery(filter, false).
+		Select("DATE_FORMAT(f.timestamp, '%m-%d') AS time, COUNT(*) AS pv, COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS uv").
+		Group("time").
+		Order("MIN(f.timestamp) ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	points := make([]model.OverviewTrendPoint, 0, len(rows))
+	for _, item := range rows {
+		points = append(points, model.OverviewTrendPoint{Time: item.Time, PV: item.PV, UV: item.UV})
+	}
+	return points, nil
+}
+
+func (h *Handler) getOverviewVisitorComparison(sourceID uint, scope, domain string) (*model.VisitorComparison, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") {
+		return h.repo.GetNewVsReturningVisitors(sourceID)
+	}
+	now := time.Now().Local()
+	todayStart := truncateToDay(now)
+	todayEnd := todayStart.Add(24 * time.Hour)
+	yesterdayStart := todayStart.AddDate(0, 0, -1)
+
+	todayNew, todayReturning, err := h.getOverviewNewReturningCounts(sourceID, todayStart, todayEnd, scope, domain)
+	if err != nil {
+		return nil, err
+	}
+	yestNew, yestReturning, err := h.getOverviewNewReturningCounts(sourceID, yesterdayStart, todayStart, scope, domain)
+	if err != nil {
+		return nil, err
+	}
+	vc := &model.VisitorComparison{
+		TodayNew:       todayNew,
+		TodayReturning: todayReturning,
+		YestNew:        yestNew,
+		YestReturning:  yestReturning,
+	}
+	if total := todayNew + todayReturning; total > 0 {
+		vc.TodayNewPct = float64(todayNew) / float64(total) * 100
+		vc.TodayRetPct = float64(todayReturning) / float64(total) * 100
+	}
+	if total := yestNew + yestReturning; total > 0 {
+		vc.YestNewPct = float64(yestNew) / float64(total) * 100
+		vc.YestRetPct = float64(yestReturning) / float64(total) * 100
+	}
+	return vc, nil
+}
+
+func (h *Handler) getOverviewNewReturningCounts(sourceID uint, start, end time.Time, scope, domain string) (int64, int64, error) {
+	filter := overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}
+	var ipIDs []uint64
+	if err := h.overviewFactQuery(filter, false).
+		Where("f.ip_id <> 0").
+		Distinct("f.ip_id").
+		Pluck("f.ip_id", &ipIDs).Error; err != nil {
+		return 0, 0, err
+	}
+	total := int64(len(ipIDs))
+	if total == 0 {
+		return 0, 0, nil
+	}
+	prevQuery := h.db.Table("nginx_fact_history_v1 f").
+		Where("f.source_id = ? AND f.timestamp < ? AND f.ip_id IN ?", sourceID, start, ipIDs)
+	if strings.TrimSpace(domain) != "" {
+		if h.repo.TableExists("nginx_dim_url") {
+			prevQuery = prevQuery.Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id")
+			prevQuery = applyOverviewDomainFilter(prevQuery, "u", domain)
+		} else {
+			prevQuery = prevQuery.Where("1 = 0")
+		}
+	}
+	prevQuery = applyOverviewFactScope(prevQuery, "f", scope)
+	var returning int64
+	if err := prevQuery.Distinct("f.ip_id").Count(&returning).Error; err != nil {
+		return 0, 0, err
+	}
+	return total - returning, returning, nil
+}
+
+func (h *Handler) getOverviewTopReferers(sourceID uint, start, end time.Time, limit int, scope, domain string) ([]model.RefererItem, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") || !h.repo.TableExists("nginx_dim_referer") {
+		return h.repo.GetTopReferersByVisitors(sourceID, start, end, limit)
+	}
+	type row struct {
+		RefererDomain string
+		Visitors      int64
+	}
+	var rows []row
+	err := h.overviewFactQuery(overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}, false).
+		Select("COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1)) AS referer_domain, COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS visitors").
+		Joins("LEFT JOIN nginx_dim_referer ref ON f.referer_id = ref.id").
+		Where("COALESCE(ref.referer_domain,f.legacy_referer) NOT IN ('','-')").
+		Group("COALESCE(ref.referer_domain,SUBSTRING_INDEX(SUBSTRING_INDEX(f.legacy_referer,'://',-1),'/',1))").
+		Order("visitors DESC").
+		Limit(limit).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.RefererItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, model.RefererItem{Domain: item.RefererDomain, Visitors: item.Visitors})
+	}
+	return items, nil
+}
+
+func (h *Handler) getOverviewTopPages(sourceID uint, start, end time.Time, limit int, scope, domain string) ([]model.PageItem, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") || !h.repo.TableExists("nginx_dim_url") {
+		return h.repo.GetTopVisitedPages(sourceID, start, end, limit)
+	}
+	type row struct {
+		URLNormalized string
+		Count         int64
+	}
+	var rows []row
+	pageExpr := "COALESCE(NULLIF(COALESCE(u.url_normalized,f.legacy_uri), ''), COALESCE(u.url_path,f.legacy_uri), '')"
+	err := h.overviewFactQuery(overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}, true).
+		Select(pageExpr + " AS url_normalized, COUNT(*) AS count").
+		Where(pageExpr + " <> ''").
+		Group(pageExpr).
+		Order("count DESC").
+		Limit(limit).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.PageItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, model.PageItem{Path: item.URLNormalized, Count: item.Count})
+	}
+	return items, nil
+}
+
+func (h *Handler) getOverviewTopEntryPages(sourceID uint, start, end time.Time, limit int, scope, domain string) ([]model.PageItem, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") || !h.repo.TableExists("nginx_dim_url") {
+		return h.repo.GetTopEntryPages(sourceID, start, end, limit)
+	}
+	filter := overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}
+	subQuery := h.overviewFactQuery(filter, false).
+		Select("f.ip_id, MIN(f.timestamp) AS min_ts").
+		Where("f.ip_id <> 0").
+		Group("f.ip_id")
+
+	pageExpr := "COALESCE(NULLIF(COALESCE(u.url_normalized,f.legacy_uri), ''), COALESCE(u.url_path,f.legacy_uri), '')"
+	query := h.db.Table("nginx_fact_history_v1 f").
+		Select(pageExpr+" AS url_normalized, COUNT(*) AS count").
+		Joins("INNER JOIN (?) first_req ON f.ip_id = first_req.ip_id AND f.timestamp = first_req.min_ts", subQuery).
+		Joins("LEFT JOIN nginx_dim_url u ON f.url_id = u.id").
+		Where("f.source_id = ?", sourceID).
+		Where(pageExpr + " <> ''")
+	query = applyOverviewFactScope(query, "f", scope)
+	if strings.TrimSpace(domain) != "" {
+		query = applyOverviewDomainFilter(query, "u", domain)
+	}
+
+	type row struct {
+		URLNormalized string
+		Count         int64
+	}
+	var rows []row
+	if err := query.Group(pageExpr).Order("count DESC").Limit(limit).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	items := make([]model.PageItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, model.PageItem{Path: item.URLNormalized, Count: item.Count})
+	}
+	return items, nil
+}
+
+func (h *Handler) getOverviewGeoStats(sourceID uint, start, end time.Time, geoScope, metricScope, domain string) ([]model.GeoStats, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") || !h.repo.TableExists("nginx_dim_ip") {
+		return h.repo.GetOverviewGeo(sourceID, start, end, geoScope)
+	}
+	selectField := "COALESCE(i.country,f.legacy_country) AS country, COALESCE(i.province,f.legacy_province) AS province"
+	groupField := "COALESCE(i.country,f.legacy_country), COALESCE(i.province,f.legacy_province)"
+	if geoScope == "global" {
+		selectField = "COALESCE(i.country,f.legacy_country) AS country"
+		groupField = "COALESCE(i.country,f.legacy_country)"
+	}
+	type row struct {
+		Country  string
+		Province string
+		Count    int64
+	}
+	var rows []row
+	if err := h.overviewFactQuery(overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: metricScope, domain: domain}, false).
+		Select(selectField + ", COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS count").
+		Joins("LEFT JOIN nginx_dim_ip i ON f.ip_id = i.id").
+		Where("COALESCE(i.country,f.legacy_country) != '' AND COALESCE(i.country,f.legacy_country) IS NOT NULL").
+		Group(groupField).
+		Order("count DESC").
+		Limit(50).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	total := int64(0)
+	for _, item := range rows {
+		total += item.Count
+	}
+	stats := make([]model.GeoStats, 0, len(rows))
+	for _, item := range rows {
+		percent := 0.0
+		if total > 0 {
+			percent = float64(item.Count) / float64(total) * 100
+		}
+		stats = append(stats, model.GeoStats{
+			Country:  item.Country,
+			Province: item.Province,
+			Count:    item.Count,
+			Percent:  percent,
+		})
+	}
+	return stats, nil
+}
+
+func (h *Handler) getOverviewDeviceStats(sourceID uint, start, end time.Time, scope, domain string) ([]model.DeviceStats, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") || !h.repo.TableExists("nginx_dim_user_agent") {
+		return h.repo.GetOverviewDevices(sourceID, start, end)
+	}
+	type row struct {
+		DeviceType string
+		Count      int64
+	}
+	var rows []row
+	deviceExpr := "COALESCE(NULLIF(COALESCE(ua.device_type,f.legacy_device_type), ''), 'unknown')"
+	if err := h.overviewFactQuery(overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}, false).
+		Select(deviceExpr + " AS device_type, COUNT(DISTINCT NULLIF(f.ip_id, 0)) AS count").
+		Joins("LEFT JOIN nginx_dim_user_agent ua ON f.ua_id = ua.id").
+		Group(deviceExpr).
+		Order("count DESC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	total := int64(0)
+	for _, item := range rows {
+		total += item.Count
+	}
+	stats := make([]model.DeviceStats, 0, len(rows))
+	for _, item := range rows {
+		percent := 0.0
+		if total > 0 {
+			percent = float64(item.Count) / float64(total) * 100
+		}
+		stats = append(stats, model.DeviceStats{DeviceType: item.DeviceType, Count: item.Count, Percent: percent})
+	}
+	return stats, nil
+}
+
+func (h *Handler) getOverviewSessionSummary(sourceID uint, start, end time.Time, scope, domain string) (*model.NginxSessionSummary, error) {
+	if !h.repo.TableExists("nginx_fact_access_logs") {
+		return h.repo.GetSessionSummary(sourceID, start, end)
+	}
+	filter := overviewQueryFilter{sourceID: sourceID, start: start, end: end, scope: scope, domain: domain}
+	type row struct {
+		SessionCount       int64
+		BounceCount        int64
+		AvgSessionDuration float64
+		AvgPagesPerSession float64
+		TotalPageViews     int64
+		TotalRequests      int64
+	}
+	sessionSubQuery := h.overviewFactQuery(filter, false).
+		Select(`COALESCE(NULLIF(f.session_id, ''), CONCAT('ip:', f.ip_id)) AS session_key,
+			TIMESTAMPDIFF(SECOND, MIN(f.timestamp), MAX(f.timestamp)) AS duration_sec,
+			SUM(CASE WHEN f.include_in_pv = 1 THEN 1 ELSE 0 END) AS pv_count,
+			COUNT(*) AS request_count`).
+		Group("session_key")
+	var aggregate row
+	if err := h.db.Table("(?) AS sessions", sessionSubQuery).
+		Select(`COUNT(*) AS session_count,
+			SUM(CASE WHEN sessions.pv_count <= 1 THEN 1 ELSE 0 END) AS bounce_count,
+			COALESCE(AVG(sessions.duration_sec), 0) AS avg_session_duration,
+			COALESCE(AVG(sessions.pv_count), 0) AS avg_pages_per_session,
+			COALESCE(SUM(sessions.pv_count), 0) AS total_page_views,
+			COALESCE(SUM(sessions.request_count), 0) AS total_requests`).
+		Scan(&aggregate).Error; err != nil {
+		return nil, err
+	}
+
+	newVisitors, returningVisitors, err := h.getOverviewNewReturningCounts(sourceID, start, end, scope, domain)
+	if err != nil {
+		return nil, err
+	}
+	visitorCount := newVisitors + returningVisitors
+	if visitorCount == 0 {
+		if err := h.overviewFactQuery(filter, false).
+			Where("f.ip_id <> 0").
+			Distinct("f.ip_id").
+			Count(&visitorCount).Error; err != nil {
+			return nil, err
+		}
+	}
+	summary := &model.NginxSessionSummary{
+		SourceID:              sourceID,
+		StartTime:             start,
+		EndTime:               end,
+		SessionCount:          aggregate.SessionCount,
+		VisitorCount:          visitorCount,
+		NewVisitorCount:       newVisitors,
+		ReturningVisitorCount: returningVisitors,
+		BounceCount:           aggregate.BounceCount,
+		AvgSessionDuration:    aggregate.AvgSessionDuration,
+		AvgPagesPerSession:    aggregate.AvgPagesPerSession,
+		TotalPageViews:        aggregate.TotalPageViews,
+		TotalSessionRequests:  aggregate.TotalRequests,
+		TrackedFactCount:      aggregate.TotalRequests,
+	}
+	if summary.SessionCount > 0 {
+		summary.BounceRate = float64(summary.BounceCount) / float64(summary.SessionCount) * 100
+	}
+	if visitorCount > 0 {
+		summary.NewVisitorRate = float64(newVisitors) / float64(visitorCount) * 100
+		summary.ReturningVisitorRate = float64(returningVisitors) / float64(visitorCount) * 100
+	}
+	return summary, nil
 }

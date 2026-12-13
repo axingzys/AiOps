@@ -168,13 +168,8 @@ redis:
 
 desktop:
   enabled: false
-  provider: guacamole
-  public_path: /guacamole/
-  token_ttl_seconds: 30
-  json_secret_key: "baseline-export-secret-key"
-  recording_path: /tmp/guacamole/recordings
-  transfer_root_path: /tmp/guacamole
-  drive_name: OpsHub Files
+  provider: ironrdp
+  recording_path: /tmp/desktop-recordings
   disable_upload: false
   disable_download: false
 

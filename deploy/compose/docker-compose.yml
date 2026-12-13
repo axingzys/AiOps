@@ -60,6 +60,8 @@ services:
       OPSHUB_SERVER_MODE: ${OPSHUB_SERVER_MODE:-release}
       OPSHUB_SERVER_HTTP_PORT: 9876
       OPSHUB_SERVER_JWT_SECRET: ${OPSHUB_SERVER_JWT_SECRET:-opshub-jwt-secret-change-in-production}
+      OPSHUB_AVAILABILITY_CREDENTIAL_ENDPOINTS: ${OPSHUB_AVAILABILITY_CREDENTIAL_ENDPOINTS:-}
+      OPSHUB_AVAILABILITY_PRIVATE_MONITORS: ${OPSHUB_AVAILABILITY_PRIVATE_MONITORS:-}
       OPSHUB_SERVER_EXTERNAL_URL: ${OPSHUB_SERVER_EXTERNAL_URL:-http://localhost:9876}
       OPSHUB_SERVER_FRONTEND_URL: ${OPSHUB_SERVER_FRONTEND_URL:-http://localhost}
       OPSHUB_DATABASE_HOST: mysql
@@ -71,14 +73,17 @@ services:
       OPSHUB_REDIS_PORT: 6379
       OPSHUB_REDIS_PASSWORD: ${REDIS_PASSWORD:-123456}
       OPSHUB_REDIS_DB: ${OPSHUB_REDIS_DB:-0}
+      OPSHUB_CAPABILITY_READONLY_EXECUTOR_CONFIG: /run/secrets/opshub/capability-readonly/executors.json
+      OPSHUB_TRACING_EXTERNAL_SOURCES_CONFIG: ${OPSHUB_TRACING_EXTERNAL_SOURCES_CONFIG:-/run/secrets/opshub/capability-readonly/tempo-sources.json}
+      OPSHUB_CREDENTIAL_KEYRING_FILE: /run/secrets/opshub/credential-keyring.json
+      OPSHUB_CREDENTIAL_LEGACY_KEY: ${OPSHUB_CREDENTIAL_LEGACY_KEY:-}
       OPSHUB_DESKTOP_ENABLED: ${OPSHUB_DESKTOP_ENABLED:-false}
-      OPSHUB_DESKTOP_PROVIDER: guacamole
-      OPSHUB_DESKTOP_PUBLIC_PATH: ${OPSHUB_DESKTOP_PUBLIC_PATH:-/guacamole/}
-      OPSHUB_DESKTOP_TOKEN_TTL_SECONDS: ${OPSHUB_DESKTOP_TOKEN_TTL_SECONDS:-30}
-      OPSHUB_DESKTOP_JSON_SECRET_KEY: ${GUACAMOLE_JSON_SECRET_KEY:-7f2d4a9c1b6e8d0f5a3c7e1b9d4f6a2c}
-      OPSHUB_DESKTOP_RECORDING_PATH: /var/lib/guacamole/recordings
-      OPSHUB_DESKTOP_TRANSFER_ROOT_PATH: /var/lib/guacamole
-      OPSHUB_DESKTOP_DRIVE_NAME: ${OPSHUB_DESKTOP_DRIVE_NAME:-OpsHub Files}
+      OPSHUB_DESKTOP_PROVIDER: ironrdp
+      OPSHUB_DESKTOP_TOKEN_TTL_SECONDS: ${OPSHUB_DESKTOP_TOKEN_TTL_SECONDS:-60}
+      OPSHUB_DESKTOP_GATEWAY_URL: http://desktop-gateway:7171
+      OPSHUB_DESKTOP_GATEWAY_PROVISIONER_PRIVATE_KEY_FILE: /run/secrets/opshub/desktop-gateway/provisioner.key
+      OPSHUB_DESKTOP_GATEWAY_TLS_CA_FILE: ""
+      OPSHUB_DESKTOP_RECORDING_PATH: /app/data/desktop-recordings
       OPSHUB_DESKTOP_DISABLE_UPLOAD: ${OPSHUB_DESKTOP_DISABLE_UPLOAD:-false}
       OPSHUB_DESKTOP_DISABLE_DOWNLOAD: ${OPSHUB_DESKTOP_DISABLE_DOWNLOAD:-false}
       OPSHUB_AGENT_ENABLED: ${OPSHUB_AGENT_ENABLED:-true}
@@ -88,6 +93,7 @@ services:
       OPSHUB_AGENT_BINARY_NAME: ${OPSHUB_AGENT_BINARY_NAME:-opshub-agent}
       OPSHUB_AGENT_SERVICE_PREFIX: ${OPSHUB_AGENT_SERVICE_PREFIX:-opshub-agent}
       OPSHUB_AGENT_REPORT_INTERVAL_SECONDS: ${OPSHUB_AGENT_REPORT_INTERVAL_SECONDS:-60}
+      OPSHUB_AGENT_SITE_GATEWAY_WINDOWS_ONLINE_UPGRADE_ENABLED: ${OPSHUB_AGENT_SITE_GATEWAY_WINDOWS_ONLINE_UPGRADE_ENABLED:-false}
       OPSHUB_TERMINAL_RECORDING_PATH: /app/data/terminal-recordings
       OPSHUB_MONITORING_PROMETHEUS_ENABLED: ${OPSHUB_MONITORING_PROMETHEUS_ENABLED:-false}
       OPSHUB_MONITORING_PROMETHEUS_BASE_URL: ${OPSHUB_MONITORING_PROMETHEUS_BASE_URL:-http://prometheus:9090}
@@ -100,10 +106,20 @@ services:
       OPSHUB_VIRTUALIZATION_SYNC_CONCURRENCY: ${OPSHUB_VIRTUALIZATION_SYNC_CONCURRENCY:-4}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
+      - ${OPSHUB_CAPABILITY_READONLY_DIR:-/etc/opshub/capability-readonly}:/run/secrets/opshub/capability-readonly:ro
       - ./runtime/logs:/app/logs
       - ./runtime/terminal-recordings:/app/data/terminal-recordings
-      - ./runtime/guacamole:/var/lib/guacamole
+      - ./runtime/desktop-recordings:/app/data/desktop-recordings
+      - ./runtime/desktop-gateway/backend:/run/secrets/opshub/desktop-gateway:ro
+      # Keep legacy .guac recordings readable after removing the old services.
+      - ./runtime/guacamole:/var/lib/guacamole:ro
       - ./runtime/prometheus/file_sd:/app/data/prometheus/file_sd
+      - type: bind
+        source: ${OPSHUB_CREDENTIAL_KEYRING_HOST_FILE:-/var/lib/opshub/secrets/credential-keyring.json}
+        target: /run/secrets/opshub/credential-keyring.json
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9876/health >/dev/null || exit 1"]
       interval: 15s
@@ -134,33 +150,32 @@ services:
     networks:
       - opshub-network
 
-  guacd:
-    profiles: ["desktop"]
-    image: ${GUACD_IMAGE:-guacamole/guacd:1.6.0}
+  desktop-gateway:
+    profiles: [desktop]
+    image: ${DESKTOP_GATEWAY_IMAGE:-devolutions/devolutions-gateway:2026.3.2}
     restart: unless-stopped
-    volumes:
-      - ./runtime/guacamole:/var/lib/guacamole
-    networks:
-      - opshub-network
-
-  guacamole:
-    profiles: ["desktop"]
-    image: ${GUACAMOLE_IMAGE:-guacamole/guacamole:1.6.0}
-    restart: unless-stopped
-    depends_on:
-      - guacd
-    ports:
-      - "${GUACAMOLE_PORT:-18080}:8080"
+    entrypoint: ["/opt/devolutions/gateway/devolutions-gateway"]
     environment:
-      GUACD_HOSTNAME: guacd
-      JSON_ENABLED: "true"
-      JSON_SECRET_KEY: ${GUACAMOLE_JSON_SECRET_KEY:-7f2d4a9c1b6e8d0f5a3c7e1b9d4f6a2c}
-      RECORDING_SEARCH_PATH: /var/lib/guacamole/recordings
+      DGATEWAY_CONFIG_PATH: /var/lib/devolutions-gateway
       TZ: ${TZ:-Asia/Shanghai}
+    # The browser reaches this service only through the authenticated backend.
+    # Deliberately no host ports and no standalone Gateway web application.
     volumes:
-      - ./runtime/guacamole:/var/lib/guacamole
-    networks:
-      - opshub-network
+      - ./runtime/desktop-gateway/gateway:/etc/devolutions-gateway:ro
+      - ./runtime/desktop-gateway/state:/var/lib/devolutions-gateway
+      - type: bind
+        source: ./runtime/desktop-gateway/gateway/gateway.json
+        target: /var/lib/devolutions-gateway/gateway.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7171/jet/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [opshub-network]
 
   prometheus:
     profiles: ["monitoring"]
@@ -174,7 +189,7 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./runtime/prometheus/file_sd:/etc/prometheus/file_sd

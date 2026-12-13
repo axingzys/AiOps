@@ -21,11 +21,29 @@ package asset
 
 import "gorm.io/gorm"
 
+const (
+	AssetGroupCategoryGeneral  = "general"
+	AssetGroupCategoryRack     = "rack"
+	AssetGroupCategorySite     = "site"
+	AssetGroupCategoryCloud    = "cloud"
+	AssetGroupCategoryBusiness = "business"
+)
+
+func NormalizeAssetGroupCategory(raw string) string {
+	switch raw {
+	case AssetGroupCategoryRack, AssetGroupCategorySite, AssetGroupCategoryCloud, AssetGroupCategoryBusiness:
+		return raw
+	default:
+		return AssetGroupCategoryGeneral
+	}
+}
+
 // AssetGroup 资产分组表（支持多级分组）
 type AssetGroup struct {
 	gorm.Model
 	Name        string        `gorm:"type:varchar(100);not null;comment:分组名称" json:"name"`
 	Code        string        `gorm:"type:varchar(50);uniqueIndex;comment:分组编码" json:"code"`
+	Category    string        `gorm:"column:category;type:varchar(32);not null;default:'general';comment:分组类型 general/rack/site/cloud/business" json:"category"`
 	ParentID    uint          `gorm:"column:parent_id;default:0;comment:父分组ID" json:"parentId"`
 	Parent      *AssetGroup   `gorm:"-" json:"parent,omitempty"`
 	Children    []*AssetGroup `gorm:"-" json:"children,omitempty"`
@@ -38,39 +56,71 @@ type AssetGroup struct {
 // AssetGroupRequest 资产分组请求
 type AssetGroupRequest struct {
 	ID          uint   `json:"id"`
-	ParentID    uint   `json:"parentId"`
-	Name        string `json:"name" binding:"required,min=2,max=100"`
-	Code        string `json:"code" binding:"required,min=2,max=50"`
+	ParentID    *uint  `json:"parentId"`
+	Name        string `json:"name" binding:"required,min=1,max=100"`
+	Code        string `json:"code" binding:"omitempty,max=50"`
+	Category    string `json:"category" binding:"omitempty,max=32"`
 	Description string `json:"description"`
 	Sort        int    `json:"sort"`
-	Status      int    `json:"status" binding:"required"`
+	Status      *int   `json:"status"`
+}
+
+// AssetGroupReorderRequest 资产分组拖拽/调序请求
+type AssetGroupReorderRequest struct {
+	ID                uint   `json:"id" binding:"required"`
+	ParentID          uint   `json:"parentId"`
+	OrderedSiblingIDs []uint `json:"orderedSiblingIds"`
+}
+
+// AssetGroupDeleteOptions 删除资产分组时的主机处理选项
+type AssetGroupDeleteOptions struct {
+	RelocateHosts bool
+	TargetGroupID uint
 }
 
 // ToModel 转换为AssetGroup模型
 func (r *AssetGroupRequest) ToModel() *AssetGroup {
+	var parentID uint
+	if r.ParentID != nil {
+		parentID = *r.ParentID
+	}
+	status := 1
+	if r.Status != nil {
+		status = *r.Status
+	}
 	return &AssetGroup{
 		Model:       gorm.Model{ID: r.ID},
 		Name:        r.Name,
 		Code:        r.Code,
-		ParentID:    r.ParentID,
+		Category:    r.Category,
+		ParentID:    parentID,
 		Description: r.Description,
 		Sort:        r.Sort,
-		Status:      r.Status,
+		Status:      status,
 	}
 }
 
 // AssetGroupInfoVO 资产分组信息VO
 type AssetGroupInfoVO struct {
-	ID          uint                 `json:"id"`
-	ParentID    uint                 `json:"parentId"`
-	Name        string               `json:"name"`
-	Code        string               `json:"code"`
-	Description string               `json:"description"`
-	Sort        int                  `json:"sort"`
-	Status      int                  `json:"status"`
-	HostCount   int                  `json:"hostCount"`
-	CreateTime  string               `json:"createTime"`
-	Children    []*AssetGroupInfoVO  `json:"children,omitempty"`
+	ID              uint                `json:"id"`
+	ParentID        uint                `json:"parentId"`
+	Name            string              `json:"name"`
+	Code            string              `json:"code"`
+	Category        string              `json:"category"`
+	Description     string              `json:"description"`
+	Sort            int                 `json:"sort"`
+	Status          int                 `json:"status"`
+	HostCount       int                 `json:"hostCount"`
+	DirectHostCount int                 `json:"directHostCount"`
+	CreateTime      string              `json:"createTime"`
+	Children        []*AssetGroupInfoVO `json:"children,omitempty"`
+}
+
+type AssetGroupNavigationVO struct {
+	Groups             []*AssetGroupInfoVO `json:"groups"`
+	HostCount          int                 `json:"hostCount"`
+	UngroupedHostCount int                 `json:"ungroupedHostCount"`
+	CanManageGroups    bool                `json:"canManageGroups"`
 }
 
 // AssetGroupParentOptionVO 资产分组父级选项VO（用于级联选择器）

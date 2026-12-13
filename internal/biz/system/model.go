@@ -84,40 +84,40 @@ const (
 	ConfigKeyPrometheusRetentionDays = "prometheus_retention_days"
 
 	// 日志策略配置
-	ConfigKeyAuditLogEnabled              = "audit_log_enabled"
-	ConfigKeyAuditLogRetentionDays        = "audit_log_retention_days"
-	ConfigKeyAuditLogAutoCleanupEnabled   = "audit_log_auto_cleanup_enabled"
-	ConfigKeyAuditLogExcludedPathPrefixes = "audit_log_excluded_path_prefixes"
+	ConfigKeyAuditLogEnabled                = "audit_log_enabled"
+	ConfigKeyAuditLogCriticalRetentionDays  = "audit_log_critical_retention_days"
+	ConfigKeyAuditLogTransportRetentionDays = "audit_log_transport_retention_days"
+	ConfigKeyAuditLogRetentionDays          = "audit_log_retention_days"
+	ConfigKeyAuditLogAutoCleanupEnabled     = "audit_log_auto_cleanup_enabled"
+	ConfigKeyAuditLogExcludedPathPrefixes   = "audit_log_excluded_path_prefixes"
 
 	// 数据库配置
-	ConfigKeyDatabaseWriteEnabled               = "database_write_enabled"
-	ConfigKeyDatabaseWriteExplainEnabled        = "database_write_explain_enabled"
-	ConfigKeyDatabaseDDLEnabled                 = "database_ddl_enabled"
-	ConfigKeyDatabaseDDLHighRiskRequiresConfirm = "database_ddl_high_risk_requires_confirm"
-	ConfigKeyDatabaseDDLReasonRequired          = "database_ddl_reason_required"
-	ConfigKeyDatabaseDDLRequireBackupHint       = "database_ddl_require_backup_hint"
-	ConfigKeyDatabaseHighRiskRequiresConfirm    = "database_high_risk_requires_confirm"
-	ConfigKeyDatabaseOperationReasonRequired    = "database_operation_reason_required"
-	ConfigKeyDatabaseMaxAffectedRows            = "database_max_affected_rows"
-	ConfigKeyDatabaseDefaultBackupRetentionDays = "database_default_backup_retention_days"
-	ConfigKeyDatabaseBackupStoragePath          = "database_backup_storage_path"
-	ConfigKeyDatabaseInstancePermissionMode     = "database_instance_permission_mode"
-
-	// 消息队列配置
-	ConfigKeyMessageQueueHighRiskEnabled         = "messageQueueHighRiskEnabled"
-	ConfigKeyMessageQueueOperationReasonRequired = "messageQueueOperationReasonRequired"
-	ConfigKeyMessageQueueOperationMaxMetadataAge = "messageQueueOperationMaxMetadataAgeMinutes"
+	ConfigKeyDatabaseWriteEnabled                         = "database_write_enabled"
+	ConfigKeyDatabaseWriteExplainEnabled                  = "database_write_explain_enabled"
+	ConfigKeyDatabaseDDLEnabled                           = "database_ddl_enabled"
+	ConfigKeyDatabaseDDLHighRiskRequiresConfirm           = "database_ddl_high_risk_requires_confirm"
+	ConfigKeyDatabaseDDLReasonRequired                    = "database_ddl_reason_required"
+	ConfigKeyDatabaseDDLRequireBackupHint                 = "database_ddl_require_backup_hint"
+	ConfigKeyDatabaseHighRiskRequiresConfirm              = "database_high_risk_requires_confirm"
+	ConfigKeyDatabaseOperationReasonRequired              = "database_operation_reason_required"
+	ConfigKeyDatabaseMaxAffectedRows                      = "database_max_affected_rows"
+	ConfigKeyDatabaseDefaultBackupRetentionDays           = "database_default_backup_retention_days"
+	ConfigKeyDatabaseBackupStoragePath                    = "database_backup_storage_path"
+	ConfigKeyDatabaseInstancePermissionMode               = "database_instance_permission_mode"
+	ConfigKeyDatabaseReplicationCheckCleanupEnabled       = "database_replication_check_cleanup_enabled"
+	ConfigKeyDatabaseReplicationCheckRoutineRetentionDays = "database_replication_check_routine_retention_days"
+	ConfigKeyDatabaseReplicationCheckCleanupBatchSize     = "database_replication_check_cleanup_batch_size"
+	ConfigKeyDatabaseReplicationCheckCleanupMaxBatches    = "database_replication_check_cleanup_max_batches"
 )
 
 // ConfigGroup 配置分组常量
 const (
-	ConfigGroupBasic        = "basic"
-	ConfigGroupSecurity     = "security"
-	ConfigGroupLDAP         = "ldap"
-	ConfigGroupMonitoring   = "monitoring"
-	ConfigGroupAuditLog     = "audit_log"
-	ConfigGroupDatabase     = "database"
-	ConfigGroupMessageQueue = "messagequeue"
+	ConfigGroupBasic      = "basic"
+	ConfigGroupSecurity   = "security"
+	ConfigGroupLDAP       = "ldap"
+	ConfigGroupMonitoring = "monitoring"
+	ConfigGroupAuditLog   = "audit_log"
+	ConfigGroupDatabase   = "database"
 )
 
 const defaultAuditLogExcludedPathPrefixesJSON = `["/metrics","/api/v1/public/agents/report","/api/v1/public/agents/echo-ip","/api/v1/public/databases/runner-agents/"]`
@@ -217,7 +217,7 @@ var DefaultConfigs = map[string]SysConfig{
 	},
 	ConfigKeyPrometheusRetentionDays: {
 		Key:    ConfigKeyPrometheusRetentionDays,
-		Value:  "15",
+		Value:  "30",
 		Type:   "int",
 		Group:  ConfigGroupMonitoring,
 		Remark: "Prometheus监控数据目标保留天数",
@@ -236,6 +236,10 @@ var DefaultConfigs = map[string]SysConfig{
 		Group:  ConfigGroupAuditLog,
 		Remark: "操作日志保留天数",
 	},
+	ConfigKeyAuditLogCriticalRetentionDays:  {Key: ConfigKeyAuditLogCriticalRetentionDays, Value: "90", Type: "int", Group: ConfigGroupAuditLog, Remark: "关键操作与异常审计保留天数"},
+	ConfigKeyAuditLogTransportRetentionDays: {Key: ConfigKeyAuditLogTransportRetentionDays, Value: "7", Type: "int", Group: ConfigGroupAuditLog, Remark: "历史成功机器传输审计保留天数"},
+	"log_retention_deletion_enabled":        {Key: "log_retention_deletion_enabled", Value: "false", Type: "bool", Group: ConfigGroupAuditLog, Remark: "历史日志删除执行开关（需审阅预览后另行开启）"},
+
 	ConfigKeyAuditLogAutoCleanupEnabled: {
 		Key:    ConfigKeyAuditLogAutoCleanupEnabled,
 		Value:  "true",
@@ -329,31 +333,38 @@ var DefaultConfigs = map[string]SysConfig{
 	},
 	ConfigKeyDatabaseInstancePermissionMode: {
 		Key:    ConfigKeyDatabaseInstancePermissionMode,
-		Value:  "compat",
+		Value:  "auto_compat",
 		Type:   "string",
 		Group:  ConfigGroupDatabase,
-		Remark: "数据库实例对象权限模式：compat兼容模式，whitelist白名单模式",
+		Remark: "数据库实例对象权限模式：open_compat 开放兼容、auto_compat 自动兼容、whitelist 白名单",
 	},
-	ConfigKeyMessageQueueHighRiskEnabled: {
-		Key:    ConfigKeyMessageQueueHighRiskEnabled,
+	ConfigKeyDatabaseReplicationCheckRoutineRetentionDays: {
+		Key:    ConfigKeyDatabaseReplicationCheckRoutineRetentionDays,
+		Value:  "3",
+		Type:   "int",
+		Group:  ConfigGroupDatabase,
+		Remark: "数据库复制状态正常高频采集记录保留天数",
+	},
+	ConfigKeyDatabaseReplicationCheckCleanupEnabled: {
+		Key:    ConfigKeyDatabaseReplicationCheckCleanupEnabled,
 		Value:  "false",
 		Type:   "bool",
-		Group:  ConfigGroupMessageQueue,
-		Remark: "MQ高危操作总开关",
+		Group:  ConfigGroupDatabase,
+		Remark: "是否启用数据库复制状态正常高频采集记录清理（默认关闭）",
 	},
-	ConfigKeyMessageQueueOperationReasonRequired: {
-		Key:    ConfigKeyMessageQueueOperationReasonRequired,
-		Value:  "true",
-		Type:   "bool",
-		Group:  ConfigGroupMessageQueue,
-		Remark: "MQ高危操作是否要求填写原因",
-	},
-	ConfigKeyMessageQueueOperationMaxMetadataAge: {
-		Key:    ConfigKeyMessageQueueOperationMaxMetadataAge,
-		Value:  "30",
+	ConfigKeyDatabaseReplicationCheckCleanupBatchSize: {
+		Key:    ConfigKeyDatabaseReplicationCheckCleanupBatchSize,
+		Value:  "500",
 		Type:   "int",
-		Group:  ConfigGroupMessageQueue,
-		Remark: "MQ资源操作允许的最大元数据年龄(分钟)",
+		Group:  ConfigGroupDatabase,
+		Remark: "数据库复制状态历史清理单批最大记录数",
+	},
+	ConfigKeyDatabaseReplicationCheckCleanupMaxBatches: {
+		Key:    ConfigKeyDatabaseReplicationCheckCleanupMaxBatches,
+		Value:  "20",
+		Type:   "int",
+		Group:  ConfigGroupDatabase,
+		Remark: "数据库复制状态历史清理单轮最大批次数",
 	},
 }
 
@@ -387,26 +398,32 @@ type MonitoringConfig struct {
 
 // AuditLogConfig 操作日志策略配置响应结构
 type AuditLogConfig struct {
-	Enabled              bool     `json:"enabled"`
-	RetentionDays        int      `json:"retentionDays"`
-	AutoCleanupEnabled   bool     `json:"autoCleanupEnabled"`
-	ExcludedPathPrefixes []string `json:"excludedPathPrefixes"`
+	Enabled                bool     `json:"enabled"`
+	RetentionDays          int      `json:"retentionDays"`
+	CriticalRetentionDays  int      `json:"criticalRetentionDays"`
+	TransportRetentionDays int      `json:"transportRetentionDays"`
+	AutoCleanupEnabled     bool     `json:"autoCleanupEnabled"`
+	ExcludedPathPrefixes   []string `json:"excludedPathPrefixes"`
 }
 
 // DatabaseConfig 数据库配置响应结构
 type DatabaseConfig struct {
-	WriteEnabled               bool   `json:"writeEnabled"`
-	WriteExplainEnabled        bool   `json:"writeExplainEnabled"`
-	DDLEnabled                 bool   `json:"ddlEnabled"`
-	DDLHighRiskRequiresConfirm bool   `json:"ddlHighRiskRequiresConfirm"`
-	DDLReasonRequired          bool   `json:"ddlReasonRequired"`
-	DDLRequireBackupHint       bool   `json:"ddlRequireBackupHint"`
-	HighRiskRequiresConfirm    bool   `json:"highRiskRequiresConfirm"`
-	OperationReasonRequired    bool   `json:"operationReasonRequired"`
-	MaxAffectedRows            int    `json:"maxAffectedRows"`
-	DefaultBackupRetentionDays int    `json:"defaultBackupRetentionDays"`
-	BackupStoragePath          string `json:"backupStoragePath"`
-	InstancePermissionMode     string `json:"instancePermissionMode"`
+	WriteEnabled                         bool   `json:"writeEnabled"`
+	WriteExplainEnabled                  bool   `json:"writeExplainEnabled"`
+	DDLEnabled                           bool   `json:"ddlEnabled"`
+	DDLHighRiskRequiresConfirm           bool   `json:"ddlHighRiskRequiresConfirm"`
+	DDLReasonRequired                    bool   `json:"ddlReasonRequired"`
+	DDLRequireBackupHint                 bool   `json:"ddlRequireBackupHint"`
+	HighRiskRequiresConfirm              bool   `json:"highRiskRequiresConfirm"`
+	OperationReasonRequired              bool   `json:"operationReasonRequired"`
+	MaxAffectedRows                      int    `json:"maxAffectedRows"`
+	DefaultBackupRetentionDays           int    `json:"defaultBackupRetentionDays"`
+	BackupStoragePath                    string `json:"backupStoragePath"`
+	InstancePermissionMode               string `json:"instancePermissionMode"`
+	ReplicationCheckCleanupEnabled       bool   `json:"replicationCheckCleanupEnabled"`
+	ReplicationCheckRoutineRetentionDays int    `json:"replicationCheckRoutineRetentionDays"`
+	ReplicationCheckCleanupBatchSize     int    `json:"replicationCheckCleanupBatchSize"`
+	ReplicationCheckCleanupMaxBatches    int    `json:"replicationCheckCleanupMaxBatches"`
 }
 
 // LDAPConfig LDAP配置结构

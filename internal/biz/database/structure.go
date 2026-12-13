@@ -8,6 +8,7 @@ import (
 )
 
 type DatabaseTableDDLVO struct {
+	DatabaseName   string `json:"databaseName"`
 	InstanceID     uint   `json:"instanceId"`
 	InstanceName   string `json:"instanceName"`
 	DBType         string `json:"dbType"`
@@ -27,6 +28,7 @@ type DatabaseTableDDLVO struct {
 }
 
 type DatabaseTableDictionaryVO struct {
+	DatabaseName string                          `json:"databaseName"`
 	InstanceID   uint                            `json:"instanceId"`
 	InstanceName string                          `json:"instanceName"`
 	DBType       string                          `json:"dbType"`
@@ -38,6 +40,7 @@ type DatabaseTableDictionaryVO struct {
 }
 
 type DatabaseTableDictionaryRowVO struct {
+	DatabaseName   string `json:"databaseName"`
 	SchemaName     string `json:"schemaName"`
 	TableName      string `json:"tableName"`
 	TableType      string `json:"tableType"`
@@ -67,6 +70,10 @@ func (uc *UseCase) GetTableDDL(ctx context.Context, instanceID uint, schemaName,
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return nil, fmt.Errorf("Redis Key 不支持 DDL 预览")
 	}
@@ -85,6 +92,7 @@ func (uc *UseCase) GetTableDDL(ctx context.Context, instanceID uint, schemaName,
 
 	return &DatabaseTableDDLVO{
 		InstanceID:     instance.ID,
+		DatabaseName:   instance.ConnectionDatabase,
 		InstanceName:   instance.Name,
 		DBType:         instance.DBType,
 		DBTypeText:     DBTypeText(instance.DBType),
@@ -108,6 +116,10 @@ func (uc *UseCase) GetTableDictionary(ctx context.Context, instanceID uint, sche
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	return uc.getTableDictionaryWithInstance(ctx, instance, schemaName, tableName)
 }
 
@@ -115,6 +127,10 @@ func (uc *UseCase) ExportTableDictionary(ctx context.Context, instanceID uint, s
 	instance, err := uc.instanceRepo.GetByID(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
+	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
 	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return nil, fmt.Errorf("Redis Key 不支持数据字典导出")
@@ -124,6 +140,7 @@ func (uc *UseCase) ExportTableDictionary(ctx context.Context, instanceID uint, s
 	auditSQLText := buildMetadataExportAuditSQL(requestedSchema, tableName)
 	audit := &DatabaseQueryAudit{
 		InstanceID:     instance.ID,
+		DatabaseName:   instance.ConnectionDatabase,
 		SchemaName:     requestedSchema,
 		OperatorID:     operator.ID,
 		OperatorName:   trimText(operator.Username, 100),
@@ -182,6 +199,7 @@ func (uc *UseCase) getTableDictionaryWithInstance(ctx context.Context, instance 
 	rows := make([]*DatabaseTableDictionaryRowVO, 0, len(columns))
 	for _, column := range columns {
 		rows = append(rows, &DatabaseTableDictionaryRowVO{
+			DatabaseName:   instance.ConnectionDatabase,
 			SchemaName:     table.SchemaName,
 			TableName:      table.Name,
 			TableType:      table.TableType,
@@ -204,6 +222,7 @@ func (uc *UseCase) getTableDictionaryWithInstance(ctx context.Context, instance 
 
 	return &DatabaseTableDictionaryVO{
 		InstanceID:   instance.ID,
+		DatabaseName: instance.ConnectionDatabase,
 		InstanceName: instance.Name,
 		DBType:       instance.DBType,
 		DBTypeText:   DBTypeText(instance.DBType),

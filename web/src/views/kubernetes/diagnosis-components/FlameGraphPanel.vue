@@ -14,7 +14,7 @@
         <div class="toolbar-row">
           <div class="input-group">
             <span class="input-label">采样事件</span>
-            <el-select v-model="eventType" size="small" style="width: 120px">
+            <el-select :disabled="loading" v-model="eventType" size="small" style="width: 120px">
               <el-option label="CPU" value="cpu" />
               <el-option label="内存分配" value="alloc" />
               <el-option label="锁竞争" value="lock" />
@@ -26,39 +26,16 @@
             <span class="input-label">采样时长</span>
             <el-input-number
               v-model="duration"
+              :disabled="loading"
               :min="5"
-              :max="300"
+              :max="120"
               size="small"
               style="width: 120px"
             />
             <span class="input-suffix">秒</span>
           </div>
 
-          <div class="input-group">
-            <span class="input-label">线程ID</span>
-            <el-select
-              v-model="threadId"
-              placeholder="可选，采样指定线程"
-              size="small"
-              style="width: 200px"
-              clearable
-              filterable
-              :loading="loadingThreads"
-              @focus="loadThreadListForSelect"
-            >
-              <el-option
-                v-for="thread in threadOptions"
-                :key="thread.id"
-                :label="`${thread.id} - ${thread.name}`"
-                :value="thread.id"
-              >
-                <span style="float: left">{{ thread.id }}</span>
-                <span style="float: right; color: #8492a6; font-size: 12px; max-width: 150px; overflow: hidden; text-overflow: ellipsis;">{{ thread.name }}</span>
-              </el-option>
-            </el-select>
-          </div>
-
-          <el-checkbox v-model="includeThreads" size="small">
+          <el-checkbox :disabled="loading" v-model="includeThreads" size="small">
             按线程分组
           </el-checkbox>
 
@@ -76,11 +53,11 @@
           <el-button
             size="small"
             @click="stopProfiling"
-            :disabled="!loading"
+            :disabled="!loading || stopping"
             type="danger"
           >
             <el-icon><VideoPause /></el-icon>
-            停止
+            {{ stopping ? '停止中' : '停止' }}
           </el-button>
         </div>
 
@@ -129,13 +106,13 @@
           style="margin: 12px"
         >
           <template #default>
-            <div>采样期间没有捕获到 CPU 活动，可能的原因：</div>
+            <div>采样期间没有捕获到所选事件，可能的原因：</div>
             <ul style="margin: 8px 0 0 20px; padding: 0;">
-              <li>指定的线程在采样期间处于空闲状态</li>
+              <li>应用在采样期间处于空闲状态</li>
               <li>采样时长太短</li>
               <li>应用在采样期间没有活动</li>
             </ul>
-            <div style="margin-top: 8px;">建议：清空「线程ID」字段，采样所有线程试试</div>
+            <div style="margin-top: 8px;">建议：增加采样时长或选择 Wall Clock 事件重试</div>
           </template>
         </el-alert>
         <div class="flame-graph-container">
@@ -208,7 +185,7 @@ import {
   InfoFilled,
   Histogram
 } from '@element-plus/icons-vue'
-import { generateFlameGraph, getThreadList } from '@/api/arthas'
+import { generateFlameGraph, stopArthasTask, newArthasTaskId, arthasErrorMessage } from '@/api/arthas'
 
 const props = defineProps<{
   clusterId: number | null
@@ -216,13 +193,13 @@ const props = defineProps<{
   pod: string
   container: string
   processId: string
+  podUid?: string
   attached: boolean
 }>()
 
 const loading = ref(false)
 const duration = ref(30)
 const eventType = ref('cpu')
-const threadId = ref('')
 const includeThreads = ref(false)
 const flameGraphHtml = ref('')
 const errorMessage = ref('')
@@ -230,8 +207,9 @@ const countdown = ref(0)
 const lastDuration = ref(0)
 const flameIframe = ref<HTMLIFrameElement | null>(null)
 const isEmptyFlameGraph = ref(false)
-const loadingThreads = ref(false)
-const threadOptions = ref<{id: string; name: string}[]>([])
+const stopping = ref(false)
+let taskId = '', generation = 0
+let requestAbort: AbortController | null = null
 
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 
@@ -257,173 +235,58 @@ const formatProgress = (percentage: number) => {
   return `${percentage}%`
 }
 
-// 加载线程列表供选择
-const loadThreadListForSelect = async () => {
-  if (threadOptions.value.length > 0 || loadingThreads.value) {
-    return // 已加载或正在加载
-  }
-
-  if (!props.clusterId || !props.namespace || !props.pod || !props.container) {
-    return
-  }
-
-  loadingThreads.value = true
-  try {
-    const res = await getThreadList({
-      clusterId: props.clusterId,
-      namespace: props.namespace,
-      pod: props.pod,
-      container: props.container,
-      processId: props.processId
-    })
-
-    const output = typeof res === 'string' ? res : (res?.data || '')
-    threadOptions.value = parseThreadListOutput(output)
-  } catch (error) {
-  } finally {
-    loadingThreads.value = false
-  }
+function clearTimer() { if (countdownTimer) clearInterval(countdownTimer); countdownTimer = null }
+function dispose() {
+  generation++
+  if (taskId) void stopArthasTask(taskId).catch(() => {})
+  requestAbort?.abort(); requestAbort = null; taskId = ''
+  clearTimer(); loading.value = false; stopping.value = false
 }
-
-// 解析线程列表输出
-const parseThreadListOutput = (output: string): {id: string; name: string}[] => {
-  const threads: {id: string; name: string}[] = []
-  const lines = output.split('\n')
-
-  let headerFound = false
-  for (const line of lines) {
-    const trimmedLine = line.trim()
-      .replace(/\x1b\[[0-9;]*m/g, '')
-      .replace(/\x1b\[[0-9;]*m/g, '')
-
-    if (!trimmedLine || trimmedLine.startsWith('[INFO]') || trimmedLine.startsWith('[arthas@')) {
-      continue
-    }
-
-    if (trimmedLine.startsWith('ID') && trimmedLine.includes('NAME')) {
-      headerFound = true
-      continue
-    }
-
-    if (headerFound) {
-      const parts = trimmedLine.split(/\s+/)
-      if (parts.length >= 5) {
-        const id = parts[0]
-        if (!/^\d+$/.test(id)) continue
-
-        // 从后往前解析，获取线程名
-        const n = parts.length
-        const name = parts.slice(1, n - 8).join(' ') || parts[1] || `Thread-${id}`
-
-        threads.push({ id, name })
-      }
-    }
-  }
-
-  return threads
-}
-
-// 开始采样
 const startProfiling = async () => {
-  if (!props.clusterId || !props.namespace || !props.pod || !props.container) {
-    ElMessage.warning('请先选择完整的Pod信息')
-    return
+  if (!props.attached || !props.clusterId || !props.namespace || !props.pod || !props.container) {
+    ElMessage.warning('请先选择进程并连接'); return
   }
-
-  loading.value = true
-  errorMessage.value = ''
-  flameGraphHtml.value = ''
-  isEmptyFlameGraph.value = false
-  countdown.value = duration.value
-  lastDuration.value = duration.value
-
-  // 启动倒计时
-  countdownTimer = setInterval(() => {
-    if (countdown.value > 0) {
-      countdown.value--
-    }
-  }, 1000)
-
+  if (loading.value) return
+  const ticket = ++generation
+  const id = newArthasTaskId(); taskId = id
+  const controller = new AbortController(); requestAbort = controller
+  loading.value = true; stopping.value = false; errorMessage.value = ''; flameGraphHtml.value = ''
+  isEmptyFlameGraph.value = false; countdown.value = duration.value; lastDuration.value = duration.value
+  countdownTimer = setInterval(() => { if (countdown.value > 0) countdown.value-- }, 1000)
   try {
-    const params: any = {
-      clusterId: props.clusterId,
-      namespace: props.namespace,
-      pod: props.pod,
-      container: props.container,
-      processId: props.processId,
-      duration: String(duration.value),
-      event: eventType.value
-    }
-
-    if (threadId.value) {
-      params.threadId = threadId.value
-    }
-
-    if (includeThreads.value) {
-      params.includeThreads = 'true'
-    }
-
-    const res = await generateFlameGraph(params)
+    const res = await generateFlameGraph({
+      clusterId: props.clusterId, namespace: props.namespace, pod: props.pod, container: props.container,
+      processId: props.processId, podUid: props.podUid, taskId: id,
+      duration: String(duration.value), event: eventType.value, includeThreads: String(includeThreads.value)
+    }, controller.signal)
+    if (ticket !== generation) return
     const output = typeof res === 'string' ? res : (res?.data || '')
-
-    // 提取 HTML 内容
-    const htmlContent = extractHtmlContent(output)
-
-    if (htmlContent) {
-      // 检查火焰图是否有实际数据（不只是空的头部）
-      // async-profiler 生成的空火焰图只有头部，没有实际的火焰堆栈数据
-      const hasData = htmlContent.includes('<rect') ||
-                      htmlContent.includes('samples') ||
-                      (htmlContent.includes('title') && htmlContent.length > 5000)
-
-      flameGraphHtml.value = htmlContent
-
-      if (!hasData && htmlContent.length < 3000) {
-        // 火焰图可能是空的
-        isEmptyFlameGraph.value = true
-        ElMessage.warning('火焰图生成成功，但采样数据为空')
-      } else {
-        isEmptyFlameGraph.value = false
-        ElMessage.success('火焰图生成成功')
-      }
-    } else {
-      // 检查输出中是否有错误信息
-      const cleanedOutput = output
-        .replace(/\x1b\[[0-9;]*m/g, '')
-        .replace(/\x1b\[[0-9;]*m/g, '')
-
-      if (cleanedOutput.includes('[ERROR]')) {
-        // 提取错误信息
-        const errorMatch = cleanedOutput.match(/\[ERROR\][^\n]+/)
-        errorMessage.value = errorMatch ? errorMatch[0] : '生成火焰图失败，请查看控制台日志'
-      } else if (cleanedOutput.includes('profiler not started')) {
-        errorMessage.value = 'Profiler 未启动，请检查进程是否支持 async-profiler'
-      } else if (cleanedOutput.includes('Cannot attach to process')) {
-        errorMessage.value = '无法附加到进程，请检查进程 ID 是否正确'
-      } else {
-        errorMessage.value = '未能生成火焰图，可能采样时间太短或进程活动不足'
-      }
-    }
+    const html = extractHtmlContent(output)
+    if (!html) { errorMessage.value = '服务端未返回有效火焰图'; return }
+    flameGraphHtml.value = html
+    isEmptyFlameGraph.value = !html.includes('samples') && !html.includes('<rect') && html.length < 3000
+    ElMessage.success(stopping.value ? '采样已停止，已返回当前结果' : '火焰图生成成功')
   } catch (error: any) {
-    errorMessage.value = '生成火焰图失败: ' + (error.message || '未知错误')
+    if (ticket !== generation || controller.signal.aborted) return
+    const message = arthasErrorMessage(error)
+    if (stopping.value && message.includes('采样已停止')) ElMessage.info(message)
+    else errorMessage.value = message
   } finally {
-    loading.value = false
-    if (countdownTimer) {
-      clearInterval(countdownTimer)
-      countdownTimer = null
-    }
+    if (ticket === generation) { clearTimer(); loading.value = false; stopping.value = false; taskId = ''; requestAbort = null }
   }
 }
-
-// 停止采样
-const stopProfiling = () => {
-  // 目前只是清理状态，实际的profiler停止需要后端支持
-  loading.value = false
-  if (countdownTimer) {
-    clearInterval(countdownTimer)
-    countdownTimer = null
+const stopProfiling = async () => {
+  if (!taskId || stopping.value) return
+  stopping.value = true
+  const ticket = generation
+  try { await stopArthasTask(taskId) }
+  catch (error: any) {
+    if (ticket === generation && loading.value) {
+      errorMessage.value = arthasErrorMessage(error); stopping.value = false
+      // A request that has not registered yet is cancelled through its HTTP context.
+      if (error?.response?.status === 404) requestAbort?.abort()
+    }
   }
-  ElMessage.info('采样已中断')
 }
 
 // 从输出中提取 HTML 内容
@@ -500,20 +363,9 @@ const downloadHtml = () => {
   URL.revokeObjectURL(url)
 }
 
-// 清理
-onUnmounted(() => {
-  if (countdownTimer) {
-    clearInterval(countdownTimer)
-  }
-})
-
-watch(() => props.attached, (newVal) => {
-  if (!newVal) {
-    flameGraphHtml.value = ''
-    errorMessage.value = ''
-    isEmptyFlameGraph.value = false
-    threadOptions.value = []
-  }
+onUnmounted(dispose)
+watch(() => [props.attached, props.clusterId, props.namespace, props.pod, props.podUid, props.container, props.processId], () => {
+  dispose(); flameGraphHtml.value = ''; errorMessage.value = ''; isEmptyFlameGraph.value = false
 })
 </script>
 

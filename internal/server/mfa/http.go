@@ -25,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/internal/biz/system"
 	mfaservice "github.com/ydcloud-dy/opshub/internal/service/mfa"
+	rbacservice "github.com/ydcloud-dy/opshub/internal/service/rbac"
 	appLogger "github.com/ydcloud-dy/opshub/pkg/logger"
 	"go.uber.org/zap"
 )
@@ -103,23 +104,25 @@ func (s *HTTPServer) GetStatus(c *gin.Context) {
 // @Success 200 {object} mfa.MFASetupResponse
 // @Router /api/v1/mfa/setup [post]
 func (s *HTTPServer) SetupMFA(c *gin.Context) {
-	userID := c.GetUint("userID")
-	if userID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"message": "未授权"})
+	claims := rbacservice.GetSessionClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "未授权"})
 		return
 	}
-
-	username, _ := c.Get("username")
-	usernameStr, _ := username.(string)
-
-	setupData, err := s.svc.SetupMFA(c.Request.Context(), userID, usernameStr)
+	var req mfaservice.SetupRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "请输入当前验证码"})
+			return
+		}
+	}
+	data, err := s.svc.SetupMFA(c.Request.Context(), claims.UserID, claims.Username, claims.TokenVersion, req.CurrentCode)
 	if err != nil {
-		appLogger.Error("设置MFA失败", zap.Error(err), zap.Uint("userID", userID))
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "设置MFA失败"})
+		appLogger.Error("设置MFA失败", zap.Error(err), zap.Uint("userID", claims.UserID))
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{"code": 0, "data": setupData})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": data})
 }
 
 // EnableMFA 启用MFA
@@ -133,8 +136,8 @@ func (s *HTTPServer) SetupMFA(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/mfa/enable [post]
 func (s *HTTPServer) EnableMFA(c *gin.Context) {
-	userID := c.GetUint("userID")
-	if userID == 0 {
+	claims := rbacservice.GetSessionClaims(c)
+	if claims == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "未授权"})
 		return
 	}
@@ -148,13 +151,14 @@ func (s *HTTPServer) EnableMFA(c *gin.Context) {
 	ip := mfaservice.GetClientIP(c)
 	userAgent := c.GetHeader("User-Agent")
 
-	if err := s.svc.EnableMFA(c.Request.Context(), userID, req.Code, ip, userAgent); err != nil {
-		appLogger.Error("启用MFA失败", zap.Error(err), zap.Uint("userID", userID))
+	backup, err := s.svc.EnableMFA(c.Request.Context(), claims.UserID, claims.TokenVersion, req.EnrollmentID, req.Code, ip, userAgent)
+	if err != nil {
+		appLogger.Error("启用MFA失败", zap.Error(err), zap.Uint("userID", claims.UserID))
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "MFA已启用"})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"backupCodes": backup}})
 }
 
 // DisableMFA 禁用MFA
@@ -168,10 +172,22 @@ func (s *HTTPServer) EnableMFA(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/mfa/disable [post]
 func (s *HTTPServer) DisableMFA(c *gin.Context) {
-	userID := c.GetUint("userID")
-	if userID == 0 {
+	claims := rbacservice.GetSessionClaims(c)
+	if claims == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "未授权"})
 		return
+	}
+
+	if s.configUseCase != nil {
+		cfg, err := s.configUseCase.GetSecurityConfig(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "读取两步验证策略失败"})
+			return
+		}
+		if cfg.MFAEnabled && cfg.MFAEnforced {
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "系统要求保留两步验证"})
+			return
+		}
 	}
 
 	var req mfaservice.DisableRequest
@@ -183,8 +199,8 @@ func (s *HTTPServer) DisableMFA(c *gin.Context) {
 	ip := mfaservice.GetClientIP(c)
 	userAgent := c.GetHeader("User-Agent")
 
-	if err := s.svc.DisableMFA(c.Request.Context(), userID, req.Code, ip, userAgent); err != nil {
-		appLogger.Error("禁用MFA失败", zap.Error(err), zap.Uint("userID", userID))
+	if err := s.svc.DisableMFA(c.Request.Context(), claims.UserID, claims.TokenVersion, req.Code, ip, userAgent); err != nil {
+		appLogger.Error("禁用MFA失败", zap.Error(err), zap.Uint("userID", claims.UserID))
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
 		return
 	}
@@ -203,8 +219,8 @@ func (s *HTTPServer) DisableMFA(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/mfa/regenerate-backup [post]
 func (s *HTTPServer) RegenerateBackup(c *gin.Context) {
-	userID := c.GetUint("userID")
-	if userID == 0 {
+	claims := rbacservice.GetSessionClaims(c)
+	if claims == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "未授权"})
 		return
 	}
@@ -218,17 +234,17 @@ func (s *HTTPServer) RegenerateBackup(c *gin.Context) {
 	ip := mfaservice.GetClientIP(c)
 	userAgent := c.GetHeader("User-Agent")
 
-	codes, err := s.svc.RegenerateBackupCodes(c.Request.Context(), userID, req.Code, ip, userAgent)
+	codes, err := s.svc.RegenerateBackupCodes(c.Request.Context(), claims.UserID, claims.TokenVersion, req.Code, ip, userAgent)
 	if err != nil {
-		appLogger.Error("重新生成备用码失败", zap.Error(err), zap.Uint("userID", userID))
+		appLogger.Error("重新生成备用码失败", zap.Error(err), zap.Uint("userID", claims.UserID))
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
+		"code":    0,
 		"message": "备用码已重新生成",
-		"data": gin.H{"backupCodes": codes},
+		"data":    gin.H{"backupCodes": codes},
 	})
 }
 
@@ -267,17 +283,9 @@ func (s *HTTPServer) MFALogin(c *gin.Context) {
 		return
 	}
 
-	// 如果有设备令牌，通过httpOnly cookie设置
+	rbacservice.WriteSessionCookies(c, result.Token, result.SessionTTL)
 	if result.DeviceToken != "" && skipDuration > 0 {
-		c.SetCookie(
-			"mfa_trusted_device",
-			result.DeviceToken,
-			skipDuration,
-			"/",
-			"",
-			false,
-			true,
-		)
+		rbacservice.WriteTrustedDeviceCookie(c, result.DeviceToken, skipDuration)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

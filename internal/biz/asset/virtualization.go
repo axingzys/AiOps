@@ -85,18 +85,22 @@ func (VirtualizationCluster) TableName() string {
 // VirtualizationHost 虚拟化宿主机信息快照
 type VirtualizationHost struct {
 	gorm.Model
-	PlatformID      uint       `gorm:"column:platform_id;not null;index;comment:平台ID" json:"platformId"`
-	ClusterID       uint       `gorm:"column:cluster_id;default:0;index;comment:集群ID" json:"clusterId"`
-	ExternalID      string     `gorm:"column:external_id;type:varchar(128);not null;comment:平台内宿主机ID" json:"externalId"`
-	Name            string     `gorm:"type:varchar(150);not null;comment:宿主机名称" json:"name"`
-	ManagementIP    string     `gorm:"column:management_ip;type:varchar(64);comment:管理IP" json:"managementIp"`
-	CPUModel        string     `gorm:"column:cpu_model;type:varchar(255);comment:CPU型号" json:"cpuModel"`
-	CPUCores        int        `gorm:"column:cpu_cores;type:int;default:0;comment:CPU核心数" json:"cpuCores"`
-	MemoryTotalMB   int64      `gorm:"column:memory_total_mb;type:bigint;default:0;comment:总内存(MB)" json:"memoryTotalMb"`
-	MemoryUsedMB    int64      `gorm:"column:memory_used_mb;type:bigint;default:0;comment:已用内存(MB)" json:"memoryUsedMb"`
-	GuestCount      int        `gorm:"column:guest_count;type:int;default:0;comment:虚机数" json:"guestCount"`
-	Status          string     `gorm:"type:varchar(20);default:'unknown';comment:状态 unknown/online/offline/maintenance" json:"status"`
-	LastCollectedAt *time.Time `gorm:"column:last_collected_at;comment:最后采集时间" json:"lastCollectedAt,omitempty"`
+	PlatformID             uint       `gorm:"column:platform_id;not null;index;comment:平台ID" json:"platformId"`
+	ClusterID              uint       `gorm:"column:cluster_id;default:0;index;comment:集群ID" json:"clusterId"`
+	ExternalID             string     `gorm:"column:external_id;type:varchar(128);not null;comment:平台内宿主机ID" json:"externalId"`
+	Name                   string     `gorm:"type:varchar(150);not null;comment:宿主机名称" json:"name"`
+	ManagementIP           string     `gorm:"column:management_ip;type:varchar(64);comment:管理IP" json:"managementIp"`
+	AssetHostID            uint       `gorm:"column:asset_host_id;default:0;index;comment:关联资产主机ID" json:"assetHostId"`
+	AssetBindingType       string     `gorm:"column:asset_binding_type;type:varchar(20);comment:资产绑定方式 manual/auto" json:"assetBindingType"`
+	AssetBindingConfidence int        `gorm:"column:asset_binding_confidence;default:0;comment:资产绑定置信度0-100" json:"assetBindingConfidence"`
+	AssetBoundAt           *time.Time `gorm:"column:asset_bound_at;comment:资产绑定时间" json:"assetBoundAt,omitempty"`
+	CPUModel               string     `gorm:"column:cpu_model;type:varchar(255);comment:CPU型号" json:"cpuModel"`
+	CPUCores               int        `gorm:"column:cpu_cores;type:int;default:0;comment:CPU核心数" json:"cpuCores"`
+	MemoryTotalMB          int64      `gorm:"column:memory_total_mb;type:bigint;default:0;comment:总内存(MB)" json:"memoryTotalMb"`
+	MemoryUsedMB           int64      `gorm:"column:memory_used_mb;type:bigint;default:0;comment:已用内存(MB)" json:"memoryUsedMb"`
+	GuestCount             int        `gorm:"column:guest_count;type:int;default:0;comment:虚机数" json:"guestCount"`
+	Status                 string     `gorm:"type:varchar(20);default:'unknown';comment:状态 unknown/online/offline/maintenance" json:"status"`
+	LastCollectedAt        *time.Time `gorm:"column:last_collected_at;comment:最后采集时间" json:"lastCollectedAt,omitempty"`
 }
 
 func (VirtualizationHost) TableName() string {
@@ -261,6 +265,21 @@ type VirtualizationGuestBindingRequest struct {
 	BindingNote string `json:"bindingNote" binding:"omitempty,max=500"`
 }
 
+type VirtualizationHostBindingRequest struct {
+	AssetHostID uint `json:"assetHostId"`
+}
+
+type VirtualizationHostAssetBindingVO struct {
+	VirtualizationHostID   uint   `json:"virtualizationHostId"`
+	VirtualizationHostName string `json:"virtualizationHostName"`
+	AssetHostID            uint   `json:"assetHostId"`
+	AssetHostName          string `json:"assetHostName,omitempty"`
+	AssetHostIP            string `json:"assetHostIp,omitempty"`
+	BindingType            string `json:"bindingType,omitempty"`
+	Confidence             int    `json:"confidence"`
+	BoundAt                string `json:"boundAt,omitempty"`
+}
+
 // VirtualizationGuestUnbindRequest 虚机解绑请求
 type VirtualizationGuestUnbindRequest struct {
 	BindingNote string `json:"bindingNote" binding:"omitempty,max=500"`
@@ -362,19 +381,26 @@ type VirtualizationTopologyClusterNode struct {
 }
 
 type VirtualizationTopologyHostNode struct {
-	ID              uint                               `json:"id"`
-	Name            string                             `json:"name"`
-	ClusterID       uint                               `json:"clusterId"`
-	ExternalID      string                             `json:"externalId"`
-	ManagementIP    string                             `json:"managementIp"`
-	CPUModel        string                             `json:"cpuModel"`
-	CPUCores        int                                `json:"cpuCores"`
-	MemoryTotalMB   int64                              `json:"memoryTotalMb"`
-	MemoryUsedMB    int64                              `json:"memoryUsedMb"`
-	Status          string                             `json:"status"`
-	GuestCount      int                                `json:"guestCount"`
-	LastCollectedAt string                             `json:"lastCollectedAt,omitempty"`
-	Guests          []*VirtualizationTopologyGuestNode `json:"guests"`
+	ID                     uint                               `json:"id"`
+	Name                   string                             `json:"name"`
+	ClusterID              uint                               `json:"clusterId"`
+	ExternalID             string                             `json:"externalId"`
+	ManagementIP           string                             `json:"managementIp"`
+	AssetHostID            uint                               `json:"assetHostId"`
+	AssetHostName          string                             `json:"assetHostName,omitempty"`
+	AssetHostIP            string                             `json:"assetHostIp,omitempty"`
+	AssetBindingType       string                             `json:"assetBindingType,omitempty"`
+	AssetBindingConfidence int                                `json:"assetBindingConfidence"`
+	AssetMachineType       string                             `json:"assetMachineType,omitempty"`
+	AssetIdentityConflict  bool                               `json:"assetIdentityConflict"`
+	CPUModel               string                             `json:"cpuModel"`
+	CPUCores               int                                `json:"cpuCores"`
+	MemoryTotalMB          int64                              `json:"memoryTotalMb"`
+	MemoryUsedMB           int64                              `json:"memoryUsedMb"`
+	Status                 string                             `json:"status"`
+	GuestCount             int                                `json:"guestCount"`
+	LastCollectedAt        string                             `json:"lastCollectedAt,omitempty"`
+	Guests                 []*VirtualizationTopologyGuestNode `json:"guests"`
 }
 
 type VirtualizationTopologyGuestNode struct {

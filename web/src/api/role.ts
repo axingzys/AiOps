@@ -1,41 +1,79 @@
 import request from '@/utils/request'
 
-// 角色列表
+export interface RoleSummary {
+  ID?: number
+  id?: number
+  name: string
+  code: string
+  description?: string
+  sort?: number
+  status: number
+  CreatedAt?: string
+  createTime?: string
+  userCount?: number
+  menuCount?: number
+  assetGrantCount?: number
+  databaseGrantCount?: number
+  k8sGrantCount?: number
+}
+
+export interface RoleMemberItem {
+  ID?: number
+  id?: number
+  username: string
+  realName?: string
+  email?: string
+  phone?: string
+  status: number
+  source?: string
+  department?: {
+    ID?: number
+    id?: number
+    name?: string
+    deptName?: string
+  }
+}
+
 export const getRoleList = (params: any) => {
   return request.get('/api/v1/roles', { params })
 }
 
-// 获取所有角色（不分页）
 export const getAllRoles = () => {
   return request.get('/api/v1/roles/all')
 }
 
-// 获取角色详情
 export const getRole = (id: number) => {
   return request.get(`/api/v1/roles/${id}`)
 }
 
-// 创建角色
 export const createRole = (data: any) => {
   return request.post('/api/v1/roles', data)
 }
 
-// 更新角色
 export const updateRole = (id: number, data: any) => {
   return request.put(`/api/v1/roles/${id}`, data)
 }
 
-// 删除角色
 export const deleteRole = (id: number) => {
   return request.delete(`/api/v1/roles/${id}`)
 }
 
-// 获取角色菜单
 export const getRoleMenus = (id: number) => {
   return request.get(`/api/v1/roles/${id}`)
 }
 
-// 分配角色菜单
 export const assignRoleMenus = (id: number, menuIds: number[]) => {
   return request.post(`/api/v1/roles/${id}/menus`, { menuIds })
+}
+
+export const getRoleUsers = (id: number, params?: { page?: number; pageSize?: number; keyword?: string }) => {
+  return request.get<{ list: RoleMemberItem[]; total: number; page: number; pageSize: number }>(`/api/v1/roles/${id}/users`, { params })
+}
+
+export const assignRoleUsers = (id: number, userIds: number[]) => {
+  return request.post(`/api/v1/roles/${id}/users`, { userIds })
+}
+
+export const removeRoleUser = (id: number, userId: number) => {
+  return request.delete(`/api/v1/roles/${id}/users/${userId}`)
 }

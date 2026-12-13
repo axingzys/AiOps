@@ -153,26 +153,28 @@ func (s *LDAPAuthService) findOrCreateUser(ctx context.Context, ldapResult *LDAP
 	user, err := s.userUseCase.GetByUsername(ctx, ldapResult.Username)
 	if err == nil && user != nil {
 		// 用户已存在，更新信息
-		updated := false
+		var profile rbac.UserProfileUpdate
 		if ldapResult.Email != "" && user.Email != ldapResult.Email {
 			user.Email = ldapResult.Email
-			updated = true
+			profile.Email = &ldapResult.Email
 		}
 		if ldapResult.RealName != "" && user.RealName != ldapResult.RealName {
 			user.RealName = ldapResult.RealName
-			updated = true
+			profile.RealName = &ldapResult.RealName
 		}
 		if ldapResult.Phone != "" && user.Phone != ldapResult.Phone {
 			user.Phone = ldapResult.Phone
-			updated = true
+			profile.Phone = &ldapResult.Phone
 		}
+		var sourceUpdate *string
 		if user.Source != rbac.UserSourceLDAP {
 			user.Source = rbac.UserSourceLDAP
-			updated = true
+			src := rbac.UserSourceLDAP
+			sourceUpdate = &src
 		}
 
-		if updated {
-			if err := s.userUseCase.Update(ctx, user); err != nil {
+		if profile.Email != nil || profile.RealName != nil || profile.Phone != nil || sourceUpdate != nil {
+			if err := s.userUseCase.Update(ctx, user.ID, rbac.UserUpdate{UserProfileUpdate: profile, Source: sourceUpdate}); err != nil {
 				appLogger.Warn("更新LDAP用户信息失败", zap.String("username", user.Username), zap.Error(err))
 			}
 		}

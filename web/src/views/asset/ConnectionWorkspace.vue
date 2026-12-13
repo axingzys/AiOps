@@ -10,7 +10,7 @@
           <el-icon><Monitor /></el-icon>
           主机管理
         </el-button>
-        <el-button class="black-button" :loading="loading" @click="loadHosts">
+        <el-button class="black-button" :loading="loading" @click="refreshAssets">
           <el-icon><Refresh /></el-icon>
           刷新
         </el-button>
@@ -63,35 +63,22 @@
             <span>资产分组</span>
           </div>
         </div>
-        <button
-          class="all-groups-button"
-          :class="{ active: selectedGroupId === null }"
-          @click="selectAllGroups"
-        >
-          <span>全部分组</span>
-          <span>{{ hostList.length }}</span>
-        </button>
-        <el-tree
-          v-loading="groupLoading"
-          :data="groupTree"
-          :props="treeProps"
-          node-key="id"
-          :highlight-current="true"
-          class="group-tree"
-          @node-click="handleGroupSelect"
-        >
-          <template #default="{ data }">
-            <div class="group-node">
-              <span class="group-name">{{ data.name }}</span>
-              <span class="group-count">
-                {{ getGroupSummary(data).total }}
-              </span>
-            </div>
-          </template>
-        </el-tree>
+        <AssetGroupNavigation
+          :navigation="navigation"
+          :selection="selection"
+          :loading="groupLoading"
+          @select="selectGroup"
+        />
       </aside>
 
       <main class="workspace-main">
+        <AssetGroupScopeBar
+          v-if="selection !== 'all'"
+          v-model:only-group="onlyGroup"
+          :label="scopeLabel"
+          :total="filteredHosts.length"
+          :can-select-direct="!!selectedGroup?.children?.length"
+        />
         <el-tabs v-model="activeTab" class="connection-tabs">
           <el-tab-pane :label="`全部连接 ${tabCounts.all}`" name="all" />
           <el-tab-pane :label="`SSH终端 ${tabCounts.ssh}`" name="ssh" />
@@ -150,14 +137,17 @@
                 <el-tag size="small" :type="getHostStatusType(row.status)">
                   {{ row.statusText || getHostStatusText(row.status) }}
                 </el-tag>
-                <span class="status-subtext">
-                  {{ row.collectStatusText || getCollectStatusText(row.collectStatus) }}
+                <span
+                  v-if="getSecondaryCollectStatusDisplayText(row.status, row.collectStatus)"
+                  class="status-subtext"
+                >
+                  {{ getSecondaryCollectStatusDisplayText(row.status, row.collectStatus) }}
                 </span>
               </div>
             </template>
           </el-table-column>
 
-          <el-table-column label="管理方式" min-width="130">
+          <el-table-column label="采集方式" min-width="130">
             <template #default="{ row }">
               <el-tag size="small" :type="getManagementModeTagType(row.managementMode)">
                 {{ row.managementModeText || getManagementModeText(row.managementMode) }}
@@ -199,7 +189,7 @@
                   <el-button
                     link
                     class="action-button"
-                    :disabled="!hasHostPermission(row.id, PERMISSION.VIEW)"
+                    :disabled="!hasHostPermission(row, PERMISSION.VIEW)"
                     @click="openHostDetail(row)"
                   >
                     <el-icon><View /></el-icon>
@@ -284,7 +274,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -300,10 +290,11 @@ import {
   WarningFilled
 } from '@element-plus/icons-vue'
 import { createDesktopSession, getHostList } from '@/api/host'
-import { getGroupTree } from '@/api/assetGroup'
-import { getUserHostPermissions } from '@/api/assetPermission'
 import { hasPermission, PERMISSION } from '@/utils/permission'
-import { useUserStore } from '@/stores/user'
+import { getSecondaryCollectStatusDisplayText } from './assetStatusPresentation'
+import AssetGroupNavigation from './components/AssetGroupNavigation.vue'
+import AssetGroupScopeBar from './components/AssetGroupScopeBar.vue'
+import { useAssetGroupNavigation } from './useAssetGroupNavigation'
 
 interface HostItem {
   id: number
@@ -316,18 +307,15 @@ interface HostItem {
   statusText?: string
   managementMode?: string
   managementModeText?: string
+  sshAccessEnabled?: boolean
+  agentHeartbeatStatus?: string
   collectStatus?: string
   collectStatusText?: string
   desktopEnabled?: boolean
   desktopPort?: number
   desktopCredentialId?: number
+  userPermissions: number
   tags?: string[]
-}
-
-interface GroupNode {
-  id: number
-  name: string
-  children?: GroupNode[]
 }
 
 interface RecentConnection {
@@ -339,19 +327,14 @@ interface RecentConnection {
 }
 
 const router = useRouter()
-const userStore = useUserStore()
 
 const FAVORITE_KEY = 'opshub:connection-workspace:favorites'
 const RECENT_KEY = 'opshub:connection-workspace:recent'
 
 const loading = ref(false)
-const groupLoading = ref(false)
 const connectLoadingKey = ref('')
 const activeTab = ref('all')
-const selectedGroupId = ref<number | null>(null)
 const hostList = ref<HostItem[]>([])
-const groupTree = ref<GroupNode[]>([])
-const hostPermissions = ref<Map<number, number>>(new Map())
 const favoriteIds = ref<number[]>(loadFavoriteIds())
 const recentConnections = ref<RecentConnection[]>(loadRecentConnections())
 
@@ -362,15 +345,10 @@ const filters = reactive({
   status: ''
 })
 
-const treeProps = {
-  label: 'name',
-  children: 'children'
-}
-
-const isAdmin = computed(() => {
-  const roles = userStore.userInfo?.roles || []
-  return roles.some((role: any) => role.code === 'admin')
-})
+const {
+  navigation, groupLoading, selection, onlyGroup, selectedGroup, scopeLabel,
+  groupParams, selectGroup, loadGroupTree
+} = useAssetGroupNavigation()
 
 const scopedHosts = computed(() => {
   return hostList.value.filter(host => {
@@ -444,73 +422,41 @@ const saveRecentConnections = () => {
   localStorage.setItem(RECENT_KEY, JSON.stringify(recentConnections.value.slice(0, 20)))
 }
 
-const loadGroups = async () => {
-  groupLoading.value = true
-  try {
-    groupTree.value = await getGroupTree()
-  } finally {
-    groupLoading.value = false
-  }
-}
+let hostListRequest = 0
 
 const loadHosts = async () => {
+  const request = ++hostListRequest
   loading.value = true
   try {
     const params: Record<string, any> = {
       page: 1,
       pageSize: 10000,
-      keyword: filters.keyword || undefined
-    }
-    if (selectedGroupId.value) {
-      params.groupId = selectedGroupId.value
+      keyword: filters.keyword || undefined,
+      ...groupParams.value
     }
     if (filters.status !== '') {
       params.status = Number(filters.status)
     }
 
     const res = await getHostList(params)
+    if (request !== hostListRequest) return
     hostList.value = res.list || []
-    await loadHostPermissions()
   } catch (error: any) {
-    ElMessage.error(error.message || '加载连接资产失败')
+    if (request === hostListRequest) {
+      hostList.value = []
+      ElMessage.error(error.message || '加载连接资产失败')
+    }
   } finally {
-    loading.value = false
+    if (request === hostListRequest) loading.value = false
   }
 }
 
-const loadHostPermissions = async () => {
-  const permissionsMap = new Map<number, number>()
-  if (isAdmin.value) {
-    hostList.value.forEach(host => permissionsMap.set(host.id, PERMISSION.ALL))
-    hostPermissions.value = permissionsMap
-    return
-  }
+watch([selection, onlyGroup], loadHosts)
 
-  const results = await Promise.allSettled(
-    hostList.value.map(host => getUserHostPermissions(host.id))
-  )
-  results.forEach((result, index) => {
-    const host = hostList.value[index]
-    if (!host) {
-      return
-    }
-    if (result.status === 'fulfilled' && result.value?.permissions !== undefined) {
-      permissionsMap.set(host.id, result.value.permissions)
-    } else {
-      permissionsMap.set(host.id, 0)
-    }
-  })
-  hostPermissions.value = permissionsMap
-}
-
-const handleGroupSelect = async (group: GroupNode) => {
-  selectedGroupId.value = group.id
-  await loadHosts()
-}
-
-const selectAllGroups = async () => {
-  selectedGroupId.value = null
-  await loadHosts()
+const refreshAssets = async () => {
+  const previousSelection = selection.value
+  await loadGroupTree()
+  if (selection.value === previousSelection) await loadHosts()
 }
 
 const resetFilters = async () => {
@@ -518,9 +464,9 @@ const resetFilters = async () => {
   filters.osType = ''
   filters.capability = ''
   filters.status = ''
-  selectedGroupId.value = null
   activeTab.value = 'all'
-  await loadHosts()
+  if (selection.value === 'all') await loadHosts()
+  else selectGroup('all')
 }
 
 const matchesCapability = (host: HostItem, capability: string) => {
@@ -539,7 +485,7 @@ const matchesCapability = (host: HostItem, capability: string) => {
 }
 
 const isSSHCapable = (host: HostItem) => {
-  return host.osType !== 'windows' || host.managementMode === 'ssh'
+  return host.sshAccessEnabled ?? (host.osType !== 'windows' || host.managementMode === 'ssh')
 }
 
 const isRDPCapable = (host: HostItem) => {
@@ -547,25 +493,22 @@ const isRDPCapable = (host: HostItem) => {
 }
 
 const isAgentAvailable = (host: HostItem) => {
-  return host.osType === 'windows' && host.managementMode === 'agent' && host.collectStatus === 'online'
+  return host.osType === 'windows' && (host.agentHeartbeatStatus
+    ? host.agentHeartbeatStatus === 'fresh'
+    : host.managementMode === 'agent' && host.collectStatus === 'online')
 }
 
 const isConnectionEmpty = (host: HostItem) => {
   return !isSSHCapable(host) && !isRDPCapable(host)
 }
 
-const hasHostPermission = (hostId: number, permission: number) => {
-  if (isAdmin.value) {
-    return true
-  }
-  return hasPermission(hostPermissions.value.get(hostId) || 0, permission)
-}
+const hasHostPermission = (host: HostItem, permission: number) => hasPermission(host.userPermissions ?? 0, permission)
 
 const getSSHDisabledReason = (host: HostItem) => {
   if (!isSSHCapable(host)) {
     return '该主机不支持 SSH 终端'
   }
-  if (!hasHostPermission(host.id, PERMISSION.TERMINAL)) {
+  if (!hasHostPermission(host, PERMISSION.TERMINAL)) {
     return '无 SSH 终端权限'
   }
   return ''
@@ -578,20 +521,20 @@ const getDesktopDisabledReason = (host: HostItem) => {
   if (!host.desktopEnabled) {
     return '未启用桌面访问'
   }
-  if (!hasHostPermission(host.id, PERMISSION.DESKTOP)) {
+  if (!hasHostPermission(host, PERMISSION.DESKTOP)) {
     return '无桌面连接权限'
   }
   return ''
 }
 
 const getConfigurationIssue = (host: HostItem) => {
-  if (host.osType === 'windows' && !host.desktopEnabled && host.managementMode !== 'ssh') {
-    return '未配置桌面或 SSH 兼容入口'
+  if (host.osType === 'windows' && !host.desktopEnabled && !isSSHCapable(host)) {
+    return '未启用远程桌面或 SSH 终端'
   }
   if (host.osType === 'windows' && host.desktopEnabled && !host.desktopCredentialId) {
     return '缺少 RDP 凭据'
   }
-  if (host.osType !== 'windows' && !hasHostPermission(host.id, PERMISSION.TERMINAL)) {
+  if (host.osType !== 'windows' && !hasHostPermission(host, PERMISSION.TERMINAL)) {
     return '缺少 SSH 终端权限'
   }
   return ''
@@ -626,7 +569,6 @@ const openDesktop = async (host: HostItem) => {
       height,
       dpi: window.devicePixelRatio ? Math.round(window.devicePixelRatio * 96) : 96
     })
-    localStorage.setItem(`desktop-launch:${res.sessionId}`, res.launchUrl)
     recordConnection(host, 'rdp')
     const desktopUrl = `${window.location.origin}/desktop?sessionId=${res.sessionId}&hostName=${encodeURIComponent(host.name)}`
     window.open(desktopUrl, '_blank')
@@ -733,19 +675,6 @@ const getHostStatusText = (status?: number) => {
   return '未知'
 }
 
-const getCollectStatusText = (status?: string) => {
-  switch (status) {
-    case 'online':
-      return '采集在线'
-    case 'offline':
-      return '采集离线'
-    case 'not_configured':
-      return '未配置采集'
-    default:
-      return '采集未知'
-  }
-}
-
 const getManagementModeText = (mode?: string) => {
   switch (mode) {
     case 'agent':
@@ -753,7 +682,7 @@ const getManagementModeText = (mode?: string) => {
     case 'winrm':
       return 'WinRM'
     case 'none':
-      return '仅桌面'
+      return '不采集'
     default:
       return 'SSH'
   }
@@ -772,26 +701,9 @@ const getManagementModeTagType = (mode?: string) => {
   }
 }
 
-const getGroupSummary = (group: GroupNode) => {
-  const groupIds = collectGroupIds(group)
-  const groupHosts = hostList.value.filter(host => host.groupId && groupIds.includes(host.groupId))
-  return {
-    total: groupHosts.length,
-    ssh: groupHosts.filter(isSSHCapable).length,
-    rdp: groupHosts.filter(isRDPCapable).length
-  }
-}
-
-const collectGroupIds = (group: GroupNode): number[] => {
-  return [
-    group.id,
-    ...(group.children || []).flatMap(collectGroupIds)
-  ]
-}
-
 onMounted(async () => {
   await Promise.all([
-    loadGroups(),
+    loadGroupTree(),
     loadHosts()
   ])
 })
@@ -890,51 +802,6 @@ onMounted(async () => {
   color: #1f2937;
   font-size: 14px;
   font-weight: 700;
-}
-
-.all-groups-button {
-  width: 100%;
-  height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 10px;
-  margin-bottom: 8px;
-  color: #334155;
-  background: #f8fafc;
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.all-groups-button.active {
-  color: #1d4ed8;
-  background: #eff6ff;
-  border-color: #bfdbfe;
-}
-
-.group-tree {
-  background: transparent;
-}
-
-.group-node {
-  width: 100%;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.group-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.group-count {
-  color: #94a3b8;
-  font-size: 12px;
 }
 
 .connection-tabs :deep(.el-tabs__header) {

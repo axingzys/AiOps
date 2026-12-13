@@ -32,6 +32,15 @@ export const deleteAlertChannel = (id: number) => {
   return request.delete(`/api/v1/plugins/monitor/alerts/channels/${id}`)
 }
 
+export interface AlertChannelTestResult {
+  message: string
+  elapsedMs: number
+}
+
+export const testAlertChannel = (id: number, recipient?: string): Promise<AlertChannelTestResult> => {
+  return request.post<AlertChannelTestResult>(`/api/v1/plugins/monitor/alerts/channels/${id}/test`, { recipient }, { skipErrorMessage: true })
+}
+
 // ========== 告警接收人 ==========
 
 export interface AlertReceiver {
@@ -109,6 +118,7 @@ export interface AlertLog {
   resourceId: number
   resourceName: string
   resourceTarget: string
+  detailPath?: string
   metric?: string
   severity?: string
   currentValue?: number
@@ -129,7 +139,12 @@ export const getAlertLogs = (params?: {
   pageSize?: number
   domainMonitorId?: number
   resourceType?: string
+  resourceCategory?: string
   resourceId?: number
+  clusterId?: number | string
+  namespace?: string
+  kind?: string
+  kubernetesResourceName?: string
   keyword?: string
   status?: string
   alertType?: string

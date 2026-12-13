@@ -24,6 +24,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ydcloud-dy/opshub/pkg/logger"
+	"github.com/ydcloud-dy/opshub/pkg/logpolicy"
 	"go.uber.org/zap"
 )
 
@@ -33,7 +34,9 @@ func Logger() gin.HandlerFunc {
 		// 开始时间
 		start := time.Now()
 		path := c.Request.URL.Path
-		query := c.Request.URL.RawQuery
+		// Even rejected requests can contain misplaced credentials. The access
+		// log must apply the same query redaction as the operation audit.
+		query := sanitizeAuditQuery(c.Request.URL.Query()).Encode()
 
 		// 处理请求
 		c.Next()
@@ -42,6 +45,9 @@ func Logger() gin.HandlerFunc {
 		latency := time.Since(start)
 		status := c.Writer.Status()
 		method := c.Request.Method
+		if status >= 200 && status < 300 && logpolicy.SiteGatewayTransport(method, path) {
+			return
+		}
 		clientIP := c.ClientIP()
 
 		fields := []zap.Field{

@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/ydcloud-dy/opshub/internal/conf"
 	"github.com/ydcloud-dy/opshub/pkg/collector"
+	"github.com/ydcloud-dy/opshub/pkg/publicip"
 	"gorm.io/gorm"
 )
 
@@ -22,25 +24,45 @@ const (
 	agentAccessTokenType   = "asset_agent_access"
 
 	agentHeartbeatTimeout = 3 * time.Minute
-	agentPrometheusGrace  = 2 * time.Minute
+	agentPrometheusGrace  = 60 * time.Second
 	agentRegisterTokenTTL = 30 * time.Minute
 	agentAccessTokenTTL   = 365 * 24 * time.Hour
 	agentVersionMVP       = "opshub-agent/0.1.1"
-	windowsAgentVersion   = agentVersionMVP
+	agentVersionCurrent   = "opshub-agent/0.2.25"
+	windowsAgentVersion   = agentVersionCurrent
 	windowsAgentHome      = `C:\ProgramData\OpsHubAgent`
 	windowsWinRMPort      = 5985
 )
 
 type AgentUseCase struct {
-	hostRepo            HostRepo
-	credentialRepo      CredentialRepo
-	agentRepo           AssetAgentRepo
-	inventoryRepo       AssetHostInventoryRepo
-	publicIPHistoryRepo AssetHostPublicIPHistoryRepo
-	jobRepo             AssetAgentJobRepo
-	signingKey          []byte
-	agentCfg            conf.AgentConfig
-	promCfg             conf.PrometheusConfig
+	hostRepo                      HostRepo
+	credentialRepo                CredentialRepo
+	agentRepo                     AssetAgentRepo
+	inventoryRepo                 AssetHostInventoryRepo
+	publicIPHistoryRepo           AssetHostPublicIPHistoryRepo
+	jobRepo                       AssetAgentJobRepo
+	signingKey                    []byte
+	agentCfg                      conf.AgentConfig
+	promCfg                       conf.PrometheusConfig
+	watchProvider                 AgentWatchConfigProvider
+	identityRepo                  HostMachineIdentityRepo
+	upgradeRepo                   AgentUpgradeRepo
+	upgradeAuthorization          func(context.Context, uint, uint) bool
+	siteGatewayRepo               AgentSiteGatewayRepo
+	siteGatewayUpgradeRepo        SiteGatewayUpgradeRepo
+	siteGatewayPreflightRepo      SiteGatewayPreflightRepo
+	assetGroupUseCase             *AssetGroupUseCase
+	siteAgentReportMetricRecorder SiteAgentReportMetricRecorder
+	siteTerminals                 siteTerminalSessions
+	siteRDPCapabilities           sync.Map
+	siteFileCapabilities          sync.Map
+	siteSelfProcessCapabilities   sync.Map
+	upgradePreflight              func(context.Context, []uint, []uint, string) (*AgentSafeUpgradePlan, error)
+	upgradeReinstall              func(context.Context, []uint, uint, string) ([]*AgentJobVO, error)
+}
+
+type AgentWatchConfigProvider interface {
+	ListAgentWatchConfigs(ctx context.Context, hostID uint) ([]AgentWatchConfig, error)
 }
 
 type AgentBootstrapClaims struct {
@@ -59,6 +81,7 @@ type AgentAccessClaims struct {
 type AgentBootstrapVO struct {
 	HostID                uint   `json:"hostId"`
 	HostName              string `json:"hostName"`
+	OSType                string `json:"osType"`
 	RegistrationToken     string `json:"registrationToken"`
 	InstallScriptURL      string `json:"installScriptUrl"`
 	InstallCommand        string `json:"installCommand"`
@@ -82,23 +105,31 @@ type AgentRegisterResponse struct {
 	ReportIntervalSeconds int    `json:"reportIntervalSeconds"`
 }
 
+type AgentReportResponse struct {
+	Watches []AgentWatchConfig `json:"watches"`
+}
+
 type AgentReportRequest struct {
-	Version        string                  `json:"version"`
-	Hostname       string                  `json:"hostname"`
-	OS             string                  `json:"os"`
-	Kernel         string                  `json:"kernel"`
-	Arch           string                  `json:"arch"`
-	Uptime         string                  `json:"uptime"`
-	ListenPort     int                     `json:"listenPort"`
-	PrivateIPs     []string                `json:"privateIps"`
-	PublicIPs      []string                `json:"publicIps"`
-	Interfaces     []AgentNetworkInterface `json:"interfaces"`
-	CPU            collector.CPUInfo       `json:"cpu"`
-	Memory         collector.MemoryInfo    `json:"memory"`
-	Disk           []collector.DiskInfo    `json:"disk"`
-	TopProcesses   []AgentProcessInfo      `json:"topProcesses"`
-	ListeningPorts []AgentPortInfo         `json:"listeningPorts"`
-	ConfigSummary  AgentConfigSummary      `json:"configSummary"`
+	agentReportPerformance
+	Version         string                  `json:"version"`
+	Hostname        string                  `json:"hostname"`
+	OS              string                  `json:"os"`
+	Kernel          string                  `json:"kernel"`
+	Arch            string                  `json:"arch"`
+	Uptime          string                  `json:"uptime"`
+	ListenPort      int                     `json:"listenPort"`
+	PrivateIPs      []string                `json:"privateIps"`
+	PublicIPs       []string                `json:"publicIps"`
+	PublicNetwork   *publicip.Observation   `json:"publicNetwork,omitempty"`
+	Interfaces      []AgentNetworkInterface `json:"interfaces"`
+	CPU             collector.CPUInfo       `json:"cpu"`
+	Memory          collector.MemoryInfo    `json:"memory"`
+	Disk            []collector.DiskInfo    `json:"disk"`
+	TopProcesses    []AgentProcessInfo      `json:"topProcesses"`
+	ListeningPorts  []AgentPortInfo         `json:"listeningPorts"`
+	WatchResults    []AgentWatchResult      `json:"watchResults"`
+	ConfigSummary   AgentConfigSummary      `json:"configSummary"`
+	MachineIdentity AgentMachineIdentity    `json:"machineIdentity"`
 }
 
 func NewAgentUseCase(
@@ -125,6 +156,13 @@ func NewAgentUseCase(
 	}
 }
 
+func (uc *AgentUseCase) SetWatchConfigProvider(provider AgentWatchConfigProvider) {
+	if uc == nil {
+		return
+	}
+	uc.watchProvider = provider
+}
+
 func resolveAgentBaseURL(baseURL string) string {
 	return strings.TrimSpace(strings.TrimRight(baseURL, "/"))
 }
@@ -135,20 +173,18 @@ func (uc *AgentUseCase) GenerateBootstrap(ctx context.Context, hostID uint, base
 		return nil, fmt.Errorf("获取主机信息失败: %w", err)
 	}
 
-	mode := NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID)
-	if host.OSType == OSTypeWindows && mode != ManagementModeAgent {
-		return nil, fmt.Errorf("Windows 主机仅在 Agent 管理模式下支持安装引导")
+	if err := uc.checkGatewaySelfCollection(ctx, hostID); err != nil {
+		return nil, err
 	}
-	if host.OSType == OSTypeLinux && mode == ManagementModeNone {
-		return nil, fmt.Errorf("当前主机未配置可用的管理方式")
-	}
-
 	token, expiresAt, err := uc.generateRegisterToken(host.ID)
 	if err != nil {
 		return nil, fmt.Errorf("生成 Agent 注册令牌失败: %w", err)
 	}
 
-	baseURL = resolveAgentBaseURL(baseURL)
+	baseURL, err = uc.siteGatewayBaseURL(ctx, host, baseURL)
+	if err != nil {
+		return nil, err
+	}
 	registerURL := fmt.Sprintf("%s/api/v1/public/agents/register", baseURL)
 	reportURL := fmt.Sprintf("%s/api/v1/public/agents/report", baseURL)
 
@@ -162,6 +198,7 @@ func (uc *AgentUseCase) GenerateBootstrap(ctx context.Context, hostID uint, base
 	return &AgentBootstrapVO{
 		HostID:                host.ID,
 		HostName:              host.Name,
+		OSType:                host.OSType,
 		RegistrationToken:     token,
 		InstallScriptURL:      scriptURL,
 		InstallCommand:        installCommand,
@@ -185,10 +222,12 @@ func (uc *AgentUseCase) RenderPowerShellInstallScript(ctx context.Context, regis
 	if host.OSType != OSTypeWindows {
 		return "", fmt.Errorf("当前主机不是 Windows")
 	}
-	if NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID) != ManagementModeAgent {
-		return "", fmt.Errorf("当前主机未启用 Agent 管理方式")
+	if err := checkAgentSiteGateway(ctx, host); err != nil {
+		return "", err
 	}
-
+	if gateway := siteGatewayFromContext(ctx); gateway != nil {
+		baseURL = gateway.URL
+	}
 	baseURL = resolveAgentBaseURL(baseURL)
 	return renderAgentPowerShellScript(baseURL, registrationToken, host.ID, uc.agentCfg.GetReportIntervalSeconds()), nil
 }
@@ -206,10 +245,12 @@ func (uc *AgentUseCase) RenderShellInstallScript(ctx context.Context, registrati
 	if host.OSType != OSTypeLinux {
 		return "", fmt.Errorf("当前主机不是 Linux")
 	}
-	if NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID) == ManagementModeNone {
-		return "", fmt.Errorf("当前主机未配置可用的管理方式")
+	if err := checkAgentSiteGateway(ctx, host); err != nil {
+		return "", err
 	}
-
+	if gateway := siteGatewayFromContext(ctx); gateway != nil {
+		baseURL = gateway.URL
+	}
 	baseURL = resolveAgentBaseURL(baseURL)
 	return uc.renderAgentShellScript(baseURL, registrationToken, host.ID), nil
 }
@@ -224,13 +265,11 @@ func (uc *AgentUseCase) Register(ctx context.Context, baseURL string, req *Agent
 	if err != nil {
 		return nil, fmt.Errorf("获取主机信息失败: %w", err)
 	}
-
-	mode := NormalizeManagementMode(host.OSType, host.ManagementMode, host.CredentialID, host.ManagementCredentialID)
-	if host.OSType == OSTypeWindows && mode != ManagementModeAgent {
-		return nil, fmt.Errorf("当前主机未启用 Agent 管理方式")
+	if err := checkAgentSiteGateway(ctx, host); err != nil {
+		return nil, err
 	}
-	if host.OSType == OSTypeLinux && mode == ManagementModeNone {
-		return nil, fmt.Errorf("当前主机未配置可用的管理方式")
+	if gateway := siteGatewayFromContext(ctx); gateway != nil {
+		baseURL = gateway.URL
 	}
 
 	agentID := uuid.NewString()
@@ -252,20 +291,9 @@ func (uc *AgentUseCase) Register(ctx context.Context, baseURL string, req *Agent
 	host.AgentVersion = strings.TrimSpace(req.Version)
 	host.AgentPort = listenPort
 	host.AgentLastHeartbeatAt = &now
-	host.LastSeen = &now
-	host.Status = 1
-	host.CollectStatus = CollectStatusUnknown
-	host.CollectError = ""
 	host.AgentLastError = ""
-	if host.OSType == OSTypeLinux {
-		host.ManagementMode = ManagementModeAgent
-		host.ManagementPort = listenPort
-		if host.ManagementCredentialID == 0 && host.CredentialID > 0 {
-			host.ManagementCredentialID = host.CredentialID
-		}
-	}
 
-	if err := uc.hostRepo.Update(ctx, host); err != nil {
+	if err := uc.hostRepo.RegisterAgent(ctx, host); err != nil {
 		return nil, fmt.Errorf("保存 Agent 注册信息失败: %w", err)
 	}
 
@@ -302,7 +330,9 @@ func (uc *AgentUseCase) Register(ctx context.Context, baseURL string, req *Agent
 		return nil, fmt.Errorf("清理 Prometheus 目标失败: %w", err)
 	}
 
-	_ = uc.markLatestJobSuccess(ctx, host.ID, "Agent 注册成功")
+	if host.AgentSiteGatewayID == 0 {
+		_ = uc.markLatestJobSuccess(ctx, host.ID, "Agent 注册成功")
+	}
 
 	baseURL = resolveAgentBaseURL(baseURL)
 	return &AgentRegisterResponse{
@@ -313,20 +343,24 @@ func (uc *AgentUseCase) Register(ctx context.Context, baseURL string, req *Agent
 	}, nil
 }
 
-func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *AgentReportRequest) error {
+func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *AgentReportRequest) (*AgentReportResponse, error) {
 	claims, err := uc.parseAccessToken(accessToken)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	host, err := uc.hostRepo.GetByID(ctx, claims.HostID)
 	if err != nil {
-		return fmt.Errorf("获取主机信息失败: %w", err)
+		return nil, fmt.Errorf("获取主机信息失败: %w", err)
+	}
+	if err := checkAgentSiteGateway(ctx, host); err != nil {
+		return nil, err
 	}
 
 	if host.AgentID != "" && host.AgentID != claims.AgentID {
-		return fmt.Errorf("Agent 身份无效或已失效")
+		return nil, fmt.Errorf("Agent 身份无效或已失效")
 	}
+	previousAgentID := host.AgentID
 
 	now := time.Now()
 	listenPort := req.ListenPort
@@ -348,13 +382,6 @@ func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *Age
 	host.Status = 1
 	host.CollectStatus = CollectStatusOnline
 	host.CollectError = ""
-	host.ManagementMode = ManagementModeAgent
-	if host.OSType == OSTypeLinux {
-		host.ManagementPort = listenPort
-	}
-	if host.OSType == OSTypeLinux && host.ManagementCredentialID == 0 && host.CredentialID > 0 {
-		host.ManagementCredentialID = host.CredentialID
-	}
 
 	host.OS = strings.TrimSpace(req.OS)
 	host.Kernel = strings.TrimSpace(req.Kernel)
@@ -367,6 +394,7 @@ func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *Age
 	host.MemoryUsed = req.Memory.Used
 	host.MemoryUsage = req.Memory.Usage
 	host.PrimaryPrivateIP = selectPrimaryPrivateIP(host.IP, req.PrivateIPs, req.Interfaces)
+	updateHostPublicNetwork(host, req.PublicNetwork, req.PublicIPs, now)
 	detectedPublicIP := selectPrimaryPublicIP(req.PublicIPs)
 	if shouldUpdatePrimaryPublicIP(host, detectedPublicIP) {
 		host.PrimaryPublicIP = detectedPublicIP
@@ -390,23 +418,31 @@ func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *Age
 		host.CPUInfo = cpuJSON
 	}
 
-	if err := uc.hostRepo.Update(ctx, host); err != nil {
-		return fmt.Errorf("保存主机信息失败: %w", err)
+	identityObservation := agentMachineIdentityObservation(req.MachineIdentity, now)
+	identityDecision := ApplyHostMachineIdentityObservation(host, identityObservation)
+
+	if err := uc.hostRepo.UpdateAgentReport(ctx, host, previousAgentID, identityDecision); err != nil {
+		return nil, fmt.Errorf("保存主机信息失败: %w", err)
+	}
+	if uc.identityRepo != nil && (identityObservation.MachineType != HostMachineTypeUnknown || len(identityObservation.Evidence) > 0) {
+		if err := uc.identityRepo.CreateEvent(ctx, NewHostMachineIdentityEvent(host.ID, identityObservation, identityDecision, 0)); err != nil {
+			return nil, fmt.Errorf("记录机器形态识别证据失败: %w", err)
+		}
 	}
 	if uc.publicIPHistoryRepo != nil && isPublicReportedIP(detectedPublicIP) {
 		if err := uc.publicIPHistoryRepo.Observe(ctx, host.ID, detectedPublicIP, "agent_detected", now); err != nil {
-			return fmt.Errorf("记录公网IP历史失败: %w", err)
+			return nil, fmt.Errorf("记录公网IP历史失败: %w", err)
 		}
 	}
 
 	agentModel, created, err := uc.getOrCreateAgentModel(ctx, host)
 	if err != nil {
-		return fmt.Errorf("初始化 Agent 记录失败: %w", err)
+		return nil, fmt.Errorf("初始化 Agent 记录失败: %w", err)
 	}
 	agentModel.AgentID = claims.AgentID
 	encryptedAccessToken, err := encryptAgentSecret(uc.signingKey, accessToken)
 	if err != nil {
-		return fmt.Errorf("保存 Agent 访问令牌失败: %w", err)
+		return nil, fmt.Errorf("保存 Agent 访问令牌失败: %w", err)
 	}
 	agentModel.AccessToken = encryptedAccessToken
 	agentModel.Version = strings.TrimSpace(req.Version)
@@ -424,36 +460,63 @@ func (uc *AgentUseCase) Report(ctx context.Context, accessToken string, req *Age
 	}
 
 	if err := uc.saveAgentModel(ctx, agentModel, created); err != nil {
-		return fmt.Errorf("保存 Agent 生命周期失败: %w", err)
+		return nil, fmt.Errorf("保存 Agent 生命周期失败: %w", err)
 	}
 
-	inventory := &AssetHostInventory{
-		HostID:             host.ID,
-		PrivateIPsJSON:     encodeJSON(req.PrivateIPs),
-		PublicIPsJSON:      encodeJSON(req.PublicIPs),
-		InterfacesJSON:     encodeJSON(req.Interfaces),
-		DisksJSON:          encodeJSON(convertDiskInventory(summaryDisks)),
-		TopProcessesJSON:   encodeJSON(req.TopProcesses),
-		ListeningPortsJSON: encodeJSON(req.ListeningPorts),
-		ConfigSummaryJSON:  encodeJSON(req.ConfigSummary),
-		CollectedAt:        &now,
-	}
+	inventory := agentInventoryFromReport(host.ID, req, now)
 	if err := uc.inventoryRepo.Upsert(ctx, inventory); err != nil {
-		return fmt.Errorf("保存主机库存失败: %w", err)
+		return nil, fmt.Errorf("保存主机库存失败: %w", err)
 	}
 
 	if shouldSyncPrometheusTarget(host, strings.TrimSpace(req.Version)) {
 		if err := uc.syncPrometheusTarget(host); err != nil {
-			return fmt.Errorf("刷新 Prometheus 目标失败: %w", err)
+			return nil, fmt.Errorf("刷新 Prometheus 目标失败: %w", err)
 		}
 	} else {
 		if err := uc.removePrometheusTarget(host.ID); err != nil {
-			return fmt.Errorf("清理 Prometheus 目标失败: %w", err)
+			return nil, fmt.Errorf("清理 Prometheus 目标失败: %w", err)
 		}
 	}
 
 	_ = uc.markLatestJobSuccess(ctx, host.ID, "Agent 上报成功")
-	return nil
+	watches, err := uc.listAgentRuntimeWatches(ctx, host.ID)
+	if err != nil {
+		return nil, err
+	}
+	if host.AgentSiteGatewayID != 0 && uc.siteAgentReportMetricRecorder != nil {
+		uc.siteAgentReportMetricRecorder(host.ID, now, buildSiteAgentReportMetrics(host, host.AgentSiteGatewayID, req, now))
+	}
+	return &AgentReportResponse{Watches: watches}, nil
+}
+
+func agentInventoryFromReport(hostID uint, req *AgentReportRequest, now time.Time) *AssetHostInventory {
+	return &AssetHostInventory{
+		HostID:              hostID,
+		PrivateIPsJSON:      encodeJSON(req.PrivateIPs),
+		PublicIPsJSON:       encodeJSON(req.PublicIPs),
+		InterfacesJSON:      encodeJSON(req.Interfaces),
+		DisksJSON:           encodeJSON(convertDiskInventory(req.Disk)),
+		TopProcessesJSON:    encodeJSON(req.TopProcesses),
+		ListeningPortsJSON:  encodeJSON(req.ListeningPorts),
+		WatchResultsJSON:    encodeJSON(req.WatchResults),
+		ConfigSummaryJSON:   encodeJSON(req.ConfigSummary),
+		MachineIdentityJSON: encodeJSON(req.MachineIdentity),
+		CollectedAt:         &now,
+	}
+}
+
+func (uc *AgentUseCase) listAgentRuntimeWatches(ctx context.Context, hostID uint) ([]AgentWatchConfig, error) {
+	if uc == nil || uc.watchProvider == nil || hostID == 0 {
+		return []AgentWatchConfig{}, nil
+	}
+	watches, err := uc.watchProvider.ListAgentWatchConfigs(ctx, hostID)
+	if err != nil {
+		return nil, fmt.Errorf("加载 Agent watch 配置失败: %w", err)
+	}
+	if watches == nil {
+		return []AgentWatchConfig{}, nil
+	}
+	return watches, nil
 }
 
 func (uc *AgentUseCase) generateRegisterToken(hostID uint) (string, time.Time, error) {
@@ -525,6 +588,27 @@ func (uc *AgentUseCase) parseAccessToken(tokenString string) (*AgentAccessClaims
 	}
 
 	return claims, nil
+}
+
+// AuthenticateRuntime authorizes an installed Agent without creating or reviving
+// its platform records. Deleted, uninstalled and replaced identities stay revoked.
+func (uc *AgentUseCase) AuthenticateRuntime(ctx context.Context, accessToken string) (uint, error) {
+	claims, err := uc.parseAccessToken(accessToken)
+	if err != nil || claims.HostID == 0 || claims.AgentID == "" {
+		return 0, fmt.Errorf("Agent 身份无效")
+	}
+	host, err := uc.hostRepo.GetByID(ctx, claims.HostID)
+	if err != nil || host.AgentID != claims.AgentID {
+		return 0, fmt.Errorf("Agent 身份已失效")
+	}
+	if err := checkAgentSiteGateway(ctx, host); err != nil {
+		return 0, err
+	}
+	installed, err := uc.agentRepo.GetByHostID(ctx, host.ID)
+	if err != nil || installed.AgentID != claims.AgentID || installed.Status == AgentStatusUninstalling {
+		return 0, fmt.Errorf("Agent 未安装或已失效")
+	}
+	return host.ID, nil
 }
 
 func (uc *AgentUseCase) renderAgentShellScript(baseURL, registrationToken string, hostID uint) string {
@@ -661,7 +745,7 @@ sleep 2
 echo "OpsHub Agent 安装完成"
 echo "Agent ID: ${agent_id}"
 echo "Report URL: ${report_url}"
-`, installPath, binaryName, serviceName, registrationToken, registerURL, reportURL, downloadBaseURL, agentVersionMVP, listenPort, reportInterval, registrationToken, agentVersionMVP, listenPort, agentVersionMVP, hostID, hostID)
+`, installPath, binaryName, serviceName, registrationToken, registerURL, reportURL, downloadBaseURL, agentVersionCurrent, listenPort, reportInterval, registrationToken, agentVersionCurrent, listenPort, agentVersionCurrent, hostID, hostID)
 }
 
 func renderAgentPowerShellScript(baseURL, registrationToken string, hostID uint, reportIntervalSeconds int) string {
@@ -752,12 +836,18 @@ $config | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path $configPath
 
 $existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($existingService) {
-  try { & $binaryPath service stop --name $serviceName | Out-Null } catch {}
-  try { & $binaryPath service uninstall --name $serviceName | Out-Null } catch {}
+  if ($existingService.Status -ne 'Stopped') {
+    Stop-Service -Name $serviceName -ErrorAction Stop
+    (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+  }
+  Set-Service -Name $serviceName -StartupType Automatic
+} else {
+  $serviceCommand = '"' + $binaryPath + '" run-service --config "' + $configPath + '" --service-name "' + $serviceName + '"'
+  New-Service -Name $serviceName -DisplayName $serviceName -Description 'OpsHub host agent' -StartupType Automatic -BinaryPathName $serviceCommand | Out-Null
 }
 
-& $binaryPath service install --name $serviceName --config $configPath
-& $binaryPath service start --name $serviceName
+Start-Service -Name $serviceName -ErrorAction Stop
+(Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 Start-Sleep -Seconds 2
 
 $service = Get-Service -Name $serviceName -ErrorAction Stop
@@ -869,19 +959,7 @@ func SystemInfoFromHost(host *Host) (*collector.SystemInfo, error) {
 }
 
 func convertDiskInventory(disks []collector.DiskInfo) []collectorDiskVO {
-	items := make([]collectorDiskVO, 0, len(disks))
-	for _, disk := range disks {
-		items = append(items, collectorDiskVO{
-			Device:     disk.Device,
-			MountPoint: disk.MountPoint,
-			FSType:     disk.Fstype,
-			Total:      disk.Total,
-			Used:       disk.Used,
-			Free:       disk.Free,
-			Usage:      disk.Usage,
-		})
-	}
-	return items
+	return collector.DiskMounts(disks)
 }
 
 func selectPrimaryPrivateIP(managementIP string, reported []string, interfaces []AgentNetworkInterface) string {
@@ -992,73 +1070,7 @@ func shouldIgnorePrimaryInterface(name string) bool {
 }
 
 func summarizeReportedDisks(disks []collector.DiskInfo) []collector.DiskInfo {
-	summary := make([]collector.DiskInfo, 0, len(disks))
-	seen := make(map[string]struct{}, len(disks))
-
-	for _, disk := range disks {
-		if shouldIgnoreSummaryDisk(disk) {
-			continue
-		}
-		key := strings.TrimSpace(disk.Device) + "|" + strings.TrimSpace(disk.MountPoint)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		summary = append(summary, disk)
-	}
-
-	if len(summary) > 0 {
-		return summary
-	}
-
-	for _, disk := range disks {
-		key := strings.TrimSpace(disk.Device) + "|" + strings.TrimSpace(disk.MountPoint)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		summary = append(summary, disk)
-	}
-
-	return summary
-}
-
-func shouldIgnoreSummaryDisk(disk collector.DiskInfo) bool {
-	if disk.Total == 0 {
-		return true
-	}
-
-	fsType := strings.ToLower(strings.TrimSpace(disk.Fstype))
-	if fsType == "" {
-		return false
-	}
-
-	ignoredFSTypes := map[string]struct{}{
-		"autofs":      {},
-		"binfmt_misc": {},
-		"bpf":         {},
-		"cgroup":      {},
-		"cgroup2":     {},
-		"configfs":    {},
-		"debugfs":     {},
-		"devpts":      {},
-		"devtmpfs":    {},
-		"fusectl":     {},
-		"hugetlbfs":   {},
-		"mqueue":      {},
-		"nsfs":        {},
-		"overlay":     {},
-		"proc":        {},
-		"pstore":      {},
-		"ramfs":       {},
-		"securityfs":  {},
-		"squashfs":    {},
-		"sysfs":       {},
-		"tmpfs":       {},
-		"tracefs":     {},
-	}
-	_, ignored := ignoredFSTypes[fsType]
-	return ignored
+	return collector.LocalFilesystems(disks)
 }
 
 func firstNonEmpty(items []string) string {
@@ -1142,6 +1154,16 @@ func (uc *AgentUseCase) resetHostAgentState(host *Host) {
 	host.AgentLastReportAt = nil
 	host.AgentLastError = ""
 	host.AgentPort = 0
+
+	if host.CollectionModeExplicit || host.CollectionMode() != ManagementModeAgent {
+		if host.CollectionMode() == ManagementModeAgent {
+			host.Status = -1
+			host.CollectStatus = CollectStatusNotConfigured
+			host.CollectError = "Agent 已卸载"
+			host.LastCollectAt = nil
+		}
+		return
+	}
 
 	managementMode := ManagementModeNone
 	if host.OSType == OSTypeLinux {

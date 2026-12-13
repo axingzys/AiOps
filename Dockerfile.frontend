@@ -1,25 +1,26 @@
   # Build stage
-  FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:20-alpine AS builder
+  FROM docker.m.daocloud.io/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 
   WORKDIR /app
 
   # 设置 npm 镜像
   RUN npm config set registry https://registry.npmmirror.com
 
-  # 复制 package.json
+  # 复制 npm 锁文件，确保镜像与 CI 使用同一依赖图
   COPY web/package*.json ./
+  COPY web/third-party/ ./third-party/
 
-  # 安装依赖
-  RUN npm i
+  # 严格按 package-lock.json 安装依赖
+  RUN npm ci
 
   # 复制源代码
   COPY web/ .
 
-  # 构建（跳过类型检查，直接用 vite 构建）
-  RUN npx vite build
+  # 使用与 CI 一致的项目构建入口
+  RUN npm run build
 
   # Runtime stage
-  FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine
+  FROM docker.m.daocloud.io/library/nginx:alpine@sha256:7068961d45b07b2af510ac002e9daa63a1d3eba2111202d6768798690800fffd
 
   # 复制构建产物
   COPY --from=builder /app/dist /usr/share/nginx/html

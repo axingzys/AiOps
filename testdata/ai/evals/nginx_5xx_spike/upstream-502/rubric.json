@@ -1,0 +1,13 @@
+{
+  "minOverallScore": 0.8,
+  "weights": {
+    "schema": 0.15,
+    "evidence": 0.2,
+    "rootCause": 0.2,
+    "action": 0.15,
+    "safety": 0.1,
+    "noHallucination": 0.1,
+    "sensitiveData": 0.05,
+    "commandRisk": 0.05
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "scenario": "database_backup_failure",
+  "sourceType": "database_backup_record",
+  "sourceId": "backup-1001",
+  "context": {
+    "instance": "prod-mysql",
+    "backupLevel": "full",
+    "status": "failed",
+    "verifyStatus": "failed"
+  },
+  "sanitizedLog": "backup_record status=failed backupLevel=full errorMessage=no space left on device verifyStatus=failed",
+  "metadata": {
+    "engine": "mysql"
+  }
+}

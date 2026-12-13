@@ -1,0 +1,58 @@
+# Redacted output after SecretMaterializer resolves secretRefs.objectStorage.
+# The named Secret is created through the guarded materialization phase; this
+# file contains neither the canonical SecretRef nor its material.
+opshub:
+  profile: production
+  clusterName: production-cluster
+  retentionPeriod: 720h
+  objectStorage:
+    provider: s3
+    existingSecretName: opshub-sec-0f4f3c2b9a41
+  canary:
+    intervalSeconds: 15
+loki:
+  deploymentMode: Monolithic
+  minio:
+    enabled: false
+  loki:
+    limits_config:
+      retention_period: 720h
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: s3
+          schema: v13
+          index:
+            prefix: loki_index_
+            period: 24h
+    storage:
+      type: s3
+      bucketNames:
+        chunks: opshub-logging-prod-chunks
+        ruler: opshub-logging-prod-ruler
+        admin: opshub-logging-prod-admin
+      s3:
+        endpoint: https://object-storage.example.invalid
+        region: us-east-1
+        accessKeyId: ${AWS_ACCESS_KEY_ID}
+        secretAccessKey: ${AWS_SECRET_ACCESS_KEY}
+        s3ForcePathStyle: true
+        insecure: false
+  singleBinary:
+    replicas: 1
+    extraArgs:
+      - -config.expand-env=true
+    extraEnvFrom:
+      - secretRef:
+          name: opshub-sec-0f4f3c2b9a41
+    persistence:
+      enabled: true
+      accessModes: [ReadWriteOnce]
+      size: 10Gi
+      enableStatefulSetAutoDeletePVC: false
+      whenDeleted: Retain
+      whenScaled: Retain
+alloy:
+  controller:
+    type: daemonset

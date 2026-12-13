@@ -1,0 +1,91 @@
+{
+  "preflight": {
+    "schemaVersion": "capability-v2",
+    "packageKey": "opshub-logging",
+    "packageVersionId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "action": "installation.install",
+    "target": {
+      "namespace": "logging",
+      "releaseName": "opshub-logging"
+    },
+    "values": {
+      "replicas": 1
+    },
+    "secretRefs": [
+      "opshub-secret://tenants/tenant-a/secrets/loki?version=7"
+    ]
+  },
+  "operationSubmission": {
+    "schemaVersion": "capability-v2",
+    "action": "installation.install",
+    "preflightToken": "signed-preflight-token",
+    "requestHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "riskSetHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expectedGeneration": 0,
+    "riskAcknowledgements": [],
+    "actionSpec": {}
+  },
+  "operationCancel": {
+    "schemaVersion": "capability-v2"
+  },
+  "integrationTest": {
+    "schemaVersion": "capability-v2",
+    "integrationKey": "loki",
+    "intent": "create",
+    "configuration": {
+      "endpointUrl": "https://loki.logging.svc:3100",
+      "authSecretRef": "k8s-secret://clusters/kind/namespaces/logging/secrets/loki?resourceVersion=42",
+      "tls": {
+        "mode": "systemca"
+      },
+      "config": {}
+    }
+  },
+  "integrationCreate": {
+    "schemaVersion": "capability-v2",
+    "integrationKey": "loki",
+    "testToken": "signed-integration-test-token",
+    "requestHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "configuration": {
+      "endpointUrl": "https://loki.logging.svc:3100",
+      "authSecretRef": "k8s-secret://clusters/kind/namespaces/logging/secrets/loki?resourceVersion=42",
+      "tls": {
+        "mode": "systemca"
+      },
+      "config": {}
+    }
+  },
+  "integrationMutation": {
+    "schemaVersion": "capability-v2",
+    "testToken": "signed-integration-test-token",
+    "requestHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "configuration": {
+      "endpointUrl": "https://loki.logging.svc:3100",
+      "tls": {
+        "mode": "systemca"
+      },
+      "config": {}
+    }
+  },
+  "repositoryCreate": {
+    "schemaVersion": "capability-v2",
+    "repositoryKey": "internal-loki",
+    "displayName": "Internal Loki",
+    "repositoryType": "helm-oci",
+    "url": "oci://registry.kind.test/opshub",
+    "trustPolicy": {
+      "requireDigest": true,
+      "requireProvenance": false,
+      "requireOciSignature": true,
+      "requireSbom": true,
+      "blockUnknownSeverity": true,
+      "allowedSignerIdentities": []
+    },
+    "enabled": true
+  },
+  "repositoryPatch": {
+    "schemaVersion": "capability-v2",
+    "displayName": "Internal Loki Stable",
+    "enabled": true
+  }
+}

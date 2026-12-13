@@ -21,10 +21,14 @@ package sshclient
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -33,11 +37,63 @@ import (
 
 // Client SSH客户端
 type Client struct {
-	client *ssh.Client
+	client           *ssh.Client
+	stopContextWatch func() bool
 }
 
 // NewClient 创建SSH客户端
 func NewClient(host string, port int, username, password string, privateKey []byte, passphrase string) (*Client, error) {
+	return NewClientWithHostKeyCallback(
+		host,
+		port,
+		username,
+		password,
+		privateKey,
+		passphrase,
+		ssh.InsecureIgnoreHostKey(),
+	)
+}
+
+// NewClientWithHostKeyCallback creates an SSH client with an explicit server
+// identity verifier. Credential-bearing automation should use this constructor
+// with a pinned host-key callback instead of accepting any server key.
+func NewClientWithHostKeyCallback(host string, port int, username, password string, privateKey []byte, passphrase string, hostKeyCallback ssh.HostKeyCallback) (*Client, error) {
+	return NewClientContextWithHostKeyCallback(context.Background(), host, port, username, password, privateKey, passphrase, hostKeyCallback)
+}
+
+func NewClientContextWithHostKeyCallback(ctx context.Context, host string, port int, username, password string, privateKey []byte, passphrase string, callback ssh.HostKeyCallback) (*Client, error) {
+	return newClientContext(ctx, host, port, username, password, privateKey, passphrase, callback)
+}
+
+// NewClientContext bounds both dialing and SSH handshaking, and closes the
+// connection if its operation is canceled. Call Close to release the watcher.
+func NewClientContext(ctx context.Context, host string, port int, username, password string, privateKey []byte, passphrase string) (*Client, error) {
+	return newClientContext(ctx, host, port, username, password, privateKey, passphrase, ssh.InsecureIgnoreHostKey())
+}
+
+func newClientContext(ctx context.Context, host string, port int, username, password string, privateKey []byte, passphrase string, hostKeyCallback ssh.HostKeyCallback) (*Client, error) {
+	return newClientWithDialerContext(ctx, host, port, username, password, privateKey, passphrase, hostKeyCallback, (&net.Dialer{}).DialContext)
+}
+
+// NewClientFromConnContext takes ownership of an existing authenticated-route
+// transport. Authentication, host verification and cancellation match TCP clients.
+func NewClientFromConnContext(ctx context.Context, conn net.Conn, host string, port int, username, password string, privateKey []byte, passphrase string, callback ssh.HostKeyCallback) (*Client, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("SSH transport is required")
+	}
+	client, err := newClientWithDialerContext(ctx, host, port, username, password, privateKey, passphrase, callback,
+		func(context.Context, string, string) (net.Conn, error) { return conn, nil })
+	if err != nil {
+		_ = conn.Close()
+	}
+	return client, err
+}
+
+func newClientWithDialerContext(ctx context.Context, host string, port int, username, password string, privateKey []byte, passphrase string, hostKeyCallback ssh.HostKeyCallback, dial func(context.Context, string, string) (net.Conn, error)) (*Client, error) {
+	if hostKeyCallback == nil {
+		return nil, fmt.Errorf("SSH host key verifier is required")
+	}
+
 	var authMethods []ssh.AuthMethod
 
 	// 优先使用私钥认证
@@ -70,25 +126,122 @@ func NewClient(host string, port int, username, password string, privateKey []by
 	config := &ssh.ClientConfig{
 		User:            username,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 生产环境应该验证主机密钥
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         10 * time.Second,
 	}
 
-	address := fmt.Sprintf("%s:%d", host, port)
-	client, err := ssh.Dial("tcp", address, config)
+	address := net.JoinHostPort(host, fmt.Sprint(port))
+	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := dial(connectCtx, "tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("SSH连接失败: %w", err)
 	}
-
-	return &Client{client: client}, nil
+	stopHandshake := context.AfterFunc(connectCtx, func() { _ = conn.Close() })
+	sshConn, channels, requests, err := ssh.NewClientConn(conn, address, config)
+	stopped := stopHandshake()
+	if err != nil || !stopped || connectCtx.Err() != nil {
+		_ = conn.Close()
+		if connectCtx.Err() != nil {
+			err = connectCtx.Err()
+		}
+		return nil, fmt.Errorf("SSH握手失败: %w", err)
+	}
+	client := ssh.NewClient(sshConn, channels, requests)
+	return &Client{client: client, stopContextWatch: context.AfterFunc(ctx, func() { _ = client.Close() })}, nil
 }
 
 // Close 关闭连接
 func (c *Client) Close() error {
+	if c.stopContextWatch != nil {
+		c.stopContextWatch()
+	}
 	if c.client != nil {
 		return c.client.Close()
 	}
 	return nil
+}
+
+// ExecuteWithContext includes session creation in the timeout. Closing the
+// transport also unblocks SSH requests when the peer stops responding.
+func (c *Client) ExecuteWithContext(ctx context.Context, command string, timeout time.Duration) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(runCtx, func() { _ = c.client.Close() })
+	defer stop()
+	output, err := c.Execute(command)
+	if runCtx.Err() != nil {
+		return "", runCtx.Err()
+	}
+	return output, err
+}
+
+type cappedOutputBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func (b *cappedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	if b.maxBytes > 0 && b.buf.Len() >= b.maxBytes {
+		b.truncated = true
+		return origLen, nil
+	}
+	remain := b.maxBytes - b.buf.Len()
+	if b.maxBytes > 0 && len(p) > remain {
+		_, _ = b.buf.Write(p[:remain])
+		b.truncated = true
+		return origLen, nil
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+// ExecuteBoundedReadOnly runs a single non-interactive command with a hard context timeout
+// and combined stdout+stderr byte cap, preserving diagnostic output even on non-zero exit codes
+// (such as grep returning 1 on no match or systemctl status returning 3 on a stopped unit).
+func (c *Client) ExecuteBoundedReadOnly(ctx context.Context, command string, timeout time.Duration, maxBytes int) (string, int, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = 32 * 1024
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(runCtx, func() { _ = c.client.Close() })
+	defer stop()
+
+	session, err := c.client.NewSession()
+	if err != nil {
+		if runCtx.Err() != nil {
+			return "", -1, false, fmt.Errorf("SSH 会话建立超时 (%s)", timeout)
+		}
+		return "", -1, false, fmt.Errorf("创建 SSH 会话失败: %w", err)
+	}
+	defer session.Close()
+
+	out := &cappedOutputBuffer{maxBytes: maxBytes}
+	session.Stdout = out
+	session.Stderr = out
+
+	runErr := session.Run(command)
+	text := out.buf.String()
+	if runCtx.Err() != nil {
+		return text, -1, out.truncated, fmt.Errorf("命令执行超过 %s 超时限制，已强制中断", timeout)
+	}
+	if runErr == nil {
+		return text, 0, out.truncated, nil
+	}
+	var exitErr *ssh.ExitError
+	if errors.As(runErr, &exitErr) {
+		return text, exitErr.ExitStatus(), out.truncated, nil
+	}
+	return text, -1, out.truncated, fmt.Errorf("SSH 命令执行异常: %w", runErr)
 }
 
 // Execute 执行命令

@@ -14,6 +14,12 @@ import (
 	"time"
 
 	mysqlDriver "github.com/go-sql-driver/mysql"
+	"github.com/ydcloud-dy/opshub/pkg/agentdb"
+)
+
+const (
+	maxDatabaseInstanceVersionLength       = 255
+	maxDatabaseInstanceVersionDetailLength = 2000
 )
 
 type ConnectionCredential struct {
@@ -41,52 +47,84 @@ type DatabaseBackupPolicy struct {
 }
 
 type UseCase struct {
-	instanceRepo           InstanceRepo
-	schemaRepo             SchemaRepo
-	tableRepo              TableRepo
-	columnRepo             ColumnRepo
-	indexRepo              IndexRepo
-	tableRelationRepo      TableRelationRepo
-	metadataRepo           MetadataRepo
-	redisMetadataRepo      RedisMetadataRepo
-	syncJobRepo            SyncJobRepo
-	auditRepo              QueryAuditRepo
-	backupTaskRepo         BackupTaskRepo
-	backupRecordRepo       BackupRecordRepo
-	backupPolicyConfigRepo BackupPolicyConfigRepo
-	backupChainStateRepo   BackupChainStateRepo
-	backupAlertRuleRepo    BackupAlertRuleRepo
-	backupAlertStateRepo   BackupAlertStateRepo
-	restoreJobRepo         RestoreJobRepo
-	capacitySnapshotRepo   CapacitySnapshotRepo
-	inspectionReportRepo   InspectionReportRepo
-	logArchiveStreamRepo   LogArchiveStreamRepo
-	logArchiveRepo         LogArchiveRepo
-	logArchiveEventRepo    LogArchiveEventRepo
-	restorePlanRepo        RestorePlanRepo
-	storageProfileRepo     StorageProfileRepo
-	secretProfileRepo      SecretProfileRepo
-	runnerHostRepo         RunnerHostRepo
-	runnerToolProfileRepo  RunnerToolProfileRepo
-	runnerToolOfflineRepo  RunnerToolOfflinePackageRepo
-	runnerJobRepo          RunnerJobRepo
-	barmanServerRepo       BarmanServerRepo
-	instanceReplicaRepo    InstanceReplicaRepo
-	replicationCheckRepo   ReplicationCheckRepo
-	replicaIncidentRepo    ReplicaIncidentGuideRepo
-	replicaActionRepo      ReplicaActionRepo
-	credentialIDExists     func(ctx context.Context, id uint) error
-	credentialResolver     func(ctx context.Context, id uint) (*ConnectionCredential, error)
-	writePolicyResolver    func(ctx context.Context) (*DatabaseWritePolicy, error)
-	backupPolicyResolver   func(ctx context.Context) (*DatabaseBackupPolicy, error)
-	backupAlertNotifier    DatabaseBackupAlertNotifier
-	backupRunMu            sync.Mutex
-	backupRunningTasks     map[uint]struct{}
-	backupRunningPolicies  map[uint]struct{}
-	backupRunningInstances map[uint]struct{}
-	restoreRunMu           sync.Mutex
-	restoreRunningTargets  map[string]struct{}
-	startedAt              time.Time
+	metadataTasks               MetadataTaskRepo
+	metadataTaskAuthorize       func(context.Context, uint, DatabaseTarget) error
+	catalogRepo                 DatabaseCatalogRepo
+	metadataSyncMu              sync.Mutex
+	metadataSyncRunning         map[string]bool
+	instanceRepo                InstanceRepo
+	schemaRepo                  SchemaRepo
+	tableRepo                   TableRepo
+	columnRepo                  ColumnRepo
+	indexRepo                   IndexRepo
+	tableRelationRepo           TableRelationRepo
+	metadataRepo                MetadataRepo
+	redisMetadataRepo           RedisMetadataRepo
+	syncJobRepo                 SyncJobRepo
+	auditRepo                   QueryAuditRepo
+	backupTaskRepo              BackupTaskRepo
+	backupRecordRepo            BackupRecordRepo
+	backupPolicyConfigRepo      BackupPolicyConfigRepo
+	backupChainStateRepo        BackupChainStateRepo
+	backupAlertRuleRepo         BackupAlertRuleRepo
+	backupAlertStateRepo        BackupAlertStateRepo
+	restoreJobRepo              RestoreJobRepo
+	capacitySnapshotRepo        CapacitySnapshotRepo
+	instancePerformanceRepo     InstancePerformanceRepo
+	postgresPerformance         agentdb.PostgreSQLPerformanceSampler
+	inspectionReportRepo        InspectionReportRepo
+	logArchiveStreamRepo        LogArchiveStreamRepo
+	logArchiveRepo              LogArchiveRepo
+	logArchiveEventRepo         LogArchiveEventRepo
+	restorePlanRepo             RestorePlanRepo
+	storageProfileRepo          StorageProfileRepo
+	secretProfileRepo           SecretProfileRepo
+	restoreRuntimeProfileRepo   RestoreRuntimeProfileRepo
+	instanceRuntimeManifestRepo InstanceRuntimeManifestRepo
+	runnerHostRepo              RunnerHostRepo
+	runnerToolProfileRepo       RunnerToolProfileRepo
+	runnerToolOfflineRepo       RunnerToolOfflinePackageRepo
+	runnerJobRepo               RunnerJobRepo
+	operationLockRepo           OperationLockRepo
+	protectionBootstrapRepo     ProtectionBootstrapJobRepo
+	barmanServerRepo            BarmanServerRepo
+	instanceReplicaRepo         InstanceReplicaRepo
+	replicationCheckRepo        ReplicationCheckRepo
+	replicaIncidentRepo         ReplicaIncidentGuideRepo
+	replicaActionRepo           ReplicaActionRepo
+	credentialIDExists          func(ctx context.Context, id uint) error
+	credentialBindingValidator  func(ctx context.Context, id uint, targetType, purpose, protocol string) error
+	credentialResolver          func(ctx context.Context, id uint) (*ConnectionCredential, error)
+	writePolicyResolver         func(ctx context.Context) (*DatabaseWritePolicy, error)
+	backupPolicyResolver        func(ctx context.Context) (*DatabaseBackupPolicy, error)
+	backupAlertNotifier         DatabaseBackupAlertNotifier
+	backupRunMu                 sync.Mutex
+	backupRunningTasks          map[uint]struct{}
+	backupRunningPolicies       map[uint]struct{}
+	backupRunningInstances      map[uint]struct{}
+	restoreRunMu                sync.Mutex
+	restoreRunningTargets       map[string]struct{}
+	startedAt                   time.Time
+}
+
+// WithCredentialBindingValidator installs the credential center's semantic
+// validator without changing the legacy constructor used by plugins/tests.
+func (uc *UseCase) WithCredentialBindingValidator(validator func(ctx context.Context, id uint, targetType, purpose, protocol string) error) *UseCase {
+	uc.credentialBindingValidator = validator
+	return uc
+}
+
+func (uc *UseCase) validateCredentialForBinding(ctx context.Context, id uint, targetType, purpose, protocol string) error {
+	if id == 0 {
+		return nil
+	}
+	if uc.credentialBindingValidator != nil {
+		return uc.credentialBindingValidator(ctx, id, targetType, purpose, protocol)
+	}
+	if uc.credentialIDExists != nil {
+		return uc.credentialIDExists(ctx, id)
+	}
+	return nil
 }
 
 func NewUseCase(
@@ -147,6 +185,8 @@ func (uc *UseCase) SetBackupGovernanceRepos(
 	secretProfileRepo SecretProfileRepo,
 	runnerHostRepo RunnerHostRepo,
 	runnerJobRepo RunnerJobRepo,
+	operationLockRepo OperationLockRepo,
+	protectionBootstrapRepo ProtectionBootstrapJobRepo,
 	barmanServerRepo BarmanServerRepo,
 	backupPolicyConfigRepo BackupPolicyConfigRepo,
 	backupChainStateRepo BackupChainStateRepo,
@@ -162,6 +202,8 @@ func (uc *UseCase) SetBackupGovernanceRepos(
 	uc.secretProfileRepo = secretProfileRepo
 	uc.runnerHostRepo = runnerHostRepo
 	uc.runnerJobRepo = runnerJobRepo
+	uc.operationLockRepo = operationLockRepo
+	uc.protectionBootstrapRepo = protectionBootstrapRepo
 	uc.barmanServerRepo = barmanServerRepo
 	uc.backupPolicyConfigRepo = backupPolicyConfigRepo
 	uc.backupChainStateRepo = backupChainStateRepo
@@ -197,6 +239,14 @@ func (uc *UseCase) SetRunnerToolRepos(runnerToolProfileRepo RunnerToolProfileRep
 	uc.runnerToolOfflineRepo = runnerToolOfflineRepo
 }
 
+func (uc *UseCase) SetRestoreRuntimeRepos(profileRepo RestoreRuntimeProfileRepo, manifestRepo InstanceRuntimeManifestRepo) {
+	if uc == nil {
+		return
+	}
+	uc.restoreRuntimeProfileRepo = profileRepo
+	uc.instanceRuntimeManifestRepo = manifestRepo
+}
+
 func (uc *UseCase) SetReplicaGovernanceRepos(
 	instanceReplicaRepo InstanceReplicaRepo,
 	replicationCheckRepo ReplicationCheckRepo,
@@ -213,21 +263,24 @@ func (uc *UseCase) SetReplicaGovernanceRepos(
 }
 
 type DatabaseInstanceRequest struct {
-	ID               uint   `json:"id"`
-	Name             string `json:"name" binding:"required,min=2,max=100"`
-	DBType           string `json:"dbType" binding:"required"`
-	Host             string `json:"host" binding:"required,max=255"`
-	Port             int    `json:"port" binding:"omitempty,min=1,max=65535"`
-	DefaultDatabase  string `json:"defaultDatabase" binding:"omitempty,max=120"`
-	CredentialID     uint   `json:"credentialId" binding:"required"`
-	TLSEnabled       bool   `json:"tlsEnabled"`
-	ConnectionParams string `json:"connectionParams"`
-	Status           string `json:"status" binding:"omitempty,oneof=enabled disabled"`
-	Environment      string `json:"environment" binding:"omitempty,max=50"`
-	BusinessSystem   string `json:"businessSystem" binding:"omitempty,max=100"`
-	Owner            string `json:"owner" binding:"omitempty,max=100"`
-	Tags             string `json:"tags" binding:"omitempty,max=500"`
-	Remark           string `json:"remark" binding:"omitempty,max=500"`
+	ShowAllDatabases         bool   `json:"showAllDatabases"`
+	ShowTemplateDatabases    bool   `json:"showTemplateDatabases"`
+	ShowUnavailableDatabases bool   `json:"showUnavailableDatabases"`
+	ID                       uint   `json:"id"`
+	Name                     string `json:"name" binding:"required,min=2,max=100"`
+	DBType                   string `json:"dbType" binding:"required"`
+	Host                     string `json:"host" binding:"required,max=255"`
+	Port                     int    `json:"port" binding:"omitempty,min=1,max=65535"`
+	DefaultDatabase          string `json:"defaultDatabase" binding:"omitempty,max=120"`
+	CredentialID             uint   `json:"credentialId" binding:"required"`
+	TLSEnabled               bool   `json:"tlsEnabled"`
+	ConnectionParams         string `json:"connectionParams"`
+	Status                   string `json:"status" binding:"omitempty,oneof=enabled disabled"`
+	Environment              string `json:"environment" binding:"omitempty,max=50"`
+	BusinessSystem           string `json:"businessSystem" binding:"omitempty,max=100"`
+	Owner                    string `json:"owner" binding:"omitempty,max=100"`
+	Tags                     string `json:"tags" binding:"omitempty,max=500"`
+	Remark                   string `json:"remark" binding:"omitempty,max=500"`
 }
 
 type DatabaseInstanceListRequest struct {
@@ -242,6 +295,7 @@ type DatabaseInstanceListRequest struct {
 }
 
 type DatabaseQueryAuditListRequest struct {
+	DatabaseName       string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	Page               int    `form:"page"`
 	PageSize           int    `form:"pageSize"`
 	Keyword            string `form:"keyword"`
@@ -417,6 +471,7 @@ type DatabaseReplicaActionListRequest struct {
 }
 
 type DatabaseTableRelationListRequest struct {
+	DatabaseName     string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	InstanceID       uint   `form:"-" json:"-"`
 	SchemaName       string `form:"schemaName"`
 	TableName        string `form:"tableName"`
@@ -427,22 +482,29 @@ type DatabaseTableRelationListRequest struct {
 }
 
 type DatabaseInstancePermissionRequest struct {
-	RoleID      uint `json:"roleId" binding:"required"`
-	InstanceID  uint `json:"instanceId" binding:"required"`
-	Permissions uint `json:"permissions" binding:"required"`
+	DatabaseScope string   `json:"databaseScope" binding:"omitempty,oneof=default selected all"`
+	DatabaseNames []string `json:"databaseNames"`
+	RoleID        uint     `json:"roleId" binding:"required"`
+	InstanceID    uint     `json:"instanceId" binding:"required"`
+	Permissions   uint     `json:"permissions" binding:"required"`
 }
 
 type DatabaseInstancePermissionAuditRequest struct {
-	RoleID            uint   `json:"roleId"`
-	RoleName          string `json:"roleName"`
-	RoleCode          string `json:"roleCode"`
-	InstanceID        uint   `json:"instanceId"`
-	InstanceName      string `json:"instanceName"`
-	BeforePermissions uint   `json:"beforePermissions"`
-	AfterPermissions  uint   `json:"afterPermissions"`
+	RoleID              uint     `json:"roleId"`
+	RoleName            string   `json:"roleName"`
+	RoleCode            string   `json:"roleCode"`
+	InstanceID          uint     `json:"instanceId"`
+	InstanceName        string   `json:"instanceName"`
+	BeforePermissions   uint     `json:"beforePermissions"`
+	AfterPermissions    uint     `json:"afterPermissions"`
+	BeforeDatabaseScope string   `json:"beforeDatabaseScope"`
+	BeforeDatabaseNames []string `json:"beforeDatabaseNames"`
+	AfterDatabaseScope  string   `json:"afterDatabaseScope"`
+	AfterDatabaseNames  []string `json:"afterDatabaseNames"`
 }
 
 type DatabaseQueryRequest struct {
+	DatabaseName           string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	SchemaName             string `json:"schemaName" binding:"omitempty,max=150"`
 	SQLText                string `json:"sqlText" binding:"required"`
 	Limit                  int    `json:"limit" binding:"omitempty,min=1,max=5000"`
@@ -452,11 +514,13 @@ type DatabaseQueryRequest struct {
 }
 
 type DatabaseWriteValidateRequest struct {
-	SchemaName string `json:"schemaName" binding:"omitempty,max=150"`
-	SQLText    string `json:"sqlText" binding:"required"`
+	DatabaseName string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
+	SchemaName   string `json:"schemaName" binding:"omitempty,max=150"`
+	SQLText      string `json:"sqlText" binding:"required"`
 }
 
 type DatabaseWriteExecuteRequest struct {
+	DatabaseName   string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	SchemaName     string `json:"schemaName" binding:"omitempty,max=150"`
 	SQLText        string `json:"sqlText" binding:"required"`
 	Reason         string `json:"reason" binding:"omitempty,max=500"`
@@ -465,8 +529,9 @@ type DatabaseWriteExecuteRequest struct {
 }
 
 type DatabaseDDLValidateRequest struct {
-	SchemaName string `json:"schemaName" binding:"omitempty,max=150"`
-	SQLText    string `json:"sqlText" binding:"required"`
+	DatabaseName string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
+	SchemaName   string `json:"schemaName" binding:"omitempty,max=150"`
+	SQLText      string `json:"sqlText" binding:"required"`
 }
 
 type DatabaseBackupTaskRequest struct {
@@ -537,47 +602,53 @@ type QueryOperator struct {
 }
 
 type DatabaseInstanceVO struct {
-	ID                    uint    `json:"id"`
-	Name                  string  `json:"name"`
-	DBType                string  `json:"dbType"`
-	DBTypeText            string  `json:"dbTypeText"`
-	Engine                string  `json:"engine"`
-	Version               string  `json:"version"`
-	Host                  string  `json:"host"`
-	Port                  int     `json:"port"`
-	Endpoint              string  `json:"endpoint"`
-	DefaultDatabase       string  `json:"defaultDatabase"`
-	CredentialID          uint    `json:"credentialId"`
-	TLSEnabled            bool    `json:"tlsEnabled"`
-	ConnectionParams      string  `json:"connectionParams"`
-	Status                string  `json:"status"`
-	StatusText            string  `json:"statusText"`
-	Environment           string  `json:"environment"`
-	BusinessSystem        string  `json:"businessSystem"`
-	Owner                 string  `json:"owner"`
-	Tags                  string  `json:"tags"`
-	Remark                string  `json:"remark"`
-	LastTestAt            string  `json:"lastTestAt,omitempty"`
-	LastSyncAt            string  `json:"lastSyncAt,omitempty"`
-	CapacitySizeText      string  `json:"capacitySizeText,omitempty"`
-	CapacityGrowthText    string  `json:"capacityGrowthText,omitempty"`
-	CapacityGrowthPercent float64 `json:"capacityGrowthPercent"`
-	CapacityCollectedAt   string  `json:"capacityCollectedAt,omitempty"`
-	Permissions           uint    `json:"permissions"`
-	CreatedAt             string  `json:"createdAt"`
-	UpdatedAt             string  `json:"updatedAt"`
+	ShowAllDatabases         bool    `json:"showAllDatabases"`
+	ShowTemplateDatabases    bool    `json:"showTemplateDatabases"`
+	ShowUnavailableDatabases bool    `json:"showUnavailableDatabases"`
+	ID                       uint    `json:"id"`
+	Name                     string  `json:"name"`
+	DBType                   string  `json:"dbType"`
+	DBTypeText               string  `json:"dbTypeText"`
+	Engine                   string  `json:"engine"`
+	Version                  string  `json:"version"`
+	VersionDetail            string  `json:"versionDetail"`
+	Host                     string  `json:"host"`
+	Port                     int     `json:"port"`
+	Endpoint                 string  `json:"endpoint"`
+	DefaultDatabase          string  `json:"defaultDatabase"`
+	CredentialID             uint    `json:"credentialId"`
+	TLSEnabled               bool    `json:"tlsEnabled"`
+	ConnectionParams         string  `json:"connectionParams"`
+	Status                   string  `json:"status"`
+	StatusText               string  `json:"statusText"`
+	Environment              string  `json:"environment"`
+	BusinessSystem           string  `json:"businessSystem"`
+	Owner                    string  `json:"owner"`
+	Tags                     string  `json:"tags"`
+	Remark                   string  `json:"remark"`
+	LastTestAt               string  `json:"lastTestAt,omitempty"`
+	LastSyncAt               string  `json:"lastSyncAt,omitempty"`
+	CapacitySizeText         string  `json:"capacitySizeText,omitempty"`
+	CapacityGrowthText       string  `json:"capacityGrowthText,omitempty"`
+	CapacityGrowthPercent    float64 `json:"capacityGrowthPercent"`
+	CapacityCollectedAt      string  `json:"capacityCollectedAt,omitempty"`
+	Permissions              uint    `json:"permissions"`
+	CreatedAt                string  `json:"createdAt"`
+	UpdatedAt                string  `json:"updatedAt"`
 }
 
 type DatabaseInstancePermissionVO struct {
-	ID           uint   `json:"id"`
-	RoleID       uint   `json:"roleId"`
-	RoleName     string `json:"roleName"`
-	RoleCode     string `json:"roleCode"`
-	InstanceID   uint   `json:"instanceId"`
-	InstanceName string `json:"instanceName"`
-	Permissions  uint   `json:"permissions"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
+	DatabaseScope string   `json:"databaseScope" binding:"omitempty,oneof=default selected all"`
+	DatabaseNames []string `json:"databaseNames"`
+	ID            uint     `json:"id"`
+	RoleID        uint     `json:"roleId"`
+	RoleName      string   `json:"roleName"`
+	RoleCode      string   `json:"roleCode"`
+	InstanceID    uint     `json:"instanceId"`
+	InstanceName  string   `json:"instanceName"`
+	Permissions   uint     `json:"permissions"`
+	CreatedAt     string   `json:"createdAt"`
+	UpdatedAt     string   `json:"updatedAt"`
 }
 
 type DatabaseInstanceReplicaVO struct {
@@ -646,6 +717,11 @@ type DatabaseReplicationCheckVO struct {
 	TriggerSourceText         string `json:"triggerSourceText"`
 	OperatorID                uint   `json:"operatorId"`
 	OperatorName              string `json:"operatorName"`
+	RetentionClass            string `json:"retentionClass"`
+	StateChanged              bool   `json:"stateChanged"`
+	FirstCheckedAt            string `json:"firstCheckedAt"`
+	FirstRawStatusJSON        string `json:"firstRawStatusJson,omitempty"`
+	RepeatCount               uint64 `json:"repeatCount"`
 	CreatedAt                 string `json:"createdAt"`
 }
 
@@ -785,33 +861,59 @@ type DatabaseReplicaActionVO struct {
 }
 
 type SupportedTypeVO struct {
-	Type            string `json:"type"`
-	Name            string `json:"name"`
-	DefaultPort     int    `json:"defaultPort"`
-	MetadataEnabled bool   `json:"metadataEnabled"`
-	QueryEnabled    bool   `json:"queryEnabled"`
-	TestEnabled     bool   `json:"testEnabled"`
-	TopologyEnabled bool   `json:"topologyEnabled"`
-	Phase           string `json:"phase"`
+	Type            string                      `json:"type"`
+	Name            string                      `json:"name"`
+	DefaultPort     int                         `json:"defaultPort"`
+	Capabilities    SupportedTypeCapabilitiesVO `json:"capabilities"`
+	MetadataEnabled bool                        `json:"metadataEnabled"`
+	QueryEnabled    bool                        `json:"queryEnabled"`
+	TestEnabled     bool                        `json:"testEnabled"`
+	TopologyEnabled bool                        `json:"topologyEnabled"`
+	Phase           string                      `json:"phase"`
+}
+
+// SupportedTypeCapabilitiesVO is the canonical, structured capability matrix.
+// The four legacy *Enabled fields above are populated from this value to keep
+// older clients compatible without maintaining two independent truth sources.
+type SupportedTypeCapabilitiesVO struct {
+	ConnectionTest    SupportedCapabilityVO `json:"connectionTest"`
+	Metadata          SupportedCapabilityVO `json:"metadata"`
+	Query             SupportedCapabilityVO `json:"query"`
+	Topology          SupportedCapabilityVO `json:"topology"`
+	Backup            SupportedCapabilityVO `json:"backup"`
+	Restore           SupportedCapabilityVO `json:"restore"`
+	Capacity          SupportedCapabilityVO `json:"capacity"`
+	Diagnosis         SupportedCapabilityVO `json:"diagnosis"`
+	Inspection        SupportedCapabilityVO `json:"inspection"`
+	ReplicationHealth SupportedCapabilityVO `json:"replicationHealth"`
+}
+
+type SupportedCapabilityVO struct {
+	Supported bool   `json:"supported"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type ConnectionTestResultVO struct {
-	InstanceID uint   `json:"instanceId"`
-	Name       string `json:"name"`
-	DBType     string `json:"dbType"`
-	Version    string `json:"version"`
-	LatencyMs  int64  `json:"latencyMs"`
-	Message    string `json:"message"`
-	TestedAt   string `json:"testedAt"`
+	DatabaseName  string `json:"databaseName"`
+	InstanceID    uint   `json:"instanceId"`
+	Name          string `json:"name"`
+	DBType        string `json:"dbType"`
+	Version       string `json:"version"`
+	VersionDetail string `json:"versionDetail"`
+	LatencyMs     int64  `json:"latencyMs"`
+	Message       string `json:"message"`
+	TestedAt      string `json:"testedAt"`
 }
 
 type MetadataSyncResultVO struct {
+	DatabaseName   string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	JobID          uint   `json:"jobId"`
 	InstanceID     uint   `json:"instanceId"`
 	Name           string `json:"name"`
 	Status         string `json:"status"`
 	Message        string `json:"message"`
 	Version        string `json:"version"`
+	VersionDetail  string `json:"versionDetail"`
 	DurationMs     int64  `json:"durationMs"`
 	SchemasCount   int    `json:"schemasCount"`
 	TablesCount    int    `json:"tablesCount"`
@@ -822,6 +924,7 @@ type MetadataSyncResultVO struct {
 }
 
 type DatabaseSchemaVO struct {
+	DatabaseName string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	ID           uint   `json:"id"`
 	InstanceID   uint   `json:"instanceId"`
 	SchemaName   string `json:"schemaName"`
@@ -835,6 +938,7 @@ type DatabaseSchemaVO struct {
 }
 
 type DatabaseTableVO struct {
+	DatabaseName   string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	ID             uint   `json:"id"`
 	InstanceID     uint   `json:"instanceId"`
 	SchemaName     string `json:"schemaName"`
@@ -855,6 +959,7 @@ type DatabaseTableVO struct {
 }
 
 type DatabaseColumnVO struct {
+	DatabaseName    string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	ID              uint   `json:"id"`
 	InstanceID      uint   `json:"instanceId"`
 	SchemaName      string `json:"schemaName"`
@@ -870,19 +975,21 @@ type DatabaseColumnVO struct {
 }
 
 type DatabaseIndexVO struct {
-	ID          uint   `json:"id"`
-	InstanceID  uint   `json:"instanceId"`
-	SchemaName  string `json:"schemaName"`
-	TableName   string `json:"tableName"`
-	IndexName   string `json:"indexName"`
-	IndexType   string `json:"indexType"`
-	Columns     string `json:"columns"`
-	IsUnique    bool   `json:"isUnique"`
-	Cardinality int64  `json:"cardinality"`
-	Comment     string `json:"comment"`
+	DatabaseName string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
+	ID           uint   `json:"id"`
+	InstanceID   uint   `json:"instanceId"`
+	SchemaName   string `json:"schemaName"`
+	TableName    string `json:"tableName"`
+	IndexName    string `json:"indexName"`
+	IndexType    string `json:"indexType"`
+	Columns      string `json:"columns"`
+	IsUnique     bool   `json:"isUnique"`
+	Cardinality  int64  `json:"cardinality"`
+	Comment      string `json:"comment"`
 }
 
 type DatabaseTableRelationVO struct {
+	DatabaseName         string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	ID                   uint   `json:"id"`
 	InstanceID           uint   `json:"instanceId"`
 	SchemaName           string `json:"schemaName"`
@@ -951,6 +1058,7 @@ type DatabaseTableRelationGraphVO struct {
 }
 
 type DatabaseQueryResultVO struct {
+	DatabaseName    string           `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	AuditID         uint             `json:"auditId"`
 	InstanceID      uint             `json:"instanceId"`
 	SchemaName      string           `json:"schemaName"`
@@ -972,6 +1080,7 @@ type DatabaseQueryResultVO struct {
 }
 
 type DatabaseWriteValidateVO struct {
+	DatabaseName      string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	InstanceID        uint   `json:"instanceId"`
 	InstanceName      string `json:"instanceName"`
 	DBType            string `json:"dbType"`
@@ -988,6 +1097,7 @@ type DatabaseWriteValidateVO struct {
 }
 
 type DatabaseDDLValidateVO struct {
+	DatabaseName    string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	InstanceID      uint   `json:"instanceId"`
 	InstanceName    string `json:"instanceName"`
 	DBType          string `json:"dbType"`
@@ -1004,6 +1114,7 @@ type DatabaseDDLValidateVO struct {
 }
 
 type DatabaseWriteExecuteVO struct {
+	DatabaseName      string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	AuditID           uint   `json:"auditId"`
 	AuditAction       string `json:"auditAction"`
 	InstanceID        uint   `json:"instanceId"`
@@ -1291,6 +1402,9 @@ type DatabaseRestoreJobVO struct {
 	PreparedDatadir     string `json:"preparedDatadir"`
 	ContainerName       string `json:"containerName"`
 	ContainerImage      string `json:"containerImage"`
+	RuntimeProfileID    uint   `json:"runtimeProfileId"`
+	RuntimeConfigJSON   string `json:"runtimeConfigJson"`
+	RuntimeMatchJSON    string `json:"runtimeMatchJson"`
 	ListenHost          string `json:"listenHost"`
 	ListenPort          int    `json:"listenPort"`
 	StepJSON            string `json:"stepJson"`
@@ -1311,6 +1425,7 @@ type DatabaseRestoreJobVO struct {
 }
 
 type DatabaseQueryAuditVO struct {
+	DatabaseName      string `json:"databaseName" form:"databaseName" binding:"omitempty,max=150"`
 	ID                uint   `json:"id"`
 	InstanceID        uint   `json:"instanceId"`
 	InstanceName      string `json:"instanceName"`
@@ -1343,26 +1458,70 @@ type DatabaseQueryAuditVO struct {
 
 func (uc *UseCase) SupportedTypes() []*SupportedTypeVO {
 	return []*SupportedTypeVO{
-		{Type: DBTypeMySQL, Name: "MySQL", DefaultPort: 3306, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, TopologyEnabled: true, Phase: "phase1"},
-		{Type: DBTypeMariaDB, Name: "MariaDB", DefaultPort: 3306, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, TopologyEnabled: true, Phase: "phase1"},
-		{Type: DBTypePostgreSQL, Name: "PostgreSQL", DefaultPort: 5432, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, TopologyEnabled: true, Phase: "phase1"},
-		{Type: DBTypeSQLServer, Name: "SQL Server", DefaultPort: 1433, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase2"},
-		{Type: DBTypeClickHouse, Name: "ClickHouse", DefaultPort: 9000, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase2"},
-		{Type: DBTypeOracle, Name: "Oracle", DefaultPort: 1521, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase2-research"},
-		{Type: DBTypeRedis, Name: "Redis", DefaultPort: 6379, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, TopologyEnabled: true, Phase: "phase1-redis"},
-		{Type: DBTypeMongoDB, Name: "MongoDB", DefaultPort: 27017, TopologyEnabled: true, Phase: "phase4-topology-only"},
-		{Type: DBTypeElasticsearch, Name: "Elasticsearch", DefaultPort: 9200, TestEnabled: true, TopologyEnabled: true, Phase: "phase4-topology"},
-		{Type: DBTypeOpenSearch, Name: "OpenSearch", DefaultPort: 9200, TestEnabled: true, TopologyEnabled: true, Phase: "phase4-topology"},
-		{Type: DBTypeTiDB, Name: "TiDB", DefaultPort: 4000, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase4-compatible"},
-		{Type: DBTypeOceanBase, Name: "OceanBase MySQL", DefaultPort: 2881, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase4-compatible"},
-		{Type: DBTypeOpenGauss, Name: "openGauss", DefaultPort: 5432, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase4-compatible"},
-		{Type: DBTypeKingbase, Name: "人大金仓 Kingbase", DefaultPort: 54321, MetadataEnabled: true, QueryEnabled: true, TestEnabled: true, Phase: "phase4-compatible"},
-		{Type: DBTypeDameng, Name: "达梦 Dameng", DefaultPort: 5236, Phase: "phase4-research-only"},
+		newSupportedTypeVO(DBTypeMySQL, "MySQL", 3306, "phase1", true, true, true, true),
+		newSupportedTypeVO(DBTypeMariaDB, "MariaDB", 3306, "phase1", true, true, true, true),
+		newSupportedTypeVO(DBTypePostgreSQL, "PostgreSQL", 5432, "phase1", true, true, true, true),
+		newSupportedTypeVO(DBTypeSQLServer, "SQL Server", 1433, "phase2", true, true, true, false),
+		newSupportedTypeVO(DBTypeClickHouse, "ClickHouse", 9000, "phase2", true, true, true, false),
+		newSupportedTypeVO(DBTypeOracle, "Oracle", 1521, "phase2-research", true, true, true, false),
+		newSupportedTypeVO(DBTypeRedis, "Redis", 6379, "phase1-redis", true, true, true, true),
+		newSupportedTypeVO(DBTypeMongoDB, "MongoDB", 27017, "phase4-topology-only", false, false, false, true),
+		newSupportedTypeVO(DBTypeElasticsearch, "Elasticsearch", 9200, "phase4-topology", true, false, false, true),
+		newSupportedTypeVO(DBTypeOpenSearch, "OpenSearch", 9200, "phase4-topology", true, false, false, true),
+		newSupportedTypeVO(DBTypeTiDB, "TiDB", 4000, "phase4-compatible", true, true, true, false),
+		newSupportedTypeVO(DBTypeOceanBase, "OceanBase MySQL", 2881, "phase4-compatible", true, true, true, false),
+		newSupportedTypeVO(DBTypeOpenGauss, "openGauss", 5432, "phase4-compatible", true, true, true, false),
+		newSupportedTypeVO(DBTypeKingbase, "人大金仓 Kingbase", 54321, "phase4-compatible", true, true, true, false),
+		newSupportedTypeVO(DBTypeDameng, "达梦 Dameng", 5236, "phase4-research-only", false, false, false, false),
+	}
+}
+
+func newSupportedTypeVO(dbType, name string, defaultPort int, phase string, test, metadata, query, topology bool) *SupportedTypeVO {
+	capabilities := SupportedTypeCapabilitiesVO{
+		ConnectionTest:    supportedCapability(test, "连接测试尚未接入专用驱动"),
+		Metadata:          supportedCapability(metadata, "元数据同步尚未接入专用驱动"),
+		Query:             supportedCapability(query, "查询执行尚未接入专用驱动"),
+		Topology:          supportedCapability(topology, "拓扑采集尚未接入"),
+		Backup:            supportedCapability(supportsBackupTask(dbType), "备份任务尚未接入"),
+		Restore:           supportedCapability(supportsRestoreDryRun(dbType), "恢复演练尚未接入"),
+		Capacity:          supportedCapability(supportsCapacityCollection(dbType), "容量采集尚未接入"),
+		Diagnosis:         supportedCapability(isDiagnosableType(dbType), "实时指标、会话与慢 SQL 诊断尚未接入"),
+		Inspection:        supportedCapability(isDiagnosableType(dbType), "巡检诊断尚未完整接入"),
+		ReplicationHealth: supportedCapability(isReplicaGovernanceEngine(dbType), "复制健康检查仅支持 MySQL、MariaDB 与 PostgreSQL"),
+	}
+	return &SupportedTypeVO{
+		Type:            dbType,
+		Name:            name,
+		DefaultPort:     defaultPort,
+		Capabilities:    capabilities,
+		MetadataEnabled: capabilities.Metadata.Supported,
+		QueryEnabled:    capabilities.Query.Supported,
+		TestEnabled:     capabilities.ConnectionTest.Supported,
+		TopologyEnabled: capabilities.Topology.Supported,
+		Phase:           phase,
+	}
+}
+
+func supportedCapability(supported bool, unsupportedReason string) SupportedCapabilityVO {
+	if supported {
+		return SupportedCapabilityVO{Supported: true}
+	}
+	return SupportedCapabilityVO{Reason: unsupportedReason}
+}
+
+func supportsCapacityCollection(dbType string) bool {
+	switch normalizeDBType(dbType) {
+	case DBTypeMySQL, DBTypeMariaDB, DBTypeTiDB, DBTypeOceanBase,
+		DBTypePostgreSQL, DBTypeOpenGauss, DBTypeKingbase,
+		DBTypeSQLServer, DBTypeClickHouse, DBTypeOracle, DBTypeRedis:
+		return true
+	default:
+		return false
 	}
 }
 
 func (uc *UseCase) CreateInstance(ctx context.Context, req *DatabaseInstanceRequest) (*DatabaseInstanceVO, error) {
-	if err := uc.validateInstanceRequest(ctx, req); err != nil {
+	if err := uc.validateInstanceRequest(ctx, req, nil); err != nil {
 		return nil, err
 	}
 	status := strings.TrimSpace(req.Status)
@@ -1374,21 +1533,24 @@ func (uc *UseCase) CreateInstance(ctx context.Context, req *DatabaseInstanceRequ
 		port = DefaultPort(req.DBType)
 	}
 	item := &DatabaseInstance{
-		Name:             strings.TrimSpace(req.Name),
-		DBType:           normalizeDBType(req.DBType),
-		Engine:           normalizeDBType(req.DBType),
-		Host:             strings.TrimSpace(req.Host),
-		Port:             port,
-		DefaultDatabase:  strings.TrimSpace(req.DefaultDatabase),
-		CredentialID:     req.CredentialID,
-		TLSEnabled:       req.TLSEnabled,
-		ConnectionParams: strings.TrimSpace(req.ConnectionParams),
-		Status:           status,
-		Environment:      strings.TrimSpace(req.Environment),
-		BusinessSystem:   strings.TrimSpace(req.BusinessSystem),
-		Owner:            strings.TrimSpace(req.Owner),
-		Tags:             strings.TrimSpace(req.Tags),
-		Remark:           strings.TrimSpace(req.Remark),
+		Name:                     strings.TrimSpace(req.Name),
+		DBType:                   normalizeDBType(req.DBType),
+		Engine:                   normalizeDBType(req.DBType),
+		Host:                     strings.TrimSpace(req.Host),
+		Port:                     port,
+		DefaultDatabase:          strings.TrimSpace(req.DefaultDatabase),
+		ShowAllDatabases:         req.ShowAllDatabases,
+		ShowTemplateDatabases:    req.ShowTemplateDatabases,
+		ShowUnavailableDatabases: req.ShowUnavailableDatabases,
+		CredentialID:             req.CredentialID,
+		TLSEnabled:               req.TLSEnabled,
+		ConnectionParams:         strings.TrimSpace(req.ConnectionParams),
+		Status:                   status,
+		Environment:              strings.TrimSpace(req.Environment),
+		BusinessSystem:           strings.TrimSpace(req.BusinessSystem),
+		Owner:                    strings.TrimSpace(req.Owner),
+		Tags:                     strings.TrimSpace(req.Tags),
+		Remark:                   strings.TrimSpace(req.Remark),
 	}
 	if err := uc.instanceRepo.Create(ctx, item); err != nil {
 		return nil, err
@@ -1400,12 +1562,12 @@ func (uc *UseCase) UpdateInstance(ctx context.Context, req *DatabaseInstanceRequ
 	if req.ID == 0 {
 		return fmt.Errorf("数据库实例ID不能为空")
 	}
-	if err := uc.validateInstanceRequest(ctx, req); err != nil {
-		return err
-	}
 	item, err := uc.instanceRepo.GetByID(ctx, req.ID)
 	if err != nil {
 		return fmt.Errorf("数据库实例不存在")
+	}
+	if err := uc.validateInstanceRequest(ctx, req, item); err != nil {
+		return err
 	}
 	item.Name = strings.TrimSpace(req.Name)
 	item.DBType = normalizeDBType(req.DBType)
@@ -1416,6 +1578,9 @@ func (uc *UseCase) UpdateInstance(ctx context.Context, req *DatabaseInstanceRequ
 		item.Port = DefaultPort(req.DBType)
 	}
 	item.DefaultDatabase = strings.TrimSpace(req.DefaultDatabase)
+	item.ShowAllDatabases = req.ShowAllDatabases
+	item.ShowTemplateDatabases = req.ShowTemplateDatabases
+	item.ShowUnavailableDatabases = req.ShowUnavailableDatabases
 	item.CredentialID = req.CredentialID
 	item.TLSEnabled = req.TLSEnabled
 	item.ConnectionParams = strings.TrimSpace(req.ConnectionParams)
@@ -1478,6 +1643,10 @@ func (uc *UseCase) TestInstance(ctx context.Context, id uint) (*ConnectionTestRe
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, item, err = uc.resolveDatabaseInstance(ctx, item)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(item.Status) != DatabaseInstanceStatusEnabled {
 		return nil, fmt.Errorf("数据库实例已禁用")
 	}
@@ -1490,12 +1659,13 @@ func (uc *UseCase) TestInstance(ctx context.Context, id uint) (*ConnectionTestRe
 	}
 
 	start := time.Now()
-	version, err := testSQLConnection(ctx, item, credential)
+	version, versionDetail, err := testSQLConnection(ctx, item, credential)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	item.Version = version
+	item.Version = trimText(version, maxDatabaseInstanceVersionLength)
+	item.VersionDetail = trimText(firstNonEmpty(versionDetail, version), maxDatabaseInstanceVersionDetailLength)
 	item.LastTestAt = &now
 	if strings.TrimSpace(item.Engine) == "" {
 		item.Engine = item.DBType
@@ -1505,13 +1675,15 @@ func (uc *UseCase) TestInstance(ctx context.Context, id uint) (*ConnectionTestRe
 	}
 
 	return &ConnectionTestResultVO{
-		InstanceID: item.ID,
-		Name:       item.Name,
-		DBType:     item.DBType,
-		Version:    version,
-		LatencyMs:  time.Since(start).Milliseconds(),
-		Message:    "连接测试成功",
-		TestedAt:   now.Format("2006-01-02 15:04:05"),
+		DatabaseName:  item.ConnectionDatabase,
+		InstanceID:    item.ID,
+		Name:          item.Name,
+		DBType:        item.DBType,
+		Version:       item.Version,
+		VersionDetail: item.VersionDetail,
+		LatencyMs:     time.Since(start).Milliseconds(),
+		Message:       "连接测试成功",
+		TestedAt:      now.Format("2006-01-02 15:04:05"),
 	}, nil
 }
 
@@ -1519,6 +1691,10 @@ func (uc *UseCase) SyncMetadata(ctx context.Context, id uint) (*MetadataSyncResu
 	item, err := uc.instanceRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
+	}
+	ctx, item, err = uc.resolveDatabaseInstance(ctx, item)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(item.Status) != DatabaseInstanceStatusEnabled {
 		return nil, fmt.Errorf("数据库实例已禁用")
@@ -1534,12 +1710,31 @@ func (uc *UseCase) SyncMetadata(ctx context.Context, id uint) (*MetadataSyncResu
 		return nil, fmt.Errorf("凭据不存在")
 	}
 
+	ctx, releaseLease, err := uc.acquireMetadataLease(ctx, item.ID, item.ConnectionDatabase, "结构同步")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLease()
+	syncKey := fmt.Sprintf("%d:%s", item.ID, item.ConnectionDatabase)
+	uc.metadataSyncMu.Lock()
+	if uc.metadataSyncRunning == nil {
+		uc.metadataSyncRunning = make(map[string]bool)
+	}
+	if uc.metadataSyncRunning[syncKey] {
+		uc.metadataSyncMu.Unlock()
+		return nil, fmt.Errorf("该数据库正在同步，请稍后刷新")
+	}
+	uc.metadataSyncRunning[syncKey] = true
+	uc.metadataSyncMu.Unlock()
+	defer func() { uc.metadataSyncMu.Lock(); delete(uc.metadataSyncRunning, syncKey); uc.metadataSyncMu.Unlock() }()
+
 	start := time.Now()
 	job := &DatabaseSyncJob{
-		InstanceID:  item.ID,
-		TriggerType: "manual",
-		Status:      DatabaseSyncStatusRunning,
-		StartedAt:   &start,
+		InstanceID:   item.ID,
+		DatabaseName: item.ConnectionDatabase,
+		TriggerType:  "manual",
+		Status:       DatabaseSyncStatusRunning,
+		StartedAt:    &start,
 	}
 	if uc.syncJobRepo != nil {
 		if err := uc.syncJobRepo.Create(ctx, job); err != nil {
@@ -1551,7 +1746,7 @@ func (uc *UseCase) SyncMetadata(ctx context.Context, id uint) (*MetadataSyncResu
 		return uc.syncRedisMetadata(ctx, item, credential, job, start)
 	}
 
-	version, schemas, tables, columns, indexes, relations, err := collectSQLMetadata(ctx, item, credential)
+	version, versionDetail, schemas, tables, columns, indexes, relations, err := collectSQLMetadata(ctx, item, credential)
 	now := time.Now()
 	if err != nil {
 		uc.finishSyncJob(ctx, job, DatabaseSyncStatusFailed, err.Error(), start, now, 0, 0, 0, 0)
@@ -1560,35 +1755,50 @@ func (uc *UseCase) SyncMetadata(ctx context.Context, id uint) (*MetadataSyncResu
 	relations = append(relations, buildInferredTableRelations(tables, columns, indexes, relations)...)
 	for _, schema := range schemas {
 		schema.InstanceID = item.ID
+		schema.DatabaseName = item.ConnectionDatabase
 		schema.LastSyncAt = &now
 	}
 	for _, table := range tables {
 		table.InstanceID = item.ID
+		table.DatabaseName = item.ConnectionDatabase
 		table.LastSyncAt = &now
 	}
 	for _, column := range columns {
 		column.InstanceID = item.ID
+		column.DatabaseName = item.ConnectionDatabase
 	}
 	for _, index := range indexes {
 		index.InstanceID = item.ID
+		index.DatabaseName = item.ConnectionDatabase
 	}
 	for _, relation := range relations {
 		relation.InstanceID = item.ID
+		relation.DatabaseName = item.ConnectionDatabase
 		relation.RelationKey = buildTableRelationKey(relation)
 		relation.LastSyncAt = &now
 	}
 
+	metadataProgress(ctx, 95)
 	if err := uc.metadataRepo.ReplaceAll(ctx, item.ID, schemas, tables, columns, indexes, relations); err != nil {
 		uc.finishSyncJob(ctx, job, DatabaseSyncStatusFailed, "写入元数据失败: "+err.Error(), start, now, 0, 0, 0, 0)
 		return nil, fmt.Errorf("写入元数据失败: %w", err)
 	}
 
-	item.Version = version
+	item.Version = trimText(version, maxDatabaseInstanceVersionLength)
+	item.VersionDetail = trimText(firstNonEmpty(versionDetail, version), maxDatabaseInstanceVersionDetailLength)
 	item.LastSyncAt = &now
 	if strings.TrimSpace(item.Engine) == "" {
 		item.Engine = item.DBType
 	}
-	if err := uc.instanceRepo.Update(ctx, item); err != nil {
+	var updateErr error
+	if repo, ok := uc.instanceRepo.(interface {
+		UpdateSyncSummary(context.Context, *DatabaseInstance) error
+	}); ok {
+		updateErr = repo.UpdateSyncSummary(ctx, item)
+	} else {
+		updateErr = uc.instanceRepo.Update(ctx, item)
+	}
+	if err := updateErr; err != nil {
 		uc.finishSyncJob(ctx, job, DatabaseSyncStatusFailed, "更新实例同步时间失败: "+err.Error(), start, now, 0, 0, 0, 0)
 		return nil, err
 	}
@@ -1599,10 +1809,12 @@ func (uc *UseCase) SyncMetadata(ctx context.Context, id uint) (*MetadataSyncResu
 	return &MetadataSyncResultVO{
 		JobID:          job.ID,
 		InstanceID:     item.ID,
+		DatabaseName:   item.ConnectionDatabase,
 		Name:           item.Name,
 		Status:         DatabaseSyncStatusSuccess,
 		Message:        message,
-		Version:        version,
+		Version:        item.Version,
+		VersionDetail:  item.VersionDetail,
 		DurationMs:     duration,
 		SchemasCount:   len(schemas),
 		TablesCount:    len(tables),
@@ -1617,6 +1829,10 @@ func (uc *UseCase) ListSchemas(ctx context.Context, instanceID uint) ([]*Databas
 	instance, err := uc.instanceRepo.GetByID(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
+	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
 	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return uc.listRedisSchemas(ctx, instanceID)
@@ -1636,6 +1852,10 @@ func (uc *UseCase) ListTables(ctx context.Context, instanceID uint, schemaName s
 	instance, err := uc.instanceRepo.GetByID(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
+	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
 	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return uc.listRedisKeys(ctx, instanceID, schemaName)
@@ -1659,6 +1879,10 @@ func (uc *UseCase) ListColumns(ctx context.Context, instanceID uint, schemaName,
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return uc.listRedisKeyDetails(ctx, instanceID, schemaName, tableName)
 	}
@@ -1681,6 +1905,10 @@ func (uc *UseCase) ListIndexes(ctx context.Context, instanceID uint, schemaName,
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return []*DatabaseIndexVO{}, nil
 	}
@@ -1699,6 +1927,7 @@ func (uc *UseCase) ExecuteQuery(ctx context.Context, instanceID uint, req *Datab
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -1750,7 +1979,7 @@ func (uc *UseCase) ListQueryAudits(ctx context.Context, req *DatabaseQueryAuditL
 				}
 			}
 		}
-		list = append(list, uc.toQueryAuditVO(item, instanceNames[item.InstanceID]))
+		list = append(list, uc.toMaskedQueryAuditVO(item, instanceNames[item.InstanceID]))
 	}
 	return list, total, nil
 }
@@ -1781,9 +2010,23 @@ func (uc *UseCase) ExportQueryAudits(ctx context.Context, req *DatabaseQueryAudi
 				}
 			}
 		}
-		list = append(list, uc.toQueryAuditVO(item, instanceNames[item.InstanceID]))
+		list = append(list, uc.toMaskedQueryAuditVO(item, instanceNames[item.InstanceID]))
 	}
 	return list, total, nil
+}
+
+func (uc *UseCase) toMaskedQueryAuditVO(audit *DatabaseQueryAudit, instanceName string) *DatabaseQueryAuditVO {
+	vo := uc.toQueryAuditVO(audit, instanceName)
+	vo.SQLText = ""
+	vo.SQLSummary = ""
+	vo.RollbackSQL = ""
+	if vo.ErrorMessage != "" {
+		vo.ErrorMessage = "数据库操作失败，错误正文已隐藏"
+		if vo.Status == DatabaseQueryStatusDenied {
+			vo.ErrorMessage = "数据库操作被权限或安全策略拦截"
+		}
+	}
+	return vo
 }
 
 func (uc *UseCase) finishQueryAudit(ctx context.Context, audit *DatabaseQueryAudit, status string, rowsReturned int, durationMs int64, errorMessage string) {
@@ -1873,14 +2116,18 @@ func buildInstancePermissionAuditSQL(action string, req *DatabaseInstancePermiss
 		return "{}"
 	}
 	payload := map[string]any{
-		"action":            normalizeAuditAction(action),
-		"roleId":            req.RoleID,
-		"roleName":          strings.TrimSpace(req.RoleName),
-		"roleCode":          strings.TrimSpace(req.RoleCode),
-		"instanceId":        req.InstanceID,
-		"instanceName":      strings.TrimSpace(req.InstanceName),
-		"beforePermissions": req.BeforePermissions,
-		"afterPermissions":  req.AfterPermissions,
+		"action":              normalizeAuditAction(action),
+		"roleId":              req.RoleID,
+		"roleName":            strings.TrimSpace(req.RoleName),
+		"roleCode":            strings.TrimSpace(req.RoleCode),
+		"instanceId":          req.InstanceID,
+		"instanceName":        strings.TrimSpace(req.InstanceName),
+		"beforePermissions":   req.BeforePermissions,
+		"afterPermissions":    req.AfterPermissions,
+		"beforeDatabaseScope": req.BeforeDatabaseScope,
+		"beforeDatabaseNames": req.BeforeDatabaseNames,
+		"afterDatabaseScope":  req.AfterDatabaseScope,
+		"afterDatabaseNames":  req.AfterDatabaseNames,
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -1890,7 +2137,17 @@ func buildInstancePermissionAuditSQL(action string, req *DatabaseInstancePermiss
 }
 
 func (uc *UseCase) finishSyncJob(ctx context.Context, job *DatabaseSyncJob, status, message string, startedAt, finishedAt time.Time, schemasCount, tablesCount, columnsCount, indexesCount int) {
-	if uc.syncJobRepo == nil || job == nil {
+	if job == nil {
+		return
+	}
+	if uc.catalogRepo != nil && job.DatabaseName != "" {
+		syncError := ""
+		if status != DatabaseSyncStatusSuccess {
+			syncError = trimText(message, 500)
+		}
+		_ = uc.catalogRepo.SetSyncStatus(ctx, job.InstanceID, job.DatabaseName, status, syncError)
+	}
+	if uc.syncJobRepo == nil {
 		return
 	}
 	job.Status = status
@@ -1905,7 +2162,7 @@ func (uc *UseCase) finishSyncJob(ctx context.Context, job *DatabaseSyncJob, stat
 	_ = uc.syncJobRepo.Update(ctx, job)
 }
 
-func (uc *UseCase) validateInstanceRequest(ctx context.Context, req *DatabaseInstanceRequest) error {
+func (uc *UseCase) validateInstanceRequest(ctx context.Context, req *DatabaseInstanceRequest, current *DatabaseInstance) error {
 	if req == nil {
 		return fmt.Errorf("请求不能为空")
 	}
@@ -1922,9 +2179,10 @@ func (uc *UseCase) validateInstanceRequest(ctx context.Context, req *DatabaseIns
 	if req.CredentialID == 0 {
 		return fmt.Errorf("请选择连接凭据")
 	}
-	if uc.credentialIDExists != nil {
-		if err := uc.credentialIDExists(ctx, req.CredentialID); err != nil {
-			return fmt.Errorf("凭据不存在")
+	unchangedBinding := current != nil && current.CredentialID == req.CredentialID && normalizeDBType(current.DBType) == dbType
+	if !unchangedBinding {
+		if err := uc.validateCredentialForBinding(ctx, req.CredentialID, dbType, "database.connection", ""); err != nil {
+			return fmt.Errorf("连接凭据不可用: %w", err)
 		}
 	}
 	if req.Port < 0 || req.Port > 65535 {
@@ -1936,24 +2194,30 @@ func (uc *UseCase) validateInstanceRequest(ctx context.Context, req *DatabaseIns
 	return nil
 }
 
-func testSQLConnection(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, error) {
+func testSQLConnection(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, error) {
 	switch normalizeDBType(item.DBType) {
 	case DBTypeMySQL, DBTypeMariaDB, DBTypeTiDB, DBTypeOceanBase:
-		return testMySQLConnection(ctx, item, credential)
+		version, err := testMySQLConnection(ctx, item, credential)
+		return version, version, err
 	case DBTypePostgreSQL, DBTypeOpenGauss, DBTypeKingbase:
 		return testPostgreSQLConnection(ctx, item, credential)
 	case DBTypeSQLServer:
-		return testSQLServerConnection(ctx, item, credential)
+		version, err := testSQLServerConnection(ctx, item, credential)
+		return version, version, err
 	case DBTypeClickHouse:
-		return testClickHouseConnection(ctx, item, credential)
+		version, err := testClickHouseConnection(ctx, item, credential)
+		return version, version, err
 	case DBTypeOracle:
-		return testOracleConnection(ctx, item, credential)
+		version, err := testOracleConnection(ctx, item, credential)
+		return version, version, err
 	case DBTypeRedis:
-		return testRedisConnection(ctx, item, credential)
+		version, err := testRedisConnection(ctx, item, credential)
+		return version, version, err
 	case DBTypeElasticsearch, DBTypeOpenSearch:
-		return testSearchConnection(ctx, item, credential)
+		version, err := testSearchConnection(ctx, item, credential)
+		return version, version, err
 	default:
-		return "", fmt.Errorf("%s 连接测试将在后续批次接入", DBTypeText(item.DBType))
+		return "", "", fmt.Errorf("%s 连接测试将在后续批次接入", DBTypeText(item.DBType))
 	}
 }
 
@@ -1973,7 +2237,7 @@ func testMySQLConnection(ctx context.Context, item *DatabaseInstance, credential
 	return readMySQLCompatibleVersion(testCtx, db, item.DBType)
 }
 
-func collectSQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
+func collectSQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
 	switch normalizeDBType(item.DBType) {
 	case DBTypeMySQL, DBTypeMariaDB, DBTypeTiDB, DBTypeOceanBase:
 		return collectMySQLMetadata(ctx, item, credential)
@@ -1986,7 +2250,7 @@ func collectSQLMetadata(ctx context.Context, item *DatabaseInstance, credential 
 	case DBTypeOracle:
 		return collectOracleMetadata(ctx, item, credential)
 	default:
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("%s 元数据同步将在后续批次接入", DBTypeText(item.DBType))
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("%s 元数据同步将在后续批次接入", DBTypeText(item.DBType))
 	}
 }
 
@@ -2081,126 +2345,41 @@ func openMySQLDB(item *DatabaseInstance, credential *ConnectionCredential) (*sql
 	return db, nil
 }
 
-func collectMySQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
+func collectMySQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
 	db, err := openMySQLDB(item, credential)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	defer db.Close()
 
 	queryCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := db.PingContext(queryCtx); err != nil {
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
 
 	version, err := readMySQLCompatibleVersion(queryCtx, db, item.DBType)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 
-	schemas, err := collectMySQLSchemas(queryCtx, db)
+	schemas, tables, _, err := collectFreshMySQLCapacity(queryCtx, db, item.ID)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
-	}
-	tables, err := collectMySQLTables(queryCtx, db)
-	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	columns, err := collectMySQLColumns(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	indexes, err := collectMySQLIndexes(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 	relations, err := collectMySQLRelations(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
-	return version, schemas, tables, columns, indexes, relations, nil
-}
-
-func collectMySQLSchemas(ctx context.Context, db *sql.DB) ([]*DatabaseSchema, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT
-	s.SCHEMA_NAME,
-	COALESCE(s.DEFAULT_CHARACTER_SET_NAME, ''),
-	COALESCE(s.DEFAULT_COLLATION_NAME, ''),
-	COALESCE(SUM(COALESCE(t.DATA_LENGTH, 0) + COALESCE(t.INDEX_LENGTH, 0)), 0),
-	COUNT(t.TABLE_NAME)
-FROM information_schema.SCHEMATA s
-LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME
-WHERE UPPER(s.SCHEMA_NAME) NOT IN ('INFORMATION_SCHEMA', 'MYSQL', 'PERFORMANCE_SCHEMA', 'SYS', 'METRICS_SCHEMA', 'INSPECTION_SCHEMA', 'OCEANBASE', '__RECYCLEBIN')
-GROUP BY s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME
-ORDER BY s.SCHEMA_NAME`)
-	if err != nil {
-		return nil, fmt.Errorf("读取 Schema 元数据失败: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]*DatabaseSchema, 0)
-	for rows.Next() {
-		var (
-			item       DatabaseSchema
-			sizeBytes  int64
-			tableCount int64
-		)
-		if err := rows.Scan(&item.SchemaName, &item.Charset, &item.Collation, &sizeBytes, &tableCount); err != nil {
-			return nil, fmt.Errorf("解析 Schema 元数据失败: %w", err)
-		}
-		item.SizeBytes = sizeBytes
-		item.TableCount = int(tableCount)
-		items = append(items, &item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 Schema 元数据失败: %w", err)
-	}
-	return items, nil
-}
-
-func collectMySQLTables(ctx context.Context, db *sql.DB) ([]*DatabaseTable, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT
-	TABLE_SCHEMA,
-	TABLE_NAME,
-	COALESCE(TABLE_TYPE, ''),
-	COALESCE(ENGINE, ''),
-	COALESCE(TABLE_ROWS, 0),
-	COALESCE(DATA_LENGTH, 0),
-	COALESCE(INDEX_LENGTH, 0),
-	COALESCE(TABLE_COMMENT, '')
-FROM information_schema.TABLES
-WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'MYSQL', 'PERFORMANCE_SCHEMA', 'SYS', 'METRICS_SCHEMA', 'INSPECTION_SCHEMA', 'OCEANBASE', '__RECYCLEBIN')
-ORDER BY TABLE_SCHEMA, TABLE_NAME`)
-	if err != nil {
-		return nil, fmt.Errorf("读取表元数据失败: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]*DatabaseTable, 0)
-	for rows.Next() {
-		var item DatabaseTable
-		if err := rows.Scan(
-			&item.SchemaName,
-			&item.Name,
-			&item.TableType,
-			&item.Engine,
-			&item.RowCount,
-			&item.DataSizeBytes,
-			&item.IndexSizeBytes,
-			&item.Comment,
-		); err != nil {
-			return nil, fmt.Errorf("解析表元数据失败: %w", err)
-		}
-		item.Comment = trimText(item.Comment, 500)
-		items = append(items, &item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历表元数据失败: %w", err)
-	}
-	return items, nil
+	return version, version, schemas, tables, columns, indexes, relations, nil
 }
 
 func collectMySQLColumns(ctx context.Context, db *sql.DB) ([]*DatabaseColumn, error) {
@@ -2364,30 +2543,34 @@ func (uc *UseCase) toInstanceVO(item *DatabaseInstance) *DatabaseInstanceVO {
 		return nil
 	}
 	return &DatabaseInstanceVO{
-		ID:               item.ID,
-		Name:             item.Name,
-		DBType:           item.DBType,
-		DBTypeText:       DBTypeText(item.DBType),
-		Engine:           item.Engine,
-		Version:          item.Version,
-		Host:             item.Host,
-		Port:             item.Port,
-		Endpoint:         fmt.Sprintf("%s:%d", item.Host, item.Port),
-		DefaultDatabase:  item.DefaultDatabase,
-		CredentialID:     item.CredentialID,
-		TLSEnabled:       item.TLSEnabled,
-		ConnectionParams: item.ConnectionParams,
-		Status:           item.Status,
-		StatusText:       InstanceStatusText(item.Status),
-		Environment:      item.Environment,
-		BusinessSystem:   item.BusinessSystem,
-		Owner:            item.Owner,
-		Tags:             item.Tags,
-		Remark:           item.Remark,
-		LastTestAt:       formatTime(item.LastTestAt),
-		LastSyncAt:       formatTime(item.LastSyncAt),
-		CreatedAt:        item.CreatedAt.Format("2006-01-02 15:04:05"),
-		UpdatedAt:        item.UpdatedAt.Format("2006-01-02 15:04:05"),
+		ID:                       item.ID,
+		Name:                     item.Name,
+		DBType:                   item.DBType,
+		DBTypeText:               DBTypeText(item.DBType),
+		Engine:                   item.Engine,
+		Version:                  item.Version,
+		VersionDetail:            item.VersionDetail,
+		Host:                     item.Host,
+		Port:                     item.Port,
+		Endpoint:                 fmt.Sprintf("%s:%d", item.Host, item.Port),
+		DefaultDatabase:          item.DefaultDatabase,
+		ShowAllDatabases:         item.ShowAllDatabases,
+		ShowTemplateDatabases:    item.ShowTemplateDatabases,
+		ShowUnavailableDatabases: item.ShowUnavailableDatabases,
+		CredentialID:             item.CredentialID,
+		TLSEnabled:               item.TLSEnabled,
+		ConnectionParams:         item.ConnectionParams,
+		Status:                   item.Status,
+		StatusText:               InstanceStatusText(item.Status),
+		Environment:              item.Environment,
+		BusinessSystem:           item.BusinessSystem,
+		Owner:                    item.Owner,
+		Tags:                     item.Tags,
+		Remark:                   item.Remark,
+		LastTestAt:               formatTime(item.LastTestAt),
+		LastSyncAt:               formatTime(item.LastSyncAt),
+		CreatedAt:                item.CreatedAt.Format("2006-01-02 15:04:05"),
+		UpdatedAt:                item.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}
 }
 
@@ -2415,14 +2598,15 @@ func (uc *UseCase) toSchemaVO(item *DatabaseSchema) *DatabaseSchemaVO {
 		return nil
 	}
 	return &DatabaseSchemaVO{
-		ID:         item.ID,
-		InstanceID: item.InstanceID,
-		SchemaName: item.SchemaName,
-		Charset:    item.Charset,
-		Collation:  item.Collation,
-		SizeBytes:  item.SizeBytes,
-		TableCount: item.TableCount,
-		LastSyncAt: formatTime(item.LastSyncAt),
+		DatabaseName: item.DatabaseName,
+		ID:           item.ID,
+		InstanceID:   item.InstanceID,
+		SchemaName:   item.SchemaName,
+		Charset:      item.Charset,
+		Collation:    item.Collation,
+		SizeBytes:    item.SizeBytes,
+		TableCount:   item.TableCount,
+		LastSyncAt:   formatTime(item.LastSyncAt),
 	}
 }
 
@@ -2431,6 +2615,7 @@ func (uc *UseCase) toTableVO(item *DatabaseTable) *DatabaseTableVO {
 		return nil
 	}
 	return &DatabaseTableVO{
+		DatabaseName:   item.DatabaseName,
 		ID:             item.ID,
 		InstanceID:     item.InstanceID,
 		SchemaName:     item.SchemaName,
@@ -2450,6 +2635,7 @@ func (uc *UseCase) toColumnVO(item *DatabaseColumn) *DatabaseColumnVO {
 		return nil
 	}
 	return &DatabaseColumnVO{
+		DatabaseName:    item.DatabaseName,
 		ID:              item.ID,
 		InstanceID:      item.InstanceID,
 		SchemaName:      item.SchemaName,
@@ -2470,16 +2656,17 @@ func (uc *UseCase) toIndexVO(item *DatabaseIndex) *DatabaseIndexVO {
 		return nil
 	}
 	return &DatabaseIndexVO{
-		ID:          item.ID,
-		InstanceID:  item.InstanceID,
-		SchemaName:  item.SchemaName,
-		TableName:   item.Table,
-		IndexName:   item.IndexName,
-		IndexType:   item.IndexType,
-		Columns:     item.Columns,
-		IsUnique:    item.IsUnique,
-		Cardinality: item.Cardinality,
-		Comment:     item.Comment,
+		DatabaseName: item.DatabaseName,
+		ID:           item.ID,
+		InstanceID:   item.InstanceID,
+		SchemaName:   item.SchemaName,
+		TableName:    item.Table,
+		IndexName:    item.IndexName,
+		IndexType:    item.IndexType,
+		Columns:      item.Columns,
+		IsUnique:     item.IsUnique,
+		Cardinality:  item.Cardinality,
+		Comment:      item.Comment,
 	}
 }
 
@@ -2489,6 +2676,7 @@ func (uc *UseCase) toQueryAuditVO(item *DatabaseQueryAudit, instanceName string)
 	}
 	action := resolveAuditAction(item)
 	return &DatabaseQueryAuditVO{
+		DatabaseName:      item.DatabaseName,
 		ID:                item.ID,
 		InstanceID:        item.InstanceID,
 		InstanceName:      instanceName,

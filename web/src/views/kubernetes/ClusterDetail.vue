@@ -1,1295 +1,352 @@
 <template>
-  <div class="cluster-detail-container">
-    <!-- 页面头部 -->
-    <div class="page-header">
-      <div class="header-content">
-        <div class="header-top">
-          <el-button class="back-btn" @click="handleBack" :icon="ArrowLeft">返回列表</el-button>
-        </div>
-        <div class="cluster-name-section">
-          <h1 class="cluster-title">
-            <el-icon class="title-icon" :size="28"><Platform /></el-icon>
-            {{ clusterInfo?.alias || clusterInfo?.name }}
-          </h1>
-          <el-tag :type="getStatusType(clusterInfo?.status || 1)" size="large" class="status-tag">
-            {{ getStatusText(clusterInfo?.status || 1) }}
-          </el-tag>
-        </div>
-        <div class="cluster-meta">
-          <span class="meta-item">
-            <el-icon><Connection /></el-icon>
-            {{ clusterInfo?.apiEndpoint }}
-          </span>
-          <span class="meta-item">
-            <el-icon><InfoFilled /></el-icon>
-            {{ clusterInfo?.version }}
-          </span>
-          <span class="meta-item" v-if="clusterInfo?.provider">
-            <el-icon><Shop /></el-icon>
-            {{ getProviderText(clusterInfo.provider) }}
-          </span>
+  <div class="cluster-workbench">
+    <header class="cluster-heading">
+      <div class="heading-main">
+        <el-button class="back-action" :icon="ArrowLeft" aria-label="返回集群列表" @click="router.push('/kubernetes/clusters')" />
+        <div class="heading-identity">
+          <div class="heading-title">
+            <h1>{{ info?.alias || info?.name || '集群详情' }}</h1>
+            <el-tag :type="connectionState.tone" effect="light">{{ connectionState.label }}</el-tag>
+          </div>
+          <div class="heading-meta">
+            <span>{{ info?.version || '版本未获取' }}</span>
+            <span v-if="info?.provider">{{ providerLabel(info.provider) }}</span>
+            <button v-if="apiEndpoint" class="endpoint-copy" type="button" :title="`复制 ${apiEndpoint}`" @click="copyText(apiEndpoint)">
+              {{ apiEndpoint }}<el-icon><CopyDocument /></el-icon>
+            </button>
+          </div>
         </div>
       </div>
+      <div class="heading-actions">
+        <span class="refresh-status" aria-live="polite">{{ refreshStatus }}</span>
+        <el-button type="primary" :icon="Refresh" :loading="refreshing" @click="refresh">刷新</el-button>
+      </div>
+    </header>
+
+    <div v-if="errors.info" class="section-error" role="alert">
+      <span>{{ errors.info }}</span><el-button @click="refresh">重试</el-button>
     </div>
-
-    <!-- 快速统计卡片 -->
-    <div class="quick-stats">
-      <div class="stat-card" v-for="(stat, index) in quickStats" :key="index" :style="{ '--delay': index * 0.1 + 's' }">
-        <div class="stat-icon-wrapper" :style="{ background: stat.color }">
-          <el-icon :size="32" :color="stat.iconColor">
-            <component :is="stat.icon" />
-          </el-icon>
-        </div>
-        <div class="stat-info">
-          <div class="stat-value">{{ stat.value }}</div>
-          <div class="stat-label">{{ stat.label }}</div>
-        </div>
-        <div class="stat-trend" v-if="stat.trend">
-          <el-icon :size="16"><TrendCharts /></el-icon>
-        </div>
+    <template v-else>
+      <section class="cluster-metrics" aria-label="集群资源概况">
+        <button type="button" class="cluster-metric metric-link" @click="selectTab('nodes')">
+          <span class="metric-label">节点就绪<el-icon><ArrowRight /></el-icon></span>
+          <strong>{{ nodeReadyLabel }}</strong>
+          <span class="metric-caption" :class="{ 'attention-text': unreadyNodes > 0 }">{{ nodeSummary }}</span>
+        </button>
+        <button type="button" class="cluster-metric metric-link" :disabled="!info" @click="openWorkloads('deployments')">
+          <span class="metric-label">工作负载<el-icon><ArrowRight /></el-icon></span>
+          <strong>{{ statCount('workloadCount', 'workloadCountAvailable') }}</strong>
+          <span class="metric-caption">工作负载管理</span>
+        </button>
+        <button type="button" class="cluster-metric metric-link" :disabled="!info" @click="openWorkloads('pods')">
+          <span class="metric-label">Pod 总数<el-icon><ArrowRight /></el-icon></span>
+          <strong>{{ statCount('podCount', 'podCountAvailable') }}</strong>
+          <span class="metric-caption">查看 Pod</span>
+        </button>
+        <article v-for="metric in resourceMetrics" :key="metric.label" class="cluster-metric">
+          <span class="metric-label">{{ metric.label }}</span>
+          <strong :class="{ 'metric-unavailable': !metric.available }">{{ metric.value }}</strong>
+          <el-progress v-if="metric.available" :percentage="metric.progress" :show-text="false" :stroke-width="5" color="#3b82f6" />
+          <span class="metric-caption">{{ metric.detail }}</span>
+        </article>
+      </section>
+      <div v-if="errors.stats" class="section-error compact" role="alert">
+        <span>{{ errors.stats }}</span><el-button link type="primary" @click="retry('stats')">重试</el-button>
       </div>
-    </div>
 
-    <!-- 主内容区 -->
-    <div class="main-content">
-      <!-- 左侧列 -->
-      <div class="left-column">
-        <!-- 资源使用率 -->
-        <el-card shadow="hover" class="modern-card">
-          <template #header>
-            <div class="card-title-section">
-              <el-icon class="card-icon" :size="20" color="#D4AF37"><DataAnalysis /></el-icon>
-              <span class="card-title">资源使用率</span>
-            </div>
-          </template>
-          <div class="resource-usage">
-            <div class="usage-item">
-              <div class="usage-header">
-                <div class="usage-label">
-                  <el-icon color="#D4AF37" :size="18"><Cpu /></el-icon>
-                  <span>CPU 使用率</span>
+      <nav class="cluster-tab-list" role="tablist" aria-label="集群详情视图">
+        <button v-for="(tab, index) in tabOptions" :id="`cluster-tab-${tab.value}`" :key="tab.value" type="button" role="tab" :aria-selected="activeTab === tab.value" :aria-controls="`cluster-panel-${tab.value}`" :tabindex="activeTab === tab.value ? 0 : -1" @click="selectTab(tab.value)" @keydown="handleTabKeydown($event, index)">{{ tab.label }}</button>
+      </nav>
+
+      <div v-if="activeTab === 'overview'" class="overview-content" id="cluster-panel-overview" role="tabpanel" aria-labelledby="cluster-tab-overview">
+        <div class="overview-grid">
+          <section class="cluster-panel">
+            <div class="panel-heading"><h2>控制平面</h2><span>{{ components?.components?.length ? `${components.components.length} 个组件` : '' }}</span></div>
+            <div v-if="errors.components" class="section-error" role="alert"><span>{{ errors.components }}</span><el-button link type="primary" @click="retry('components')">重试</el-button></div>
+            <el-skeleton v-else-if="loading.info || loading.components" class="panel-skeleton" :rows="4" animated />
+            <template v-else-if="components">
+              <div v-if="components.components?.length" class="control-plane-list">
+                <div v-for="component in components.components" :key="component.name" class="control-plane-row">
+                  <span>{{ component.name }}</span><span class="component-version">{{ component.version || '—' }}</span>
+                  <el-tag size="small" :type="componentTone(component.status)">{{ componentStatus(component.status) }}</el-tag>
                 </div>
-                <span class="usage-value">{{ Math.round(clusterStats.cpuUsage) }}%</span>
               </div>
-              <div class="progress-wrapper">
-                <el-progress
-                  :percentage="Math.round(clusterStats.cpuUsage)"
-                  :color="getProgressColor(clusterStats.cpuUsage)"
-                  :show-text="false"
-                  :stroke-width="8"
-                />
-              </div>
-              <div class="usage-detail">
-                <span class="detail-text">已使用: {{ clusterStats.cpuUsed.toFixed(2) }} 核</span>
-                <span class="detail-text">可分配: {{ clusterStats.cpuAllocatable.toFixed(2) }} 核</span>
-              </div>
-            </div>
+              <p v-else class="quiet-state">暂无组件状态</p>
+              <dl class="runtime-details">
+                <div><dt>容器运行时</dt><dd>{{ components.runtime?.containerRuntime || '未获取' }}</dd></div>
+                <div><dt>Kubelet 版本</dt><dd>{{ components.runtime?.version || '未获取' }}</dd></div>
+              </dl>
+            </template>
+            <p v-else class="quiet-state">组件信息未获取</p>
+          </section>
 
-            <div class="usage-item">
-              <div class="usage-header">
-                <div class="usage-label">
-                  <el-icon color="#D4AF37" :size="18"><Coin /></el-icon>
-                  <span>内存使用率</span>
-                </div>
-                <span class="usage-value">{{ Math.round(clusterStats.memoryUsage) }}%</span>
-              </div>
-              <div class="progress-wrapper">
-                <el-progress
-                  :percentage="Math.round(clusterStats.memoryUsage)"
-                  :color="getProgressColor(clusterStats.memoryUsage)"
-                  :show-text="false"
-                  :stroke-width="8"
-                />
-              </div>
-              <div class="usage-detail">
-                <span class="detail-text">已使用: {{ formatBytes(clusterStats.memoryUsed) }}</span>
-                <span class="detail-text">可分配: {{ formatBytes(clusterStats.memoryAllocatable) }}</span>
-              </div>
+          <section class="cluster-panel">
+            <div class="panel-heading"><h2>最近警告</h2><el-button link type="primary" @click="selectTab('events')">查看事件<el-icon><ArrowRight /></el-icon></el-button></div>
+            <div v-if="errors.events" class="section-error" role="alert"><span>{{ errors.events }}</span><el-button link type="primary" @click="retry('events')">重试</el-button></div>
+            <el-skeleton v-else-if="loading.info || loading.events" class="panel-skeleton" :rows="4" animated />
+            <div v-else-if="recentWarnings.length" class="warning-list">
+              <button v-for="event in recentWarnings" :key="warningKey(event)" type="button" class="warning-row" @click="selectTab('events')">
+                <div class="warning-title"><span>{{ event.reason || '警告' }}</span><time>{{ formatTime(event.lastTimestamp) }}</time></div>
+                <p>{{ event.message }}</p>
+                <div class="warning-context"><span>{{ event.involvedObject?.namespace ? `${event.involvedObject.namespace} / ` : '' }}{{ event.involvedObject?.name || event.source || '集群' }}</span><span>{{ event.count || 1 }} 次</span></div>
+              </button>
+              <div class="warning-footer">最近 {{ events.length }} 条事件</div>
             </div>
-          </div>
-        </el-card>
-
-        <!-- 网络配置 -->
-        <el-card shadow="hover" class="modern-card">
-          <template #header>
-            <div class="card-title-section">
-              <el-icon class="card-icon" :size="20" color="#D4AF37"><Connection /></el-icon>
-              <span class="card-title">网络配置</span>
-            </div>
-          </template>
-          <div class="network-config">
-            <div class="config-grid">
-              <div class="config-item">
-                <div class="config-label">API Server</div>
-                <el-tag type="primary" size="large">{{ networkInfo.apiServerAddress || '-' }}</el-tag>
-              </div>
-              <div class="config-item">
-                <div class="config-label">Service CIDR</div>
-                <el-tag type="info" size="large">{{ networkInfo.serviceCIDR || '-' }}</el-tag>
-              </div>
-              <div class="config-item">
-                <div class="config-label">Pod CIDR</div>
-                <el-tag type="success" size="large">{{ networkInfo.podCIDR || '-' }}</el-tag>
-              </div>
-              <div class="config-item">
-                <div class="config-label">网络插件</div>
-                <el-tag type="warning" size="large">{{ networkInfo.networkPlugin || '-' }}</el-tag>
-              </div>
-              <div class="config-item">
-                <div class="config-label">Proxy 模式</div>
-                <el-tag type="primary" size="large">{{ networkInfo.proxyMode || '-' }}</el-tag>
-              </div>
-              <div class="config-item">
-                <div class="config-label">DNS 服务</div>
-                <el-tag type="success" size="large">{{ networkInfo.dnsService || '-' }}</el-tag>
-              </div>
-            </div>
-          </div>
-        </el-card>
-
-        <!-- 集群信息 -->
-        <el-card shadow="hover" class="modern-card">
-          <template #header>
-            <div class="card-title-section">
-              <el-icon class="card-icon" :size="20" color="#D4AF37"><InfoFilled /></el-icon>
-              <span class="card-title">集群信息</span>
-            </div>
-          </template>
-          <div class="cluster-info-grid">
-            <div class="info-row">
-              <span class="info-label">集群名称</span>
-              <span class="info-value">{{ clusterInfo?.name }}</span>
-            </div>
-            <div class="info-row">
-              <span class="info-label">别名</span>
-              <span class="info-value">{{ clusterInfo?.alias || '-' }}</span>
-            </div>
-            <div class="info-row">
-              <span class="info-label">服务商</span>
-              <span class="info-value">{{ clusterInfo?.provider ? getProviderText(clusterInfo.provider) : '-' }}</span>
-            </div>
-            <div class="info-row">
-              <span class="info-label">区域</span>
-              <span class="info-value">{{ clusterInfo?.region || '-' }}</span>
-            </div>
-            <div class="info-row">
-              <span class="info-label">创建时间</span>
-              <span class="info-value">{{ clusterInfo?.createdAt }}</span>
-            </div>
-            <div class="info-row">
-              <span class="info-label">更新时间</span>
-              <span class="info-value">{{ clusterInfo?.updatedAt }}</span>
-            </div>
-            <div class="info-row full-width">
-              <span class="info-label">备注</span>
-              <span class="info-value">{{ clusterInfo?.description || '-' }}</span>
-            </div>
-          </div>
-        </el-card>
-      </div>
-
-      <!-- 右侧列 -->
-      <div class="right-column">
-        <!-- 组件信息 -->
-        <el-card shadow="hover" class="modern-card">
-          <template #header>
-            <div class="card-title-section">
-              <el-icon class="card-icon" :size="20" color="#D4AF37"><Files /></el-icon>
-              <span class="card-title">组件信息</span>
-            </div>
-          </template>
-
-          <!-- 运行时环境 -->
-          <div class="component-section">
-            <div class="section-header">
-              <el-icon :size="16"><Monitor /></el-icon>
-              <span>运行时环境</span>
-            </div>
-            <div class="runtime-cards">
-              <div class="runtime-card">
-                <div class="runtime-label">容器运行时</div>
-                <div class="runtime-value">{{ componentInfo.runtime.containerRuntime || '-' }}</div>
-              </div>
-              <div class="runtime-card">
-                <div class="runtime-label">Kubelet 版本</div>
-                <div class="runtime-value">{{ componentInfo.runtime.version || '-' }}</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 控制平面组件 -->
-          <div class="component-section" v-if="componentInfo.components.length > 0">
-            <div class="section-header">
-              <el-icon :size="16"><Setting /></el-icon>
-              <span>控制平面组件</span>
-            </div>
-            <div class="component-list">
-              <div
-                v-for="component in componentInfo.components"
-                :key="component.name"
-                class="component-item"
-              >
-                <div class="component-main">
-                  <el-icon class="component-icon" :size="20" color="#D4AF37"><CircleCheck /></el-icon>
-                  <div class="component-info">
-                    <div class="component-name">{{ component.name }}</div>
-                    <el-tag size="small" type="info">{{ component.version }}</el-tag>
-                  </div>
-                </div>
-                <el-tag
-                  :type="component.status === 'Running' ? 'success' : 'danger'"
-                  size="small"
-                >
-                  {{ component.status }}
-                </el-tag>
-              </div>
-            </div>
-          </div>
-
-          <!-- 存储类 -->
-          <div class="component-section" v-if="componentInfo.storage.length > 0">
-            <div class="section-header">
-              <el-icon :size="16"><Folder /></el-icon>
-              <span>存储类</span>
-            </div>
-            <div class="storage-list">
-              <div
-                v-for="storage in componentInfo.storage"
-                :key="storage.name"
-                class="storage-item"
-              >
-                <div class="storage-main">
-                  <el-icon class="storage-icon" :size="18" color="#D4AF37"><Folder /></el-icon>
-                  <div class="storage-info">
-                    <div class="storage-name">{{ storage.name }}</div>
-                    <div class="storage-provisioner">{{ storage.provisioner }}</div>
-                  </div>
-                </div>
-                <el-tag
-                  :type="storage.reclaimPolicy === 'Delete' ? 'danger' : 'warning'"
-                  size="small"
-                >
-                  {{ storage.reclaimPolicy }}
-                </el-tag>
-              </div>
-            </div>
-          </div>
-        </el-card>
-      </div>
-    </div>
-
-    <!-- 节点信息 -->
-    <el-card shadow="hover" class="modern-card full-width-card">
-      <template #header>
-        <div class="card-title-section">
-          <el-icon class="card-icon" :size="20" color="#D4AF37"><Monitor /></el-icon>
-          <span class="card-title">节点信息</span>
-          <span class="node-count">{{ filteredNodeList.length }}个节点</span>
+            <div v-else class="no-warnings"><el-icon><CircleCheck /></el-icon><span>最近事件中暂无警告</span></div>
+          </section>
         </div>
-      </template>
 
-      <!-- 搜索框 -->
-      <div class="node-search-bar">
-        <el-input
-          v-model="nodeSearchKeyword"
-          placeholder="搜索节点名称、IP地址..."
-          clearable
-          @clear="handleNodeSearch"
-          @keyup.enter="handleNodeSearch"
-          class="search-input"
-        >
-          <template #prefix>
-            <el-icon class="search-icon"><Search /></el-icon>
-          </template>
-        </el-input>
-        <el-button class="search-button" @click="handleNodeSearch">搜索</el-button>
+        <section class="cluster-panel configuration-panel">
+          <div class="panel-heading"><h2>基础信息</h2></div>
+          <dl class="configuration-grid">
+            <div><dt>集群名称</dt><dd>{{ info?.name || '—' }}</dd></div>
+            <div><dt>别名</dt><dd>{{ info?.alias || '—' }}</dd></div>
+            <div><dt>区域</dt><dd>{{ info?.region || '—' }}</dd></div>
+            <div><dt>创建时间</dt><dd>{{ formatTime(info?.createdAt) }}</dd></div>
+            <div class="wide-field" v-if="info?.description"><dt>备注</dt><dd>{{ info.description }}</dd></div>
+          </dl>
+          <div class="configuration-divider" />
+          <div class="panel-heading network-heading"><h2>网络配置</h2><el-button v-if="apiEndpoint" link type="primary" @click="copyText(apiEndpoint)">复制 API 地址</el-button></div>
+          <div v-if="errors.network" class="section-error" role="alert"><span>{{ errors.network }}</span><el-button link type="primary" @click="retry('network')">重试</el-button></div>
+          <el-skeleton v-else-if="loading.info || loading.network" class="panel-skeleton" :rows="2" animated />
+          <dl v-else class="configuration-grid network-grid">
+            <div><dt>Service CIDR</dt><dd>{{ network?.serviceCIDR || '未获取' }}</dd></div>
+            <div><dt>Pod CIDR</dt><dd>{{ network?.podCIDR || '未获取' }}</dd></div>
+            <div><dt>网络插件</dt><dd>{{ network?.networkPlugin || '未获取' }}</dd></div>
+            <div><dt>Proxy 模式</dt><dd>{{ network?.proxyMode || '未获取' }}</dd></div>
+            <div><dt>DNS 服务</dt><dd>{{ network?.dnsService || '未获取' }}</dd></div>
+          </dl>
+        </section>
       </div>
 
-      <el-table
-        :data="paginatedNodeList"
-        stripe
-        style="width: 100%"
-        v-loading="nodesLoading"
-      >
-        <el-table-column prop="name" label="节点名称" min-width="150">
-          <template #default="{ row }">
-            <span class="node-name-link">{{ row.name }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="角色" width="100">
-          <template #default="{ row }">
-            <el-tag :type="getNodeRoleType(row.roles)" size="small">
-              {{ row.roles || 'Worker' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <el-tag :type="row.status === 'Ready' ? 'success' : 'danger'" size="small">
-              {{ row.status }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="internalIP" label="内部IP" width="150" />
-        <el-table-column prop="externalIP" label="外部IP" width="150">
-          <template #default="{ row }">
-            {{ row.externalIP || '无' }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="version" label="K8s版本" width="120" />
-        <el-table-column prop="osImage" label="操作系统" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="age" label="创建时间" width="180" />
-      </el-table>
+      <section v-else-if="activeTab === 'nodes'" class="cluster-panel tab-panel" id="cluster-panel-nodes" role="tabpanel" aria-labelledby="cluster-tab-nodes">
+        <div class="panel-heading"><h2>节点</h2><span v-if="!loading.nodes && !errors.nodes">共 {{ nodes.length }} 个</span></div>
+        <ClusterNodesPanel :key="clusterId" :cluster-id="clusterId" :nodes="nodes" :loading="loading.info || loading.nodes" :error="errors.nodes" @retry="retry('nodes')" />
+      </section>
 
-      <!-- 分页 -->
-      <div class="node-pagination-wrapper">
-        <el-pagination
-          v-model:current-page="nodeCurrentPage"
-          v-model:page-size="nodePageSize"
-          :page-sizes="[10, 20, 50, 100]"
-          :total="filteredNodeList.length"
-          layout="total, sizes, prev, pager, next"
-          @current-change="handleNodePageChange"
-          @size-change="handleNodeSizeChange"
-        />
+      <div v-else-if="activeTab === 'storage'" class="storage-content" id="cluster-panel-storage" role="tabpanel" aria-labelledby="cluster-tab-storage">
+        <section class="cluster-panel">
+          <div class="panel-heading"><h2>存储概况</h2><el-button type="primary" plain @click="openStorage()">存储工作台</el-button></div>
+          <div v-if="errors.storage" class="section-error" role="alert"><span>{{ errors.storage }}</span><el-button link type="primary" @click="retry('storage')">重试</el-button></div>
+          <el-skeleton v-else-if="loading.info || loading.storage" class="panel-skeleton" :rows="3" animated />
+          <template v-else-if="storage">
+            <div class="storage-metrics">
+              <button v-for="item in storageMetrics" :key="item.label" type="button" @click="openStorage(item.query)"><span>{{ item.label }}</span><strong :class="item.tone">{{ item.value }}</strong></button>
+            </div>
+            <div class="storage-footnote"><span>用量采集 <el-tag size="small" type="info">{{ storageUsageLabel }}</el-tag></span><button type="button" class="inline-link" @click="openStorage({ usage: 'missing' })">未采集 {{ storage.summary.uncollectedPVCCount }} 个 PVC</button></div>
+            <el-alert v-if="storage.degraded" class="storage-notice" type="warning" :closable="false" title="部分存储信息不可用" show-icon />
+          </template>
+          <p v-else class="quiet-state">存储信息未获取</p>
+        </section>
+        <section class="cluster-panel">
+          <div class="panel-heading"><h2>存储类</h2><el-button link type="primary" @click="openStorage({ tab: 'policies' })">管理存储类</el-button></div>
+          <div v-if="errors.components" class="section-error" role="alert"><span>{{ errors.components }}</span><el-button link type="primary" @click="retry('components')">重试</el-button></div>
+          <el-table v-else :data="components?.storage || []" v-loading="loading.info || loading.components" empty-text="暂无存储类">
+            <el-table-column prop="name" label="名称" min-width="180"><template #default="{ row }"><button type="button" class="inline-link" @click="openStorage({ storageClass: row.name })">{{ row.name }}</button></template></el-table-column>
+            <el-table-column prop="provisioner" label="驱动" min-width="300" show-overflow-tooltip />
+            <el-table-column label="回收策略" width="150"><template #default="{ row }"><el-tag type="info" size="small">{{ row.reclaimPolicy || '未获取' }}</el-tag></template></el-table-column>
+          </el-table>
+        </section>
       </div>
-    </el-card>
 
-    <!-- 最近事件 -->
-    <el-card shadow="hover" class="modern-card full-width-card">
-      <template #header>
-        <div class="card-title-section">
-          <el-icon class="card-icon" :size="20" color="#D4AF37"><Document /></el-icon>
-          <span class="card-title">最近事件</span>
-          <span class="event-count">最近50条</span>
-        </div>
-      </template>
-      <el-table
-        :data="eventList"
-        stripe
-        style="width: 100%"
-        v-loading="eventsLoading"
-        :empty-text="'No Data'"
-      >
-        <el-table-column label="类型" width="100">
-          <template #default="{ row }">
-            <el-tag :type="row.type === 'Normal' ? 'success' : 'warning'" size="small">
-              {{ row.type }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="reason" label="原因" width="150" show-overflow-tooltip />
-        <el-table-column prop="message" label="消息" min-width="300" show-overflow-tooltip />
-        <el-table-column prop="source" label="来源" width="200" show-overflow-tooltip />
-        <el-table-column prop="count" label="次数" width="80" align="center" />
-        <el-table-column prop="lastTimestamp" label="最后发生时间" width="180" />
-      </el-table>
-    </el-card>
+      <section v-else class="cluster-panel tab-panel" id="cluster-panel-events" role="tabpanel" aria-labelledby="cluster-tab-events">
+        <div class="panel-heading"><h2>集群事件</h2><span>最近 50 条</span></div>
+        <ClusterEventsPanel :key="clusterId" :cluster-id="clusterId" :events="events" :loading="loading.info || loading.events" :error="errors.events" @retry="retry('events')" />
+      </section>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed, nextTick } from 'vue'
+import { computed, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import axios from 'axios'
-import {
-  ArrowLeft,
-  Platform,
-  Connection,
-  InfoFilled,
-  Monitor,
-  Files,
-  Box,
-  Cpu,
-  TrendCharts,
-  Shop,
-  DataAnalysis,
-  Coin,
-  Setting,
-  Folder,
-  CircleCheck,
-  Refresh,
-  Document
-} from '@element-plus/icons-vue'
-import {
-  getClusterDetail,
-  getClusterStats,
-  getClusterNetworkInfo,
-  getClusterComponentInfo,
-  getNodes,
-  getClusterEvents,
-  type Cluster,
-  type ClusterStats,
-  type ClusterNetworkInfo,
-  type ClusterComponentInfo,
-  type NodeInfo,
-  type EventInfo
-} from '@/api/kubernetes'
+import { ArrowLeft, ArrowRight, CircleCheck, CopyDocument, Refresh } from '@element-plus/icons-vue'
+import type { EventInfo } from '@/api/kubernetes'
+import ClusterNodesPanel from './cluster-detail/ClusterNodesPanel.vue'
+import ClusterEventsPanel from './cluster-detail/ClusterEventsPanel.vue'
+import { useClusterDetail } from './cluster-detail/useClusterDetail'
 
-const route = useRoute()
-const router = useRouter()
-
-const clusterId = ref<number>(parseInt(route.params.id as string))
-const clusterInfo = ref<Cluster>()
-let errorMessageShown = false // 跟踪是否已显示错误消息
-const clusterStats = ref<ClusterStats>({
-  nodeCount: 0,
-  workloadCount: 0,
-  podCount: 0,
-  cpuUsage: 0,
-  memoryUsage: 0,
-  cpuCapacity: 0,
-  memoryCapacity: 0,
-  cpuAllocatable: 0,
-  memoryAllocatable: 0,
-  cpuUsed: 0,
-  memoryUsed: 0
+const route = useRoute(), router = useRouter()
+const clusterId = computed(() => Number(route.params.id))
+const { info, stats, nodes, events, network, components, storage, loading, errors, refreshing, updatedAt, refresh, retry } = useClusterDetail(clusterId)
+const tabOptions = [{ value: 'overview', label: '概览' }, { value: 'nodes', label: '节点' }, { value: 'storage', label: '存储' }, { value: 'events', label: '事件' }]
+const tabs = tabOptions.map(tab => tab.value)
+const activeTab = computed(() => typeof route.query.tab === 'string' && tabs.includes(route.query.tab) ? route.query.tab : 'overview')
+async function selectTab(tab: string) {
+  if (tabs.includes(tab)) await router.replace({ query: { ...route.query, tab } })
+}
+async function handleTabKeydown(event: KeyboardEvent, index: number) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+  const tab = tabs[next]!
+  await selectTab(tab)
+  await nextTick()
+  document.getElementById(`cluster-tab-${tab}`)?.focus()
+}
+const apiEndpoint = computed(() => info.value?.apiEndpoint || network.value?.apiServerAddress || '')
+const connectionState = computed(() => {
+  if (loading.info) return { label: '加载中', tone: 'info' as const }
+  if (errors.info) return { label: '信息不可用', tone: 'info' as const }
+  if (info.value?.status === 1) return { label: '连接正常', tone: 'success' as const }
+  if (info.value?.status === 2) return { label: '连接失败', tone: 'danger' as const }
+  return { label: '连接状态未知', tone: 'info' as const }
 })
-
-const networkInfo = ref<ClusterNetworkInfo>({
-  serviceCIDR: '',
-  podCIDR: '',
-  apiServerAddress: '',
-  networkPlugin: '',
-  proxyMode: '',
-  dnsService: ''
-})
-
-const componentInfo = ref<ClusterComponentInfo>({
-  components: [],
-  runtime: {
-    containerRuntime: '',
-    version: ''
-  },
-  storage: []
-})
-
-const nodeList = ref<NodeInfo[]>([])
-const eventList = ref<EventInfo[]>([])
-const nodesLoading = ref(false)
-const eventsLoading = ref(false)
-
-// 节点搜索和分页
-const nodeSearchKeyword = ref('')
-const nodeCurrentPage = ref(1)
-const nodePageSize = ref(10)
-
-// 过滤后的节点列表
-const filteredNodeList = computed(() => {
-  if (!nodeSearchKeyword.value) {
-    return nodeList.value
-  }
-  const keyword = nodeSearchKeyword.value.toLowerCase()
-  return nodeList.value.filter(node => {
-    return (
-      node.name.toLowerCase().includes(keyword) ||
-      (node.internalIP && node.internalIP.toLowerCase().includes(keyword)) ||
-      (node.externalIP && node.externalIP.toLowerCase().includes(keyword))
-    )
+const refreshStatus = computed(() => refreshing.value ? '正在更新' : updatedAt.value ? `更新于 ${formatTime(updatedAt.value, true)}` : info.value ? '部分信息未获取' : '')
+const nodeReadyCount = computed(() => nodes.value.filter(node => node.status === 'Ready').length)
+const unreadyNodes = computed(() => errors.nodes || loading.nodes || loading.info ? 0 : nodes.value.length - nodeReadyCount.value)
+const nodeReadyLabel = computed(() => loading.info || loading.nodes ? '—' : errors.nodes ? '未获取' : `${nodeReadyCount.value} / ${nodes.value.length}`)
+const nodeSummary = computed(() => loading.info || loading.nodes ? '加载中' : errors.nodes ? '节点列表不可用' : unreadyNodes.value ? `${unreadyNodes.value} 个节点未就绪` : nodes.value.length ? '全部就绪' : '暂无节点')
+function statCount(key: 'workloadCount' | 'podCount', available: 'workloadCountAvailable' | 'podCountAvailable') {
+  if (loading.info || loading.stats) return '—'
+  return stats.value?.[available] === true && Number.isFinite(stats.value[key]) ? stats.value[key] : '未获取'
+}
+function formatBytes(bytes?: number) {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes === 0) return '0 B'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  const index = Math.max(0, Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1))
+  return `${Number((bytes / 1024 ** index).toFixed(2))} ${units[index]}`
+}
+const resourceMetrics = computed(() => {
+  const value = stats.value
+  return ['cpu', 'memory'].map(kind => {
+    const isCPU = kind === 'cpu'
+    const percent = isCPU ? value?.cpuUsage : value?.memoryUsage
+    const available = (isCPU ? value?.cpuMetricsAvailable : value?.memoryMetricsAvailable) === true && Number.isFinite(percent)
+    const pending = loading.info || loading.stats
+    return {
+      label: isCPU ? 'CPU 使用率' : '内存使用率', available,
+      value: pending ? '—' : available ? `${Number(percent!.toFixed(1))}%` : '未采集',
+      progress: available ? Math.min(100, Math.max(0, percent!)) : 0,
+      detail: pending ? '加载中' : available ? isCPU ? `${value!.cpuUsed.toFixed(2)} / ${value!.cpuAllocatable.toFixed(2)} 核可分配` : `${formatBytes(value!.memoryUsed)} / ${formatBytes(value!.memoryAllocatable)} 可分配` : errors.stats ? '资源统计不可用' : '暂无完整有效采样'
+    }
   })
 })
-
-// 分页后的节点列表
-const paginatedNodeList = computed(() => {
-  const start = (nodeCurrentPage.value - 1) * nodePageSize.value
-  const end = start + nodePageSize.value
-  return filteredNodeList.value.slice(start, end)
+const recentWarnings = computed(() => {
+  const unique = new Map<string, EventInfo>()
+  for (const event of [...events.value].filter(item => item.type === 'Warning').sort((a, b) => eventTime(b.lastTimestamp) - eventTime(a.lastTimestamp))) {
+    const key = warningKey(event)
+    if (!unique.has(key)) unique.set(key, event)
+  }
+  return [...unique.values()].slice(0, 3)
 })
-
-// 处理节点搜索
-const handleNodeSearch = () => {
-  nodeCurrentPage.value = 1
+function warningKey(event: EventInfo) { return JSON.stringify([event.involvedObject?.kind, event.involvedObject?.namespace, event.involvedObject?.name, event.reason, event.type]) }
+function eventTime(value?: string) { const time = value ? new Date(value).getTime() : 0; return Number.isFinite(time) ? time : 0 }
+function formatTime(value?: string, timeOnly = false) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return value
+  return new Intl.DateTimeFormat('zh-CN', { ...(timeOnly ? {} : { year: 'numeric', month: '2-digit', day: '2-digit' } as const), hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(date).replace(/\//g, '-')
 }
-
-// 处理节点分页变化
-const handleNodePageChange = (page: number) => {
-  nodeCurrentPage.value = page
+function providerLabel(value: string) { return ({ native: '自建集群', aliyun: '阿里云 ACK', tencent: '腾讯云 TKE', aws: 'AWS EKS' } as Record<string, string>)[value] || value }
+function componentTone(value: string) { return value === 'Running' ? 'success' : ['Failed', 'Error', 'CrashLoopBackOff'].includes(value) ? 'danger' : value && value !== 'Unknown' ? 'warning' : 'info' }
+function componentStatus(value: string) { return ({ Running: '运行中', Pending: '等待中', Failed: '异常', Unknown: '未知' } as Record<string, string>)[value] || value || '未知' }
+function openWorkloads(tab: string) { void router.push({ path: '/kubernetes/workloads', query: { clusterId: String(clusterId.value), namespace: '', name: '', tab } }) }
+function openStorage(query: Record<string, string> = {}) {
+  void router.push({ path: '/kubernetes/storage', query: { clusterId: String(clusterId.value), tab: 'volumes', volumeType: 'pvc', attention: 'false', namespace: '', q: '', status: '', usage: '', storageClass: '', ...query } })
 }
-
-const handleNodeSizeChange = (size: number) => {
-  nodePageSize.value = size
-  nodeCurrentPage.value = 1
-}
-
-// 快速统计卡片数据
-const quickStats = computed(() => [
-  {
-    label: '节点数量',
-    value: clusterStats.value.nodeCount,
-    icon: Monitor,
-    color: 'linear-gradient(135deg, #2c3e50 0%, #000000 100%)',
-    iconColor: '#D4AF37',
-    trend: true
-  },
-  {
-    label: '工作负载',
-    value: clusterStats.value.workloadCount,
-    icon: Box,
-    color: 'linear-gradient(135deg, #2c3e50 0%, #000000 100%)',
-    iconColor: '#D4AF37',
-    trend: true
-  },
-  {
-    label: 'Pod 总数',
-    value: clusterStats.value.podCount,
-    icon: Files,
-    color: 'linear-gradient(135deg, #2c3e50 0%, #000000 100%)',
-    iconColor: '#D4AF37',
-    trend: true
-  },
-  {
-    label: 'CPU 使用率',
-    value: Math.round(clusterStats.value.cpuUsage) + '%',
-    icon: Cpu,
-    color: 'linear-gradient(135deg, #2c3e50 0%, #000000 100%)',
-    iconColor: '#D4AF37',
-    trend: false
-  }
-])
-
-// 加载集群详情
-const loadClusterDetail = async () => {
-  try {
-    const data = await getClusterDetail(clusterId.value)
-    clusterInfo.value = data
-    // 并行加载所有数据
-    await Promise.all([
-      loadClusterStats(),
-      loadNetworkInfo(),
-      loadComponentInfo(),
-      loadNodes(),
-      loadEvents()
-    ])
-  } catch (error: any) {
-    // 只显示一次错误消息
-    if (!errorMessageShown) {
-      errorMessageShown = true
-      if (error.response?.status === 403 || error.response?.status === 401) {
-        ElMessage.error({
-          message: '您没有权限访问该集群，请联系管理员授权',
-          duration: 5000,
-          showClose: true
-        })
-      } else {
-        ElMessage.error(error.response?.data?.message || '获取集群信息失败')
-      }
-    }
-  }
-}
-
-// 加载集群统计信息
-const loadClusterStats = async () => {
-  try {
-    const data = await getClusterStats(clusterId.value)
-    clusterStats.value = data
-  } catch (error: any) {
-    throw error // 抛出错误，让 Promise.all 捕获
-  }
-}
-
-// 加载网络信息
-const loadNetworkInfo = async () => {
-  try {
-    const data = await getClusterNetworkInfo(clusterId.value)
-    networkInfo.value = data
-  } catch (error: any) {
-    throw error
-  }
-}
-
-// 加载组件信息
-const loadComponentInfo = async () => {
-  try {
-    const data = await getClusterComponentInfo(clusterId.value)
-
-    // 手动触发响应式更新
-    componentInfo.value = {
-      components: data?.components || [],
-      runtime: data?.runtime || { containerRuntime: '', version: '' },
-      storage: data?.storage || []
-    }
-
-
-    // 强制触发重新渲染
-    await nextTick()
-  } catch (error: any) {
-    throw error
-  }
-}
-
-// 加载节点列表
-const loadNodes = async () => {
-  nodesLoading.value = true
-  try {
-    const data = await getNodes(clusterId.value)
-    nodeList.value = data || []
-  } catch (error: any) {
-    throw error
-  } finally {
-    nodesLoading.value = false
-  }
-}
-
-// 加载事件列表
-const loadEvents = async () => {
-  eventsLoading.value = true
-  try {
-    const data = await getClusterEvents(clusterId.value)
-    eventList.value = data || []
-  } catch (error: any) {
-    throw error
-  } finally {
-    eventsLoading.value = false
-  }
-}
-
-// 格式化字节数
-const formatBytes = (bytes: number): string => {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i]
-}
-
-// 获取进度条颜色
-const getProgressColor = (percentage: number) => {
-  if (percentage < 50) return '#67C23A'
-  if (percentage < 80) return '#E6A23C'
-  return '#F56C6C'
-}
-
-// 返回列表
-const handleBack = () => {
-  router.push('/kubernetes/clusters')
-}
-
-// 获取状态类型
-const getStatusType = (status: number) => {
-  const statusMap: Record<number, string> = {
-    1: 'success',
-    2: 'danger',
-    3: 'info'
-  }
-  return statusMap[status] || 'info'
-}
-
-// 获取状态文本
-const getStatusText = (status: number) => {
-  const statusMap: Record<number, string> = {
-    1: '正常',
-    2: '连接失败',
-    3: '不可用'
-  }
-  return statusMap[status] || '未知'
-}
-
-// 获取服务商文本
-const getProviderText = (provider: string) => {
-  const providerMap: Record<string, string> = {
-    native: '自建集群',
-    aliyun: '阿里云 ACK',
-    tencent: '腾讯云 TKE',
-    aws: 'AWS EKS'
-  }
-  return providerMap[provider] || provider
-}
-
-// 获取节点角色类型
-const getNodeRoleType = (roles: string) => {
-  if (!roles) return 'info'
-  if (roles.toLowerCase().includes('master') || roles.toLowerCase().includes('control-plane')) {
-    return 'danger'
-  }
-  return 'info'
-}
-
-onMounted(() => {
-  loadClusterDetail()
+const storageUsageLabel = computed(() => ({ collected: '已采集', partial: '部分采集', error: '采集异常' } as Record<string, string>)[storage.value?.dataSources?.metrics || ''] || '未采集')
+const storageMetrics = computed(() => {
+  const summary = storage.value?.summary
+  if (!summary) return []
+  const risk = storage.value?.riskSummary?.riskObjectCount ?? summary.riskVolumeCount
+  return [
+    { label: 'PV', value: summary.pvCount, query: { volumeType: 'pv' }, tone: '' },
+    { label: 'PVC', value: summary.pvcCount, query: { volumeType: 'pvc' }, tone: '' },
+    { label: '已绑定 PVC', value: summary.boundPVCCount, query: { status: 'Bound' }, tone: '' },
+    { label: '待绑定 PVC', value: summary.pendingPVCCount, query: { status: 'Pending' }, tone: summary.pendingPVCCount ? 'attention-text' : '' },
+    { label: '申请容量', value: formatBytes(summary.totalRequestedBytes), query: {}, tone: '' },
+    { label: '风险对象', value: risk, query: { attention: 'true' }, tone: risk ? 'danger-text' : '' }
+  ] as { label: string; value: string | number; query: Record<string, string>; tone: string }[]
 })
+async function copyText(value: string) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(value)
+    else {
+      const field = document.createElement('textarea')
+      field.value = value; field.style.position = 'fixed'; field.style.left = '-9999px'; document.body.appendChild(field)
+      try { field.select(); if (!document.execCommand('copy')) throw new Error('copy failed') } finally { field.remove() }
+    }
+    ElMessage.success('已复制')
+  } catch { ElMessage.error('复制失败，请手动复制') }
+}
+watch(clusterId, () => { if (activeTab.value !== 'overview') selectTab('overview') })
 </script>
 
-<style scoped lang="scss">
-.cluster-detail-container {
-  min-height: 100vh;
-  background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
-  padding: 0;
+<style scoped>
+.cluster-workbench {
+  --cluster-text: #1f2937; --cluster-muted: #526174; --cluster-border: #e3e9f1; --cluster-blue: #2563eb;
+  --k8s-action: #2563eb; --k8s-action-hover: #1d4ed8; --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #6693f2; --el-color-primary-light-5: #a3bff7; --el-color-primary-light-7: #cbdcfc; --el-color-primary-light-9: #eff5ff;
+  --el-color-success: #23844d; --el-color-success-light-9: #eff9f2; --el-color-success-light-8: #d9efdf;
+  --el-color-warning: #a86509; --el-color-warning-light-9: #fff8eb; --el-color-warning-light-8: #f5e5c6;
+  --el-color-danger: #d13939; --el-color-danger-light-9: #fff2f2; --el-color-danger-light-8: #f7dada;
+  --el-color-info: #637184; --el-text-color-primary: #1f2937; --el-text-color-regular: #526174;
+  min-width: 0; color: var(--cluster-text); background: #f5f7fb; font-size: 14px; line-height: 1.5; padding: 4px;
 }
-
-/* 页面头部 */
-.page-header {
-  margin-bottom: 24px;
-
-  .header-content {
-    background: #fff;
-    border-radius: 12px;
-    padding: 24px;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  }
-
-  .header-top {
-    margin-bottom: 20px;
-
-    .back-btn {
-      background: linear-gradient(135deg, #2c3e50 0%, #000000 100%);
-      color: #D4AF37;
-      border: 1px solid rgba(212, 175, 55, 0.3);
-      font-weight: 500;
-      padding: 12px 24px;
-      font-size: 14px;
-      border-radius: 8px;
-      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      letter-spacing: 0.5px;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-
-      &:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 6px 20px rgba(212, 175, 55, 0.4);
-        border-color: rgba(212, 175, 55, 0.5);
-        background: linear-gradient(135deg, #34495e 0%, #1a1a1a 100%);
-      }
-
-      &:active {
-        transform: translateY(0);
-        box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3);
-      }
-
-      :deep(.el-icon) {
-        font-size: 16px;
-        transition: transform 0.3s;
-      }
-
-      &:hover :deep(.el-icon) {
-        transform: translateX(-3px);
-      }
-    }
-  }
-
-  .cluster-name-section {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    margin-bottom: 16px;
-
-    .cluster-title {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin: 0;
-      font-size: 28px;
-      font-weight: 600;
-      color: #303133;
-
-      .title-icon {
-        color: #D4AF37;
-      }
-    }
-
-    .status-tag {
-      font-size: 14px;
-      padding: 8px 16px;
-      border-radius: 20px;
-    }
-  }
-
-  .cluster-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 24px;
-
-    .meta-item {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      color: #606266;
-      font-size: 14px;
-
-      .el-icon {
-        color: #D4AF37;
-      }
-    }
-  }
-}
-
-/* 快速统计卡片 */
-.quick-stats {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 20px;
-  margin-bottom: 24px;
-
-  .stat-card {
-    position: relative;
-    background: #fff;
-    border-radius: 12px;
-    padding: 24px;
-    display: flex;
-    align-items: center;
-    gap: 20px;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-    overflow: hidden;
-    transition: all 0.3s ease;
-    animation: slideInUp 0.5s ease-out var(--delay) backwards;
-
-    &::before {
-      content: '';
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 4px;
-      background: #D4AF37;
-    }
-
-    &:hover {
-      transform: translateY(-4px);
-      box-shadow: 0 8px 24px rgba(212, 175, 55, 0.3);
-    }
-
-    .stat-icon-wrapper {
-      width: 64px;
-      height: 64px;
-      border-radius: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-    }
-
-    .stat-info {
-      flex: 1;
-
-      .stat-value {
-        font-size: 32px;
-        font-weight: 600;
-        color: #303133;
-        line-height: 1.2;
-        margin-bottom: 4px;
-      }
-
-      .stat-label {
-        font-size: 14px;
-        color: #909399;
-      }
-    }
-
-    .stat-trend {
-      color: #D4AF37;
-      font-size: 20px;
-    }
-  }
-}
-
-/* 主内容区 */
-.main-content {
-  display: grid;
-  grid-template-columns: 1.2fr 0.8fr;
-  gap: 20px;
-}
-
-/* 卡片通用样式 */
-.modern-card {
-  border-radius: 12px;
-  border: none;
-  margin-bottom: 20px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  transition: all 0.3s;
-
-  &:hover {
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
-  }
-
-  :deep(.el-card__header) {
-    padding: 20px 24px;
-    border-bottom: 1px solid #f0f0f0;
-  }
-
-  :deep(.el-card__body) {
-    padding: 24px;
-  }
-
-  .card-title-section {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-
-    .card-icon {
-      flex-shrink: 0;
-    }
-
-    .card-title {
-      font-size: 16px;
-      font-weight: 600;
-      color: #303133;
-    }
-
-    .node-count,
-    .event-count {
-      margin-left: auto;
-      font-size: 13px;
-      color: #909399;
-      background: #f5f7fa;
-      padding: 4px 12px;
-      border-radius: 12px;
-    }
-  }
-}
-
-/* 全宽卡片 */
-.full-width-card {
-  grid-column: 1 / -1;
-  margin-bottom: 20px;
-}
-
-/* 节点搜索栏 */
-.node-search-bar {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 16px;
-
-  .search-input {
-    flex: 1;
-    max-width: 400px;
-  }
-
-  .search-button {
-    background-color: #000;
-    color: #d4af37;
-    border: 1px solid #d4af37;
-    border-radius: 8px;
-    padding: 10px 20px;
-    font-weight: 500;
-
-    &:hover {
-      background-color: #d4af37;
-      color: #000;
-    }
-  }
-}
-
-/* 节点名称链接样式 */
-.node-name-link {
-  color: #d4af37;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-/* 节点分页 */
-.node-pagination-wrapper {
-  display: flex;
-  justify-content: flex-end;
-  padding: 16px 0;
-  border-top: 1px solid #f0f0f0;
-  margin-top: 16px;
-}
-
-/* 资源使用率 */
-.resource-usage {
-  .usage-item {
-    margin-bottom: 24px;
-
-    &:last-child {
-      margin-bottom: 0;
-    }
-
-    .usage-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 12px;
-
-      .usage-label {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 15px;
-        font-weight: 500;
-        color: #303133;
-      }
-
-      .usage-value {
-        font-size: 24px;
-        font-weight: 600;
-        color: #D4AF37;
-      }
-    }
-
-    .progress-wrapper {
-      margin-bottom: 8px;
-    }
-
-    .usage-detail {
-      display: flex;
-      justify-content: space-between;
-      font-size: 13px;
-      color: #909399;
-
-      .detail-text {
-        padding: 4px 12px;
-        background: #f5f7fa;
-        border-radius: 4px;
-      }
-    }
-  }
-}
-
-/* 网络配置 */
-.network-config {
-  .config-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 16px;
-
-    .config-item {
-      .config-label {
-        font-size: 13px;
-        color: #909399;
-        margin-bottom: 8px;
-      }
-
-      .config-value {
-        font-size: 14px;
-        font-weight: 500;
-        color: #303133;
-        word-break: break-all;
-
-        &.primary {
-          color: #D4AF37;
-        }
-      }
-
-      .el-tag {
-        width: 100%;
-        justify-content: center;
-      }
-    }
-  }
-}
-
-/* 集群信息 */
-.cluster-info-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 16px;
-
-  .info-row {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 12px;
-    background: #f5f7fa;
-    border-radius: 8px;
-
-    &.full-width {
-      grid-column: 1 / -1;
-    }
-
-    .info-label {
-      font-size: 13px;
-      color: #909399;
-    }
-
-    .info-value {
-      font-size: 14px;
-      font-weight: 500;
-      color: #303133;
-      word-break: break-all;
-    }
-  }
-}
-
-/* 组件信息 */
-.component-section {
-  margin-bottom: 24px;
-
-  &:last-child {
-    margin-bottom: 0;
-  }
-
-  .section-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 15px;
-    font-weight: 600;
-    color: #303133;
-    margin-bottom: 16px;
-    padding-bottom: 12px;
-    border-bottom: 2px solid #f0f0f0;
-  }
-
-  .runtime-cards {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 12px;
-
-    .runtime-card {
-      background: linear-gradient(135deg, #2c3e50 0%, #000000 100%);
-      color: #D4AF37;
-      padding: 16px;
-      border-radius: 8px;
-      transition: all 0.3s;
-      border: 1px solid rgba(212, 175, 55, 0.2);
-
-      &:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 4px 12px rgba(212, 175, 55, 0.3);
-        border-color: rgba(212, 175, 55, 0.4);
-      }
-
-      .runtime-label {
-        font-size: 12px;
-        opacity: 0.9;
-        margin-bottom: 6px;
-      }
-
-      .runtime-value {
-        font-size: 15px;
-        font-weight: 600;
-      }
-    }
-  }
-
-  .component-list {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-
-    .component-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 16px;
-      background: #fafafa;
-      border-radius: 8px;
-      border-left: 3px solid #D4AF37;
-      transition: all 0.3s;
-
-      &:hover {
-        background: #fefcf5;
-        box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-      }
-
-      .component-main {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        flex: 1;
-
-        .component-icon {
-          flex-shrink: 0;
-        }
-
-        .component-info {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-
-          .component-name {
-            font-size: 14px;
-            font-weight: 500;
-            color: #303133;
-          }
-        }
-      }
-    }
-  }
-
-  .storage-list {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-
-    .storage-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 16px;
-      background: #fafafa;
-      border-radius: 8px;
-      border-left: 3px solid #D4AF37;
-      transition: all 0.3s;
-
-      &:hover {
-        background: #fefcf5;
-        box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-      }
-
-      .storage-main {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        flex: 1;
-
-        .storage-icon {
-          flex-shrink: 0;
-        }
-
-        .storage-info {
-          .storage-name {
-            font-size: 14px;
-            font-weight: 500;
-            color: #303133;
-            margin-bottom: 4px;
-          }
-
-          .storage-provisioner {
-            font-size: 12px;
-            color: #909399;
-          }
-        }
-      }
-    }
-  }
-}
-
-/* 动画 */
-@keyframes slideInUp {
-  from {
-    opacity: 0;
-    transform: translateY(20px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-/* 响应式设计 */
-@media (max-width: 1400px) {
-  .quick-stats {
-    grid-template-columns: repeat(2, 1fr);
-  }
-
-  .main-content {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 768px) {
-  .cluster-detail-container {
-    padding: 16px;
-  }
-
-  .page-header {
-    flex-direction: column;
-
-    .header-content {
-      width: 100%;
-    }
-
-    .cluster-meta {
-      flex-direction: column;
-      gap: 12px;
-    }
-  }
-
-  .quick-stats {
-    grid-template-columns: 1fr;
-  }
-}
+.cluster-workbench button, .cluster-workbench a { font: inherit; }
+.cluster-workbench button:focus-visible, .cluster-workbench a:focus-visible { outline: 2px solid var(--cluster-blue); outline-offset: 3px; }
+.cluster-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 20px; margin-bottom: 16px; background: #fff; border: 1px solid var(--cluster-border); border-radius: 8px; }
+.heading-main { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.heading-identity { min-width: 0; }
+.heading-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.heading-title h1 { margin: 0; font-size: 23px; line-height: 32px; font-weight: 650; overflow-wrap: anywhere; }
+.heading-meta { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 6px; color: var(--cluster-muted); }
+.back-action { width: 34px; height: 34px; flex-shrink: 0; padding: 0; }
+.endpoint-copy { border: 0; padding: 0; background: transparent; display: inline-flex; align-items: center; gap: 8px; color: var(--cluster-muted); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.endpoint-copy:hover { color: var(--cluster-blue); }
+.heading-actions { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
+.refresh-status { color: var(--cluster-muted); font-size: 13px; min-width: 105px; text-align: right; }
+.cluster-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--cluster-border); border-radius: 8px; background: #fff; overflow: hidden; margin-bottom: 16px; }
+.cluster-metric { display: flex; flex-direction: column; align-items: stretch; min-width: 0; padding: 18px 20px; gap: 6px; text-align: left; border: 0; background: #fff; color: var(--cluster-text); }
+.cluster-metric + .cluster-metric { border-left: 1px solid var(--cluster-border); }
+.metric-link { cursor: pointer; }.metric-link:hover:not(:disabled) { background: #f8faff; }.metric-link:disabled { cursor: default; }
+.metric-label { display: flex; align-items: center; justify-content: space-between; color: var(--cluster-muted); }
+.metric-label .el-icon { color: #6b7c91; }
+.cluster-metric strong { font-size: 28px; line-height: 38px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cluster-metric .metric-unavailable { font-size: 23px; color: var(--cluster-muted); }
+.metric-caption { color: var(--cluster-muted); font-size: 13px; line-height: 20px; margin-top: auto; }
+.cluster-metric :deep(.el-progress) { margin: 1px 0 3px; }
+.cluster-tab-list { display: flex; gap: 28px; border-bottom: 1px solid var(--cluster-border); margin-bottom: 16px; padding: 0 4px; }
+.cluster-tab-list button { min-height: 44px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--cluster-muted); font-size: 15px; cursor: pointer; }
+.cluster-tab-list button[aria-selected='true'] { color: var(--cluster-blue); font-weight: 600; border-bottom-color: var(--cluster-blue); }
+.cluster-tab-list button:hover { color: var(--cluster-blue); }
+.overview-content, .storage-content { display: flex; flex-direction: column; gap: 16px; }
+.overview-grid { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 16px; }
+.cluster-panel { min-width: 0; padding: 20px; background: #fff; border: 1px solid var(--cluster-border); border-radius: 8px; }
+.panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 16px; min-height: 28px; }
+.panel-heading h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--cluster-text); }
+.panel-heading > span { color: var(--cluster-muted); font-size: 13px; }
+.panel-heading .el-button { margin: 0; }.panel-heading .el-button .el-icon { margin-left: 4px; }
+.control-plane-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 0.6fr) auto; align-items: center; gap: 12px; min-height: 44px; border-bottom: 1px solid #edf0f5; }
+.control-plane-row:last-child { border-bottom: 0; }.component-version { color: var(--cluster-muted); }
+.runtime-details { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0 0; padding-top: 16px; border-top: 1px solid var(--cluster-border); }
+.runtime-details dt, .configuration-grid dt { margin-bottom: 5px; color: var(--cluster-muted); }
+.runtime-details dd, .configuration-grid dd { margin: 0; overflow-wrap: anywhere; font-weight: 500; }
+.warning-list { display: flex; flex-direction: column; }
+.warning-row { display: block; width: 100%; background: #fff; color: var(--cluster-text); padding: 12px 0; border: 0; border-bottom: 1px solid #edf0f5; text-align: left; cursor: pointer; }
+.warning-row:first-child { padding-top: 0; }.warning-row:hover { background: #f8faff; }
+.warning-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }.warning-title > span { color: #9b600e; font-weight: 600; }
+.warning-title time { flex-shrink: 0; font-size: 13px; color: var(--cluster-muted); }
+.warning-row p { margin: 7px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; line-height: 1.6; }
+.warning-context { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--cluster-muted); }.warning-context > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.warning-context > span:last-child { flex-shrink: 0; }
+.warning-footer { text-align: right; margin-top: 12px; font-size: 13px; color: var(--cluster-muted); }
+.no-warnings { min-height: 215px; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--cluster-muted); }.no-warnings .el-icon { font-size: 22px; color: #23844d; }
+.configuration-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px 24px; margin: 0; }.configuration-grid .wide-field { grid-column: 1 / -1; }
+.configuration-divider { height: 1px; margin: 20px 0 16px; background: var(--cluster-border); }.network-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.section-error { padding: 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; background: #fff8eb; border-radius: 6px; color: #84530b; }.section-error.compact { margin-bottom: 12px; padding: 10px 16px; }
+.panel-skeleton { padding: 12px 0; }.quiet-state { color: var(--cluster-muted); padding: 24px 0; text-align: center; }
+.storage-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }.storage-metrics button { border: 1px solid var(--cluster-border); border-radius: 6px; background: #fff; padding: 16px; text-align: left; cursor: pointer; color: var(--cluster-text); }.storage-metrics button:hover { background: #f8faff; border-color: #b7cef5; }.storage-metrics span { display: block; color: var(--cluster-muted); margin-bottom: 8px; }.storage-metrics strong { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.storage-footnote { display: flex; align-items: center; flex-wrap: wrap; gap: 24px; margin-top: 18px; color: var(--cluster-muted); }.storage-footnote .el-tag { margin-left: 8px; }.storage-notice { margin-top: 16px; }
+.inline-link { padding: 0; border: 0; background: transparent; color: var(--cluster-blue); cursor: pointer; text-align: left; }.inline-link:hover { text-decoration: underline; }
+.attention-text { color: #a86509; }.danger-text { color: #d13939; }
+.cluster-workbench :deep(.el-table) { --el-table-header-bg-color: #f5f7fb; --el-table-header-text-color: #526174; --el-table-text-color: #334155; --el-table-border-color: #e8edf4; --el-table-row-hover-bg-color: #f8faff; font-size: 14px; }
+.cluster-workbench :deep(.el-table__cell) { padding: 13px 0; }.cluster-workbench :deep(.el-tag) { font-size: 13px; }
+.cluster-workbench :deep(.el-button) { min-height: 32px; box-shadow: none; }.cluster-workbench :deep(.el-button + .el-button) { margin-left: 0; }
+.cluster-workbench :deep(.el-button.is-link) { color: var(--cluster-blue); }.cluster-workbench :deep(.el-button--primary.is-plain) { background: #eff5ff !important; color: var(--cluster-blue) !important; border-color: #c7d9fc !important; }
+@media (max-width: 1200px) { .heading-actions { gap: 10px; }.refresh-status { display: none; }.cluster-metric { padding: 16px 14px; }.storage-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }.network-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .overview-grid { grid-template-columns: 1fr; }.cluster-heading { align-items: flex-start; }.heading-meta { gap: 8px 14px; }.configuration-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }.cluster-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }.cluster-metric:nth-child(4) { border-left: 0; }.cluster-metric:nth-child(n+4) { border-top: 1px solid var(--cluster-border); } }
+@media (max-width: 600px) { .cluster-workbench { padding: 0; }.cluster-heading { padding: 14px; gap: 10px; }.heading-main { gap: 10px; align-items: flex-start; }.heading-title h1 { font-size: 20px; }.heading-actions .el-button { min-width: 34px; }.endpoint-copy { font-size: 13px; }.cluster-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }.cluster-metric:nth-child(n) { border-left: 0; }.cluster-metric:nth-child(even) { border-left: 1px solid var(--cluster-border); }.cluster-metric:nth-child(n+3) { border-top: 1px solid var(--cluster-border); }.cluster-metric:last-child { grid-column: 1 / -1; }.cluster-panel { padding: 14px; }.storage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }.warning-title { flex-wrap: wrap; gap: 4px; }.runtime-details { grid-template-columns: 1fr; }.cluster-tab-list { gap: 12px; }.configuration-grid { gap: 16px; } }
 </style>

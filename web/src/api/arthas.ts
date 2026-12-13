@@ -14,6 +14,14 @@ export interface ArthasCheckResult {
   hasJava: boolean
   hasArthas: boolean
   javaVersion: string
+  javaMajor: number
+  processId: string
+  hasAttach: boolean
+  toolkitAvailable: boolean
+  canDiagnose: boolean
+  diagnosticMode: 'container_jdk' | 'platform_java17' | ''
+  reason: string
+  errorCode?: string
 }
 
 // 通用请求参数
@@ -23,6 +31,8 @@ export interface ArthasBaseParams {
   pod: string
   container: string
   processId?: string
+  podUid?: string
+  taskId?: string
 }
 
 // 列出Java进程
@@ -35,19 +45,22 @@ export function listJavaProcesses(params: Omit<ArthasBaseParams, 'processId'>) {
 }
 
 // 检查Arthas是否安装
-export function checkArthasInstalled(params: Omit<ArthasBaseParams, 'processId'>) {
+export function checkArthasInstalled(params: ArthasBaseParams) {
   return request({
     url: `${BASE_URL}/check`,
     method: 'get',
+    skipErrorMessage: true,
     params
   })
 }
 
 // 安装Arthas
-export function installArthas(data: Omit<ArthasBaseParams, 'processId'>) {
+export function installArthas(data: ArthasBaseParams) {
   return request({
     url: `${BASE_URL}/install`,
     method: 'post',
+    timeout: 210000,
+    skipErrorMessage: true,
     data
   })
 }
@@ -175,18 +188,20 @@ export function generateFlameGraph(params: ArthasBaseParams & {
   event?: string        // cpu, alloc, lock, wall
   threadId?: string     // 指定线程ID
   includeThreads?: string  // 是否按线程分组
-}) {
+}, signal?: AbortSignal) {
   return request({
     url: `${BASE_URL}/profiler`,
-    method: 'get',
+    method: 'post',
     params,
-    timeout: 300000 // 5分钟超时
+    signal,
+    skipErrorMessage: true,
+    timeout: 210000
   })
 }
 
 // 创建Arthas WebSocket连接
 export function createArthasWebSocket(params: ArthasBaseParams): WebSocket {
-  const token = localStorage.getItem('token')
+  const token = (localStorage.getItem('token') || '').trim()
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = window.location.host
 
@@ -196,20 +211,35 @@ export function createArthasWebSocket(params: ArthasBaseParams): WebSocket {
     pod: params.pod,
     container: params.container,
     processId: params.processId || '',
-    token: token || ''
+    podUid: params.podUid || '',
+    taskId: params.taskId || newArthasTaskId()
   })
 
-  return new WebSocket(`${protocol}//${host}${BASE_URL}/ws?${queryParams.toString()}`)
+  const url = `${protocol}//${host}${BASE_URL}/ws?${queryParams.toString()}`
+  return token ? new WebSocket(url, ['opshub-terminal-v1', `opshub-bearer.${token}`]) : new WebSocket(url)
 }
 
 // WebSocket消息类型
 export interface ArthasWSMessage {
   type: 'command' | 'stop'
   command?: string
+  spec?: ArthasCommandSpec
 }
 
 // WebSocket响应类型
 export interface ArthasWSResponse {
-  type: 'output' | 'info' | 'error'
+  type: 'starting' | 'running' | 'output' | 'completed' | 'stopped' | 'failed'
   content: string
 }
+
+export interface ArthasCommandSpec {
+  kind: 'trace' | 'watch' | 'monitor'
+  classPattern: string; methodPattern: string; condition?: string; maxCount: number
+  skipJDKMethod?: boolean; expression?: string; watchPoints?: string[]; expandLevel?: number; sizeLimit?: boolean
+  interval?: number; maxCycles?: number
+}
+export function newArthasTaskId() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('') }
+export function stopArthasTask(taskId: string) {
+  return request({ url: `${BASE_URL}/tasks/${encodeURIComponent(taskId)}/stop`, method: 'post', timeout: 15000, skipErrorMessage: true })
+}
+export function arthasErrorMessage(error: any) { return error?.response?.data?.message || error?.message || '诊断执行失败' }

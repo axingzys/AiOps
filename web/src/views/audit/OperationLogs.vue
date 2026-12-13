@@ -20,10 +20,6 @@
           <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
           重置
         </el-button>
-        <el-button class="black-button danger" @click="handleBatchDelete" :disabled="selectedIds.length === 0">
-          <el-icon style="margin-right: 6px;"><Delete /></el-icon>
-          批量删除
-        </el-button>
       </div>
     </div>
 
@@ -49,6 +45,7 @@
         <el-option label="个人信息" value="个人信息" />
         <el-option label="操作审计" value="操作审计" />
         <el-option label="资产管理" value="资产管理" />
+        <el-option label="数据库管理" value="数据库管理" />
         <el-option label="容器管理" value="容器管理" />
         <el-option label="监控中心" value="监控中心" />
         <el-option label="任务中心" value="任务中心" />
@@ -93,11 +90,9 @@
       <el-table
         :data="logList"
         v-loading="loading"
-        @selection-change="handleSelectionChange"
         class="modern-table"
         size="default"
       >
-        <el-table-column type="selection" width="55" />
         <el-table-column label="ID" prop="id" width="80" align="center">
           <template #default="{ row }">
             <span class="id-text">#{{ row.id }}</span>
@@ -148,17 +143,6 @@
         </el-table-column>
         <el-table-column label="IP地址" prop="ip" width="130" />
         <el-table-column label="操作时间" prop="createdAt" width="170" />
-        <el-table-column label="操作" width="80" fixed="right" align="center">
-          <template #default="{ row }">
-            <div class="action-buttons">
-              <el-tooltip content="删除" placement="top">
-                <el-button link class="action-btn danger" @click="handleDelete(row)">
-                  <el-icon :size="18"><Delete /></el-icon>
-                </el-button>
-              </el-tooltip>
-            </div>
-          </template>
-        </el-table-column>
       </el-table>
 
       <!-- 分页 -->
@@ -179,14 +163,15 @@
 
 <script setup lang="ts">
 import { ref, reactive, onMounted, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Document, Delete, Search, Refresh, User } from '@element-plus/icons-vue'
-import { getOperationLogList, deleteOperationLog, deleteOperationLogsBatch } from '@/api/audit'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { Document, Search, Refresh, User } from '@element-plus/icons-vue'
+import { getOperationLogList } from '@/api/audit'
 
-// 搜索表单
+const route = useRoute()
 const searchForm = reactive({
   username: '',
-  module: '',
+  module: typeof route.query.module === 'string' ? route.query.module : '',
   action: '',
   status: '',
   startTime: '',
@@ -217,9 +202,6 @@ const pagination = reactive({
   pageSize: 10,
   total: 0
 })
-
-// 选中的ID
-const selectedIds = ref<number[]>([])
 
 // 加载日志列表
 const loadLogList = async () => {
@@ -256,46 +238,6 @@ const handleReset = () => {
   dateRange.value = []
   pagination.page = 1
   loadLogList()
-}
-
-// 删除
-const handleDelete = (row: any) => {
-  ElMessageBox.confirm('确定要删除这条日志吗?', '提示', {
-    confirmButtonText: '确定',
-    cancelButtonText: '取消',
-    type: 'warning'
-  }).then(async () => {
-    try {
-      await deleteOperationLog(row.id)
-      ElMessage.success('删除成功')
-      loadLogList()
-    } catch (error) {
-      ElMessage.error('删除失败')
-    }
-  })
-}
-
-// 批量删除
-const handleBatchDelete = () => {
-  ElMessageBox.confirm(`确定要删除选中的 ${selectedIds.value.length} 条日志吗?`, '提示', {
-    confirmButtonText: '确定',
-    cancelButtonText: '取消',
-    type: 'warning'
-  }).then(async () => {
-    try {
-      await deleteOperationLogsBatch(selectedIds.value)
-      ElMessage.success('删除成功')
-      selectedIds.value = []
-      loadLogList()
-    } catch (error) {
-      ElMessage.error('删除失败')
-    }
-  })
-}
-
-// 选择变化
-const handleSelectionChange = (selection: any[]) => {
-  selectedIds.value = selection.map(item => item.id)
 }
 
 // 获取操作类型标签样式
@@ -406,15 +348,6 @@ onMounted(() => {
   border-color: #333333 !important;
 }
 
-.black-button.danger {
-  background-color: #f56c6c !important;
-  border-color: #f56c6c !important;
-}
-
-.black-button.danger:hover {
-  background-color: #f78989 !important;
-}
-
 .black-button:disabled {
   background-color: #c0c4cc !important;
   border-color: #c0c4cc !important;
@@ -506,28 +439,6 @@ onMounted(() => {
 }
 
 /* 操作按钮 */
-.action-buttons {
-  display: flex;
-  gap: 4px;
-  justify-content: center;
-}
-
-.action-btn {
-  color: #d4af37;
-  padding: 4px;
-}
-
-.action-btn:hover {
-  color: #bfa13f;
-}
-
-.action-btn.danger {
-  color: #f56c6c;
-}
-
-.action-btn.danger:hover {
-  color: #f78989;
-}
 
 /* 分页 */
 .pagination-wrapper {

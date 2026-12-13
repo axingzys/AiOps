@@ -1,0 +1,149 @@
+# Only the ids-service-dev / ids-event-bridge-client pilot on the known dev workload cluster.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opscenter-apm-pilot-tempo
+  namespace: ids-service-dev
+  labels: &pilot {app.kubernetes.io/part-of: opscenter-apm-pilot}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 4Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opscenter-apm-pilot
+  namespace: ids-service-dev
+  labels: &pilot {app.kubernetes.io/part-of: opscenter-apm-pilot}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: *pilot}
+  template:
+    metadata: {labels: *pilot}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: collector
+          image: docker.m.daocloud.io/otel/opentelemetry-collector-contrib@sha256:9742116fb9441d82900be0f35be168e14714fa64ff1f0f7aa182cfcf676832b1
+          imagePullPolicy: IfNotPresent
+          args: [--config=/etc/pilot/collector.yaml]
+          env:
+            - {name: APM_SERVICE, value: ids-event-bridge-client}
+            - {name: APM_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: APM_CLUSTER_UID, value: e2de6ed7-7a6c-4e6a-9ed3-2757e09331c3}
+            - {name: APM_TEMPO_INGEST, value: 127.0.0.1}
+            - {name: APM_TEMPO_PORT, value: "4319"}
+          ports:
+            - {name: otlp-https, containerPort: 4318}
+            - {name: metrics, containerPort: 9464}
+            - {name: health, containerPort: 13133}
+          readinessProbe: {httpGet: {path: /, port: health}, periodSeconds: 5, timeoutSeconds: 2}
+          resources: {requests: {cpu: 50m, memory: 96Mi}, limits: {cpu: "1", memory: 320Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pilot, readOnly: true}
+            - {name: authorization, mountPath: /run/apm, readOnly: true}
+        - name: tempo
+          image: docker.m.daocloud.io/grafana/tempo@sha256:0ef775495967cd5d7a6b2e146b6ea695d624803c8db8349fb8ce4164f719f9b7
+          imagePullPolicy: IfNotPresent
+          args: [-config.file=/etc/pilot/tempo.yaml, -config.expand-env=true]
+          env:
+            - {name: GOMEMLIMIT, value: 1024MiB}
+            - {name: GOMAXPROCS, value: "2"}
+            - {name: APM_TEMPO_INGEST, value: 127.0.0.1}
+            - {name: APM_TEMPO_PORT, value: "4319"}
+          ports:
+            - {name: query, containerPort: 3200}
+          readinessProbe: {httpGet: {path: /ready, port: query}, periodSeconds: 5, timeoutSeconds: 2}
+          resources: {requests: {cpu: 50m, memory: 512Mi}, limits: {cpu: "1", memory: 1536Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pilot, readOnly: true}
+            - {name: data, mountPath: /var/tempo}
+            - {name: temporary, mountPath: /tmp}
+      volumes:
+        - {name: config, configMap: {name: opscenter-apm-pilot}}
+        - {name: authorization, secret: {secretName: opscenter-apm-pilot-ingest, defaultMode: 288}}
+        - {name: data, persistentVolumeClaim: {claimName: opscenter-apm-pilot-tempo}}
+        - {name: temporary, emptyDir: {sizeLimit: 32Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opscenter-apm-pilot-otlp
+  namespace: ids-service-dev
+  labels: &pilot {app.kubernetes.io/part-of: opscenter-apm-pilot}
+spec:
+  # Buffer/retry at the gateway and Collector independently of Tempo query readiness.
+  publishNotReadyAddresses: true
+  selector: *pilot
+  ports: [{name: https-otlp, port: 4318, targetPort: otlp-https}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opscenter-apm-pilot-tempo
+  namespace: ids-service-dev
+  labels: &pilot {app.kubernetes.io/part-of: opscenter-apm-pilot}
+spec:
+  selector: *pilot
+  ports: [{name: http, port: 3200, targetPort: query}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opscenter-apm-pilot-metrics
+  namespace: ids-service-dev
+  labels: &pilot {app.kubernetes.io/part-of: opscenter-apm-pilot}
+spec:
+  publishNotReadyAddresses: true
+  selector: *pilot
+  ports: [{name: http, port: 9464, targetPort: metrics}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: opscenter-apm-pilot, namespace: ids-service-dev}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/part-of: opscenter-apm-pilot}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ids-monitoring}}
+          podSelector: {matchLabels: {app: otel-gateway}}
+      ports: [{protocol: TCP, port: 4318}]
+    - from:
+        # Calico control-plane tunnel source IPs verified with ip route get.
+        - ipBlock: {cidr: 172.20.170.128/32}
+        - ipBlock: {cidr: 172.20.68.192/32}
+        - ipBlock: {cidr: 172.20.164.128/32}
+      ports: [{protocol: TCP, port: 3200}, {protocol: TCP, port: 9464}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: opscenter-apm-pilot-scrape, namespace: ids-service-dev}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: opscenter-apm-pilot-scrape, namespace: ids-service-dev}
+rules:
+  - apiGroups: [""]
+    resources: ["services/proxy"]
+    resourceNames: ["http:opscenter-apm-pilot-metrics:http"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: opscenter-apm-pilot-scrape, namespace: ids-service-dev}
+subjects: [{kind: ServiceAccount, name: opscenter-apm-pilot-scrape, namespace: ids-service-dev}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: opscenter-apm-pilot-scrape}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opscenter-apm-pilot-scrape
+  namespace: ids-service-dev
+  annotations: {kubernetes.io/service-account.name: opscenter-apm-pilot-scrape}
+type: kubernetes.io/service-account-token

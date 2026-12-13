@@ -22,6 +22,9 @@ package mfa
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/ydcloud-dy/opshub/internal/biz/rbac"
+	"gorm.io/gorm/clause"
 	"time"
 
 	"github.com/ydcloud-dy/opshub/internal/biz/mfa"
@@ -35,6 +38,41 @@ type repository struct {
 // NewRepository 创建MFA数据仓库
 func NewRepository(db *gorm.DB) mfa.Repository {
 	return &repository{db: db}
+}
+
+// WithUserSession serializes MFA changes and backup-code consumption against resets.
+func (r *repository) WithUserSession(ctx context.Context, userID uint, version uint64, operation func(mfa.Repository) error) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user rbac.SysUser
+		err := tx.Select("status", "token_version").Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, userID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return mfa.ErrSessionChanged
+		}
+		if err != nil {
+			return err
+		}
+		if user.Status != 1 || user.TokenVersion != version {
+			return mfa.ErrSessionChanged
+		}
+		return operation(&repository{db: tx})
+	})
+}
+
+func (r *repository) ResetForUser(ctx context.Context, userID uint) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&rbac.SysUser{}).Where("id = ?", userID).Update("token_version", gorm.Expr("token_version + 1"))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		repo := &repository{db: tx}
+		if err := repo.DeleteMFA(ctx, userID); err != nil {
+			return err
+		}
+		return repo.DeleteUserTrustedDevices(ctx, userID)
+	})
 }
 
 // GetUserMFA 获取用户的MFA配置

@@ -1,0 +1,4 @@
+message: release-v2
+persistence:
+  enabled: true
+  size: 16Mi

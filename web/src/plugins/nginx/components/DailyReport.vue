@@ -12,6 +12,10 @@
         </div>
       </div>
       <div class="header-actions">
+        <el-button @click="openSubscriptions">
+          <el-icon style="margin-right: 6px;"><Message /></el-icon>
+          报表订阅
+        </el-button>
         <el-button @click="exportToPDF" :loading="exporting" type="primary">
           <el-icon style="margin-right: 6px;"><Download /></el-icon>
           导出PDF
@@ -34,6 +38,9 @@
             :value="source.id"
           />
         </el-select>
+        <el-select v-model="filterForm.host" placeholder="域名维度" clearable filterable class="search-input">
+          <el-option v-for="domain in domainOptions" :key="domain.host" :label="domain.host" :value="domain.host" />
+        </el-select>
         <el-date-picker
           v-model="filterForm.dateRange"
           type="daterange"
@@ -49,6 +56,15 @@
         <el-button class="reset-btn" @click="handleReset">重置</el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="showRequestTimingNotice"
+      class="timing-alert"
+      title="当前日报范围未采集 request_time，平均响应时间不可用"
+      type="warning"
+      show-icon
+      :closable="false"
+    />
 
     <!-- 导出内容区域（PDF只导出这部分） -->
     <div ref="reportContainerRef" class="export-content">
@@ -80,7 +96,9 @@
         </el-table-column>
         <el-table-column label="平均响应时间" prop="avgResponseTime" min-width="140" align="right">
           <template #default="{ row }">
-            <span class="number-cell">{{ (row.avgResponseTime || 0).toFixed(2) }}s</span>
+            <span class="number-cell" :class="{ 'response-missing': !hasRecordedRequestTiming(row) }">
+              {{ formatAvgResponseTime(row) }}
+            </span>
           </template>
         </el-table-column>
         <el-table-column label="2xx" prop="status2xx" min-width="120" align="center">
@@ -119,24 +137,187 @@
         <div class="chart-content" ref="trendChartRef"></div>
       </div>
     </div>
+
+    <el-drawer v-model="subscriptionsVisible" title="报表订阅" size="720px">
+      <el-form label-position="top" class="subscription-form">
+        <div class="subscription-grid">
+          <el-form-item label="订阅名称">
+            <el-input v-model="subscriptionForm.name" placeholder="例如：生产 Nginx 日报" />
+          </el-form-item>
+          <el-form-item label="数据源">
+            <el-select v-model="subscriptionForm.sourceId" placeholder="请选择数据源" filterable>
+              <el-option v-for="source in sources" :key="source.id" :label="source.name" :value="source.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="周期">
+            <el-select v-model="subscriptionForm.period">
+              <el-option label="日报" value="daily" />
+              <el-option label="周报" value="weekly" />
+              <el-option label="月报" value="monthly" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="发送时间">
+            <el-time-picker v-model="subscriptionSendTime" format="HH:mm" value-format="HH:mm" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="监控通道 ID">
+            <el-input v-model="subscriptionForm.channelIds" placeholder="为空使用全部启用通道，多个用逗号分隔" />
+          </el-form-item>
+          <el-form-item label="附件格式">
+            <el-checkbox-group v-model="attachmentFormats">
+              <el-checkbox label="txt">TXT</el-checkbox>
+              <el-checkbox label="csv">CSV</el-checkbox>
+              <el-checkbox label="xlsx">Excel</el-checkbox>
+              <el-checkbox label="pdf">PDF</el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+          <el-form-item label="失败重试">
+            <div class="retry-settings">
+              <el-checkbox v-model="subscriptionForm.retryEnabled">启用退避重试</el-checkbox>
+              <el-input-number v-model="subscriptionForm.maxRetryCount" :min="1" :max="10" size="small" controls-position="right" />
+              <span class="retry-label">次，初始间隔</span>
+              <el-input-number v-model="subscriptionForm.retryBackoffMinutes" :min="1" :max="1440" size="small" controls-position="right" />
+              <span class="retry-label">分钟</span>
+            </div>
+          </el-form-item>
+          <el-form-item label="状态">
+            <el-checkbox v-model="subscriptionForm.enabled">启用订阅</el-checkbox>
+          </el-form-item>
+        </div>
+        <div class="form-actions">
+          <el-button class="black-button" :loading="savingSubscription" @click="saveSubscription">
+            {{ subscriptionForm.id ? '保存订阅' : '创建订阅' }}
+          </el-button>
+          <el-button v-if="subscriptionForm.id" @click="resetSubscriptionForm">新建</el-button>
+          <el-button @click="loadSubscriptions">刷新</el-button>
+        </div>
+      </el-form>
+
+      <el-table :data="subscriptions" v-loading="subscriptionLoading" class="modern-table">
+        <el-table-column label="名称" prop="name" min-width="150" show-overflow-tooltip />
+        <el-table-column label="周期" prop="period" width="80">
+          <template #default="{ row }">{{ periodText(row.period) }}</template>
+        </el-table-column>
+        <el-table-column label="发送时间" prop="sendTime" width="100" />
+        <el-table-column label="下次执行" prop="nextRunAt" width="170">
+          <template #default="{ row }">{{ formatDateTime(row.nextRunAt) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="最近错误" prop="lastError" min-width="150" show-overflow-tooltip />
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="editSubscription(row)">编辑</el-button>
+            <el-button link type="primary" @click="runSubscription(row)">立即发送</el-button>
+            <el-button link type="danger" @click="deleteSubscription(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="task-title">最近推送任务</div>
+      <el-table :data="reportTasks" v-loading="reportTaskLoading" class="modern-table" max-height="260">
+        <el-table-column label="时间" prop="startedAt" width="170">
+          <template #default="{ row }">{{ formatDateTime(row.startedAt) }}</template>
+        </el-table-column>
+        <el-table-column label="周期" prop="period" width="80">
+          <template #default="{ row }">{{ periodText(row.period) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" prop="status" width="90" />
+        <el-table-column label="重试" width="80">
+          <template #default="{ row }">{{ row.retryCount || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="下次重试" width="170">
+          <template #default="{ row }">{{ formatDateTime(row.nextRetryAt) }}</template>
+        </el-table-column>
+        <el-table-column label="通道" prop="channelSummary" min-width="120" show-overflow-tooltip />
+        <el-table-column label="错误" prop="errorMessage" min-width="160" show-overflow-tooltip />
+        <el-table-column label="操作" width="160" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="exportReportTask(row, 'txt')">TXT</el-button>
+            <el-button link type="primary" @click="exportReportTask(row, 'csv')">CSV</el-button>
+            <el-button link type="primary" @click="exportReportTask(row, 'xlsx')">Excel</el-button>
+            <el-button link type="primary" @click="exportReportTask(row, 'pdf')">PDF</el-button>
+            <el-button link type="warning" @click="retryReportTask(row)" :disabled="row.status === 'running'">重试</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="task-title">订阅审计</div>
+      <el-table :data="subscriptionAudits" v-loading="auditLoading" class="modern-table" max-height="220">
+        <el-table-column label="时间" prop="createdAt" width="170">
+          <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
+        </el-table-column>
+        <el-table-column label="动作" prop="action" width="90" />
+        <el-table-column label="订阅ID" prop="subscriptionId" width="90" />
+        <el-table-column label="用户ID" prop="userId" width="90" />
+        <el-table-column label="变更后" prop="after" min-width="220" show-overflow-tooltip />
+      </el-table>
+    </el-drawer>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, nextTick } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Calendar, Refresh, Download } from '@element-plus/icons-vue'
+import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Calendar, Download, Message, Refresh } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
-import { getNginxDailyReport, getNginxSources, collectNginxLogs, type NginxDailyStats, type NginxSource } from '@/api/nginx'
+import {
+  collectNginxLogs,
+  createNginxReportSubscription,
+  deleteNginxReportSubscription,
+  exportNginxReportTask,
+  getNginxDailyReport,
+  getNginxReportSubscriptions,
+  getNginxReportSubscriptionAudits,
+  getNginxReportTasks,
+  getNginxSources,
+  getNginxTopDomains,
+  retryNginxReportTask,
+  runNginxReportSubscription,
+  updateNginxReportSubscription,
+  type NginxDailyStats,
+  type NginxReportSubscription,
+  type NginxReportSubscriptionAudit,
+  type NginxReportTask,
+  type NginxSource,
+  type NginxTopDomain,
+} from '@/api/nginx'
 
 const loading = ref(false)
 const exporting = ref(false)
 const refreshing = ref(false)
+const subscriptionsVisible = ref(false)
+const subscriptionLoading = ref(false)
+const savingSubscription = ref(false)
+const reportTaskLoading = ref(false)
+const auditLoading = ref(false)
 const sources = ref<NginxSource[]>([])
+const domainOptions = ref<NginxTopDomain[]>([])
 const tableData = ref<NginxDailyStats[]>([])
+const subscriptions = ref<NginxReportSubscription[]>([])
+const reportTasks = ref<NginxReportTask[]>([])
+const subscriptionAudits = ref<NginxReportSubscriptionAudit[]>([])
 const filterForm = ref({
   sourceId: undefined as number | undefined,
+  host: '',
   dateRange: [] as string[],
+})
+
+const subscriptionSendTime = ref('09:00')
+const attachmentFormats = ref<string[]>(['txt', 'csv'])
+const subscriptionForm = ref<NginxReportSubscription>({
+  name: 'Nginx 日报',
+  sourceId: 0,
+  period: 'daily',
+  sendTime: '09:00',
+  channelIds: '',
+  attachmentFormats: 'txt,csv',
+  retryEnabled: true,
+  maxRetryCount: 3,
+  retryBackoffMinutes: 5,
+  enabled: true,
 })
 
 const trendChartRef = ref<HTMLElement | null>(null)
@@ -146,6 +327,11 @@ let trendChart: echarts.ECharts | null = null
 // sessionStorage key
 const STORAGE_KEY = 'nginx-daily-report-state'
 const STORAGE_DATA_KEY = 'nginx-daily-report-data'
+const STORAGE_DATA_VERSION = 2
+
+const showRequestTimingNotice = computed(() => {
+  return tableData.value.some(row => row.totalRequests > 0 && row.requestTimingAvailable === false)
+})
 
 // 从 sessionStorage 恢复状态
 const restoreState = () => {
@@ -177,6 +363,9 @@ const restoreCachedData = () => {
     const saved = sessionStorage.getItem(key)
     if (saved) {
       const data = JSON.parse(saved)
+      if (data.version !== STORAGE_DATA_VERSION) {
+        return null
+      }
       // 检查缓存时间戳，如果数据是当前会话的，则使用
       if (data.timestamp && Date.now() - data.timestamp < 24 * 60 * 60 * 1000) {
         return data
@@ -194,8 +383,10 @@ const saveCachedData = () => {
     if (!filterForm.value.sourceId) return
     const key = `${STORAGE_DATA_KEY}-${filterForm.value.sourceId}`
     const data = {
+      version: STORAGE_DATA_VERSION,
       timestamp: Date.now(),
       sourceId: filterForm.value.sourceId,
+      host: filterForm.value.host,
       dateRange: filterForm.value.dateRange,
       tableData: tableData.value,
     }
@@ -211,6 +402,11 @@ const formatDate = (dateStr: string) => {
   // 处理 "2026-01-30" 或 "2026-01-30T00:00:00+08:00" 格式
   const dateOnly = dateStr.split('T')[0]
   return dateOnly
+}
+
+const formatDateTime = (value?: string) => {
+  if (!value) return '-'
+  return new Date(value).toLocaleString('zh-CN')
 }
 
 // 格式化数字
@@ -230,6 +426,17 @@ const formatBytes = (bytes: number) => {
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
   const i = Math.floor(Math.log(bytes) / Math.log(k))
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
+}
+
+const hasRecordedRequestTiming = (row: NginxDailyStats) => {
+  return row.requestTimingAvailable !== false || Number(row.avgResponseTime || 0) > 0
+}
+
+const formatAvgResponseTime = (row: NginxDailyStats) => {
+  if (!hasRecordedRequestTiming(row)) {
+    return '未记录'
+  }
+  return `${Number(row.avgResponseTime || 0).toFixed(2)}s`
 }
 
 // 计算错误率
@@ -269,6 +476,7 @@ const loadSources = async () => {
         // 没有保存的状态或数据源不存在，选择第一个数据源
         filterForm.value.sourceId = sources.value[0].id
       }
+      filterForm.value.host = savedState.host || ''
     } else if (sources.value.length > 0 && !filterForm.value.sourceId) {
       // 首次进入，自动选择第一个数据源
       filterForm.value.sourceId = sources.value[0].id
@@ -293,9 +501,13 @@ const loadSources = async () => {
 const loadData = async () => {
   loading.value = true
   try {
+    await loadDomainOptions()
     const params: any = {}
     if (filterForm.value.sourceId) {
       params.sourceId = filterForm.value.sourceId
+    }
+    if (filterForm.value.host) {
+      params.host = filterForm.value.host
     }
     // 如果没有选择日期范围，默认查询今天
     if (filterForm.value.dateRange?.length === 2) {
@@ -316,6 +528,7 @@ const loadData = async () => {
     // 保存状态（保存用户实际选择的日期范围，不是默认值）
     saveState({
       sourceId: filterForm.value.sourceId,
+      host: filterForm.value.host,
       dateRange: filterForm.value.dateRange,
     })
 
@@ -363,6 +576,7 @@ const refreshData = async () => {
 const handleReset = () => {
   filterForm.value = {
     sourceId: sources.value.length > 0 ? sources.value[0].id : undefined,
+    host: '',
     dateRange: [],
   }
   // 清除保存的状态
@@ -371,6 +585,189 @@ const handleReset = () => {
     dateRange: filterForm.value.dateRange,
   })
   loadData()
+}
+
+const openSubscriptions = async () => {
+  subscriptionForm.value.sourceId = filterForm.value.sourceId || sources.value[0]?.id || 0
+  subscriptionsVisible.value = true
+  await Promise.all([loadSubscriptions(), loadReportTasks(), loadSubscriptionAudits()])
+}
+
+const loadSubscriptions = async () => {
+  subscriptionLoading.value = true
+  try {
+    const res = await getNginxReportSubscriptions({ sourceId: filterForm.value.sourceId, page: 1, pageSize: 50 })
+    subscriptions.value = res?.list || []
+  } catch (error) {
+    console.error('获取报表订阅失败:', error)
+    ElMessage.error('获取报表订阅失败')
+  } finally {
+    subscriptionLoading.value = false
+  }
+}
+
+const loadReportTasks = async () => {
+  reportTaskLoading.value = true
+  try {
+    const res = await getNginxReportTasks({ sourceId: filterForm.value.sourceId, page: 1, pageSize: 20 })
+    reportTasks.value = res?.list || []
+  } catch (error) {
+    console.error('获取报表任务失败:', error)
+  } finally {
+    reportTaskLoading.value = false
+  }
+}
+
+const loadSubscriptionAudits = async () => {
+  auditLoading.value = true
+  try {
+    const res = await getNginxReportSubscriptionAudits({ sourceId: filterForm.value.sourceId, page: 1, pageSize: 20 })
+    subscriptionAudits.value = res?.list || []
+  } catch (error) {
+    console.error('获取报表订阅审计失败:', error)
+  } finally {
+    auditLoading.value = false
+  }
+}
+
+const loadDomainOptions = async () => {
+  if (!filterForm.value.sourceId) {
+    domainOptions.value = []
+    return
+  }
+  try {
+    const params: any = { sourceId: filterForm.value.sourceId, limit: 100 }
+    if (filterForm.value.dateRange?.length === 2) {
+      params.startTime = `${filterForm.value.dateRange[0]} 00:00:00`
+      params.endTime = `${filterForm.value.dateRange[1]} 23:59:59`
+    }
+    domainOptions.value = await getNginxTopDomains(params) || []
+    if (filterForm.value.host && !domainOptions.value.some(item => item.host === filterForm.value.host)) {
+      filterForm.value.host = ''
+    }
+  } catch (error) {
+    console.error('获取域名选项失败:', error)
+    domainOptions.value = []
+  }
+}
+
+const saveSubscription = async () => {
+  if (!subscriptionForm.value.sourceId) {
+    ElMessage.warning('请选择数据源')
+    return
+  }
+  if (!subscriptionForm.value.name.trim()) {
+    ElMessage.warning('请填写订阅名称')
+    return
+  }
+  savingSubscription.value = true
+  try {
+    const payload = {
+      ...subscriptionForm.value,
+      sendTime: subscriptionSendTime.value || '09:00',
+      attachmentFormats: attachmentFormats.value.join(',') || 'txt,csv',
+    }
+    if (subscriptionForm.value.id) {
+      await updateNginxReportSubscription(subscriptionForm.value.id, payload)
+      ElMessage.success('报表订阅已更新')
+    } else {
+      await createNginxReportSubscription(payload)
+      ElMessage.success('报表订阅已创建')
+    }
+    resetSubscriptionForm()
+    await Promise.all([loadSubscriptions(), loadSubscriptionAudits()])
+  } catch (error) {
+    console.error('保存报表订阅失败:', error)
+    ElMessage.error('保存报表订阅失败')
+  } finally {
+    savingSubscription.value = false
+  }
+}
+
+const resetSubscriptionForm = () => {
+  subscriptionForm.value = {
+    name: 'Nginx 日报',
+    sourceId: filterForm.value.sourceId || sources.value[0]?.id || 0,
+    period: 'daily',
+    sendTime: '09:00',
+    channelIds: '',
+    attachmentFormats: 'txt,csv',
+    retryEnabled: true,
+    maxRetryCount: 3,
+    retryBackoffMinutes: 5,
+    enabled: true,
+  }
+  subscriptionSendTime.value = '09:00'
+  attachmentFormats.value = ['txt', 'csv']
+}
+
+const editSubscription = (row: NginxReportSubscription) => {
+  subscriptionForm.value = { ...row }
+  subscriptionSendTime.value = row.sendTime || '09:00'
+  attachmentFormats.value = (row.attachmentFormats || 'txt,csv').split(',').filter(Boolean)
+}
+
+const deleteSubscription = async (row: NginxReportSubscription) => {
+  if (!row.id) return
+  try {
+    await ElMessageBox.confirm(`确定删除报表订阅「${row.name}」吗？`, '删除确认', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+    await deleteNginxReportSubscription(row.id)
+    ElMessage.success('报表订阅已删除')
+    if (subscriptionForm.value.id === row.id) resetSubscriptionForm()
+    await loadSubscriptions()
+  } catch (error: any) {
+    if (error !== 'cancel') {
+      console.error('删除报表订阅失败:', error)
+      ElMessage.error('删除报表订阅失败')
+    }
+  }
+}
+
+const runSubscription = async (row: NginxReportSubscription) => {
+  if (!row.id) return
+  try {
+    await runNginxReportSubscription(row.id)
+    ElMessage.success('报表已发送')
+    await Promise.all([loadSubscriptions(), loadReportTasks(), loadSubscriptionAudits()])
+  } catch (error) {
+    console.error('发送报表失败:', error)
+    ElMessage.error('发送报表失败')
+  }
+}
+
+const retryReportTask = async (row: NginxReportTask) => {
+  try {
+    await retryNginxReportTask(row.id)
+    ElMessage.success('报表任务已重试')
+    await Promise.all([loadSubscriptions(), loadReportTasks()])
+  } catch (error) {
+    console.error('重试报表任务失败:', error)
+    ElMessage.error('重试报表任务失败')
+  }
+}
+
+const exportReportTask = async (row: NginxReportTask, format: 'txt' | 'csv' | 'xlsx' | 'pdf') => {
+  try {
+    const blob = await exportNginxReportTask(row.id, format)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `nginx-report-${row.id}.${format}`
+    link.click()
+    URL.revokeObjectURL(url)
+  } catch (error) {
+    console.error('导出报表附件失败:', error)
+    ElMessage.error('导出报表附件失败')
+  }
+}
+
+const periodText = (period: string) => {
+  const map: Record<string, string> = { daily: '日报', weekly: '周报', monthly: '月报' }
+  return map[period] || period
 }
 
 // 初始化趋势图表
@@ -690,6 +1087,11 @@ onUnmounted(() => {
   box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
 }
 
+.timing-alert {
+  margin-bottom: 12px;
+  border-radius: 8px;
+}
+
 /* 导出内容区域 */
 .export-content {
   background: #f5f7fa;
@@ -739,6 +1141,10 @@ onUnmounted(() => {
   font-size: 13px;
 }
 
+.response-missing {
+  color: #909399;
+}
+
 .status-cell {
   font-weight: 500;
   font-size: 13px;
@@ -760,6 +1166,18 @@ onUnmounted(() => {
 
 .status-5xx {
   color: #f56c6c;
+}
+
+.retry-settings {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.retry-label {
+  color: #606266;
+  font-size: 13px;
 }
 
 /* 图表 */

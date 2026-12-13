@@ -104,10 +104,16 @@ func openRedisClientWithDB(item *DatabaseInstance, credential *ConnectionCredent
 	if err != nil {
 		return nil, err
 	}
-	if settings, err := parseRedisSentinelSettingsFromParams(item, credential, params); err != nil {
+	settings, err := parseRedisSentinelSettingsFromParams(item, credential, params)
+	if err != nil {
 		return nil, err
-	} else if settings != nil {
-		return redis.NewFailoverClient(&redis.FailoverOptions{
+	}
+	return newRedisInstanceClient(item, credential, settings, params, dbIndex, 0), nil
+}
+
+func newRedisInstanceClient(item *DatabaseInstance, credential *ConnectionCredential, settings *redisSentinelSettings, params map[string]any, dbIndex int, timeout time.Duration) *redis.Client {
+	if settings != nil {
+		options := &redis.FailoverOptions{
 			MasterName:       settings.MasterName,
 			SentinelAddrs:    settings.SentinelAddrs,
 			Username:         settings.Username,
@@ -119,7 +125,12 @@ func openRedisClientWithDB(item *DatabaseInstance, credential *ConnectionCredent
 			ReadTimeout:      10 * time.Second,
 			WriteTimeout:     10 * time.Second,
 			TLSConfig:        settings.TLSConfig,
-		}), nil
+		}
+		if timeout > 0 {
+			options.DialTimeout, options.ReadTimeout, options.WriteTimeout = timeout, timeout, timeout
+			options.ContextTimeoutEnabled, options.MaxRetries, options.PoolSize = true, -1, 1
+		}
+		return redis.NewFailoverClient(options)
 	}
 	options := &redis.Options{
 		Addr:         net.JoinHostPort(strings.TrimSpace(item.Host), fmt.Sprintf("%d", item.Port)),
@@ -133,10 +144,15 @@ func openRedisClientWithDB(item *DatabaseInstance, credential *ConnectionCredent
 	if item.TLSEnabled {
 		options.TLSConfig = &tls.Config{InsecureSkipVerify: connectionParamBool(params, false, "insecureSkipVerify", "insecure_skip_verify")}
 	}
-	return redis.NewClient(options), nil
+	setRedisProbeTimeout(options, timeout)
+	return redis.NewClient(options)
 }
 
 func openRedisNodeClientByAddr(address string, item *DatabaseInstance, credential *ConnectionCredential, dbIndex int) (*redis.Client, error) {
+	return openRedisNodeClientByAddrWithTimeout(address, item, credential, dbIndex, 0)
+}
+
+func openRedisNodeClientByAddrWithTimeout(address string, item *DatabaseInstance, credential *ConnectionCredential, dbIndex int, timeout time.Duration) (*redis.Client, error) {
 	params, err := parseConnectionParams(item)
 	if err != nil {
 		return nil, err
@@ -153,7 +169,15 @@ func openRedisNodeClientByAddr(address string, item *DatabaseInstance, credentia
 	if item.TLSEnabled {
 		options.TLSConfig = &tls.Config{InsecureSkipVerify: connectionParamBool(params, false, "insecureSkipVerify", "insecure_skip_verify")}
 	}
+	setRedisProbeTimeout(options, timeout)
 	return redis.NewClient(options), nil
+}
+
+func setRedisProbeTimeout(options *redis.Options, timeout time.Duration) {
+	if timeout > 0 {
+		options.DialTimeout, options.ReadTimeout, options.WriteTimeout = timeout, timeout, timeout
+		options.ContextTimeoutEnabled, options.MaxRetries, options.PoolSize = true, -1, 1
+	}
 }
 
 func resolveRedisDBIndex(item *DatabaseInstance, schemaName string, clusterEnabled bool) (int, error) {

@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["opshub", "loki", "alloy"],
+  "properties": {
+    "opshub": {
+      "type": "object",
+      "required": ["profile", "clusterName", "retentionPeriod", "objectStorage", "canary"],
+      "properties": {
+        "profile": {"type": "string", "enum": ["unset", "kind", "production"]},
+        "clusterName": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$"},
+        "retentionPeriod": {"type": "string", "pattern": "^[1-9][0-9]*(?:h|d)$"},
+        "objectStorage": {
+          "type": "object",
+          "required": ["provider", "existingSecretName"],
+          "properties": {
+            "provider": {"type": "string", "enum": ["filesystem", "s3"]},
+            "existingSecretName": {"type": "string", "maxLength": 253, "pattern": "^(?:|[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?)$"}
+          },
+          "additionalProperties": false
+        },
+        "canary": {
+          "type": "object",
+          "required": ["enabled", "marker", "intervalSeconds", "image"],
+          "properties": {
+            "enabled": {"type": "boolean", "const": true},
+            "marker": {"type": "string", "const": "opshub-logging-canary-v1"},
+            "intervalSeconds": {"type": "integer", "minimum": 5, "maximum": 60},
+            "image": {
+              "type": "object",
+              "required": ["repository", "digest"],
+              "properties": {
+                "repository": {"type": "string", "const": "docker.io/library/busybox"},
+                "digest": {"type": "string", "const": "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "loki": {
+      "type": "object",
+      "required": ["enabled", "deploymentMode", "minio", "singleBinary", "loki"],
+      "properties": {
+        "enabled": {"type": "boolean", "const": true},
+        "deploymentMode": {"type": "string", "const": "Monolithic"},
+        "minio": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {"enabled": {"type": "boolean", "const": false}},
+          "additionalProperties": true
+        },
+        "singleBinary": {
+          "type": "object",
+          "required": ["replicas", "persistence"],
+          "properties": {
+            "replicas": {"type": "integer", "const": 1},
+            "persistence": {
+              "type": "object",
+              "required": ["enabled", "enableStatefulSetAutoDeletePVC", "whenDeleted", "whenScaled"],
+              "properties": {
+                "enabled": {"type": "boolean", "const": true},
+                "enableStatefulSetAutoDeletePVC": {"type": "boolean", "const": false},
+                "whenDeleted": {"type": "string", "const": "Retain"},
+                "whenScaled": {"type": "string", "const": "Retain"}
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        "loki": {
+          "type": "object",
+          "required": ["storage", "image"],
+          "properties": {
+            "storage": {
+              "type": "object",
+              "required": ["type"],
+              "properties": {"type": {"type": "string", "enum": ["filesystem", "s3"]}},
+              "additionalProperties": true
+            },
+            "image": {
+              "type": "object",
+              "required": ["digest"],
+              "properties": {"digest": {"type": "string", "const": "sha256:d70e4659623f3e109af669cae76fe2a5dd5be54e2298fe8aed380d982fbc2500"}},
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "alloy": {
+      "type": "object",
+      "required": ["enabled", "controller", "image"],
+      "properties": {
+        "enabled": {"type": "boolean", "const": true},
+        "controller": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {"type": {"type": "string", "const": "daemonset"}},
+          "additionalProperties": true
+        },
+        "image": {
+          "type": "object",
+          "required": ["digest"],
+          "properties": {"digest": {"type": "string", "const": "sha256:b8ec653c44235fbe910879145dac3597d66b0aaecf60bcbbe82580767771a839"}},
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

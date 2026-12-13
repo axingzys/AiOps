@@ -23,7 +23,7 @@ import "context"
 
 type UserRepo interface {
 	Create(ctx context.Context, user *SysUser) error
-	Update(ctx context.Context, user *SysUser) error
+	Update(ctx context.Context, id uint, changes UserUpdate) error
 	Delete(ctx context.Context, id uint) error
 	GetByID(ctx context.Context, id uint) (*SysUser, error)
 	GetByUsername(ctx context.Context, username string) (*SysUser, error)
@@ -31,18 +31,29 @@ type UserRepo interface {
 	AssignRoles(ctx context.Context, userID uint, roleIDs []uint) error
 	AssignPositions(ctx context.Context, userID uint, positionIDs []uint) error
 	UpdateLastLogin(ctx context.Context, userID uint) error
-	UpdatePassword(ctx context.Context, userID uint, hashedPassword string) error
+	UpdatePassword(ctx context.Context, userID uint, hashedPassword string, expectedHash *string) error
+	RevokeSessions(ctx context.Context, userID uint) error
+}
+
+// UserGovernanceRepo 扩展用户治理查询与批量操作能力（保持 UserRepo 向后兼容）
+type UserGovernanceRepo interface {
+	ListGovernance(ctx context.Context, filter UserListFilter) ([]*SysUser, int64, *UserGovernanceFacets, map[uint]bool, error)
+	GetMFAEnabledMap(ctx context.Context, userIDs []uint) (map[uint]bool, error)
+	BatchAssignDepartment(ctx context.Context, userIDs []uint, departmentID uint) error
 }
 
 type RoleRepo interface {
 	Create(ctx context.Context, role *SysRole) error
-	Update(ctx context.Context, role *SysRole) error
+	Update(ctx context.Context, role *SysRole, status *int) error
 	Delete(ctx context.Context, id uint) error
 	GetByID(ctx context.Context, id uint) (*SysRole, error)
 	List(ctx context.Context, page, pageSize int, keyword string) ([]*SysRole, int64, error)
 	GetAll(ctx context.Context) ([]*SysRole, error)
 	AssignMenus(ctx context.Context, roleID uint, menuIDs []uint) error
 	GetByUserID(ctx context.Context, userID uint) ([]*SysRole, error)
+	GetUsers(ctx context.Context, roleID uint, page, pageSize int, keyword string) ([]*SysUser, int64, error)
+	AssignUsers(ctx context.Context, roleID uint, userIDs []uint) error
+	RemoveUser(ctx context.Context, roleID, userID uint) error
 }
 
 type DepartmentRepo interface {
@@ -81,7 +92,7 @@ type AssetPermissionRepo interface {
 	// 创建资产权限（批量）
 	CreateBatch(ctx context.Context, roleID, assetGroupID uint, hostIDs []uint) error
 	// 创建资产权限（支持操作权限）
-	CreateBatchWithPermissions(ctx context.Context, roleID, assetGroupID uint, hostIDs []uint, permissions uint) error
+	CreateBatchWithPermissions(ctx context.Context, roleID, assetGroupID uint, hostIDs []uint, permissions uint, includeChildren bool) error
 	// 删除指定角色对指定资产分组的所有权限
 	DeleteByRoleAndGroup(ctx context.Context, roleID, assetGroupID uint) error
 	// 删除单个权限
@@ -89,19 +100,26 @@ type AssetPermissionRepo interface {
 	// 根据ID获取权限详情（用于编辑）
 	GetDetailByID(ctx context.Context, id uint) (*AssetPermissionDetailVO, error)
 	// 更新权限配置（支持修改角色、分组、主机、权限）
-	UpdateAssetPermission(ctx context.Context, id uint, roleID, assetGroupID uint, hostIDs []uint, permissions uint) error
+	UpdateAssetPermission(ctx context.Context, id uint, roleID, assetGroupID uint, hostIDs []uint, permissions uint, includeChildren *bool) error
 	// 获取角色的所有资产权限
 	GetByRoleID(ctx context.Context, roleID uint) ([]*AssetPermissionInfo, error)
 	// 获取资产分组的所有权限配置
 	GetByAssetGroupID(ctx context.Context, assetGroupID uint) ([]*AssetPermissionInfo, error)
 	// 分页查询权限列表
 	List(ctx context.Context, page, pageSize int, roleID, assetGroupID *uint) ([]*AssetPermissionInfo, int64, error)
+	PreviewGroupHosts(ctx context.Context, groupID uint, includeChildren bool, hostIDs []uint, page, pageSize int) ([]AssetPermissionPreviewHost, int64, error)
+	CanChangeGroupParent(ctx context.Context, userID, groupID, newParentID uint) (bool, error)
+	CanMoveHostToGroup(ctx context.Context, userID, hostID, targetGroupID uint) (bool, error)
+	IsAdmin(ctx context.Context, userID uint) (bool, error)
 	// 检查用户是否有访问指定主机的权限
 	CheckHostPermission(ctx context.Context, userID, hostID uint) (bool, error)
 	// 检查用户是否有对指定主机的特定操作权限
 	CheckHostOperationPermission(ctx context.Context, userID, hostID uint, operation uint) (bool, error)
 	// 获取用户对指定主机的所有操作权限
 	GetUserHostPermissions(ctx context.Context, userID, hostID uint) (uint, error)
+	GetUserHostPermissionMasks(ctx context.Context, userID uint, hostIDs []uint) (map[uint]uint, error)
 	// 获取用户有权限访问的所有主机ID列表
 	GetUserAccessibleHostIDs(ctx context.Context, userID uint) ([]uint, error)
+	// 获取用户对指定操作有权限的所有主机ID列表
+	GetUserAccessibleHostIDsWithPermission(ctx context.Context, userID, permission uint) ([]uint, error)
 }

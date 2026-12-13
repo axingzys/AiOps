@@ -1,0 +1,18 @@
+apiVersion: capability.opshub.io/v1
+kind: LokiEndToEndVerification
+metadata:
+  packageVersion: 0.2.0
+spec:
+  canary:
+    workload: Deployment/opshub-logging-log-canary
+    container: log-canary
+    marker: opshub-logging-canary-v2
+  query:
+    endpoint: http://opshub-logging-loki:3100/loki/api/v1/query_range
+    logQL: '{opshub_canary="true"} |= "opshub-logging-canary-v2"'
+    lookback: 5m
+    retryInterval: 5s
+    timeout: 2m
+    minimumEntries: 1
+  requiredLabels: [cluster, namespace, pod, container, opshub_canary]
+  successCondition: marker-present-and-package-version-equals-0.2.0

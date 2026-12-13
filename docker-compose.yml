@@ -63,6 +63,8 @@ services:
       OPSHUB_SERVER_MODE: ${OPSHUB_SERVER_MODE:-release}
       OPSHUB_SERVER_HTTP_PORT: 9876
       OPSHUB_SERVER_JWT_SECRET: ${OPSHUB_SERVER_JWT_SECRET:-opshub-jwt-secret-change-in-production}
+      OPSHUB_AVAILABILITY_CREDENTIAL_ENDPOINTS: ${OPSHUB_AVAILABILITY_CREDENTIAL_ENDPOINTS:-}
+      OPSHUB_AVAILABILITY_PRIVATE_MONITORS: ${OPSHUB_AVAILABILITY_PRIVATE_MONITORS:-}
       OPSHUB_SERVER_EXTERNAL_URL: ${OPSHUB_SERVER_EXTERNAL_URL:-http://localhost:9876}
       OPSHUB_SERVER_FRONTEND_URL: ${OPSHUB_SERVER_FRONTEND_URL:-http://localhost}
       OPSHUB_DATABASE_HOST: mysql
@@ -74,14 +76,17 @@ services:
       OPSHUB_REDIS_PORT: 6379
       OPSHUB_REDIS_PASSWORD: ${REDIS_PASSWORD:-123456}
       OPSHUB_REDIS_DB: ${OPSHUB_REDIS_DB:-0}
+      OPSHUB_CAPABILITY_READONLY_EXECUTOR_CONFIG: /run/secrets/opshub/capability-readonly/executors.json
+      OPSHUB_TRACING_EXTERNAL_SOURCES_CONFIG: ${OPSHUB_TRACING_EXTERNAL_SOURCES_CONFIG:-/run/secrets/opshub/capability-readonly/tempo-sources.json}
+      OPSHUB_CREDENTIAL_KEYRING_FILE: /run/secrets/opshub/credential-keyring.json
+      OPSHUB_CREDENTIAL_LEGACY_KEY: ${OPSHUB_CREDENTIAL_LEGACY_KEY:-}
       OPSHUB_DESKTOP_ENABLED: ${OPSHUB_DESKTOP_ENABLED:-false}
-      OPSHUB_DESKTOP_PROVIDER: guacamole
-      OPSHUB_DESKTOP_PUBLIC_PATH: ${OPSHUB_DESKTOP_PUBLIC_PATH:-/guacamole/}
-      OPSHUB_DESKTOP_TOKEN_TTL_SECONDS: ${OPSHUB_DESKTOP_TOKEN_TTL_SECONDS:-30}
-      OPSHUB_DESKTOP_JSON_SECRET_KEY: ${GUACAMOLE_JSON_SECRET_KEY:-7f2d4a9c1b6e8d0f5a3c7e1b9d4f6a2c}
-      OPSHUB_DESKTOP_RECORDING_PATH: /var/lib/guacamole/recordings
-      OPSHUB_DESKTOP_TRANSFER_ROOT_PATH: /var/lib/guacamole
-      OPSHUB_DESKTOP_DRIVE_NAME: ${OPSHUB_DESKTOP_DRIVE_NAME:-OpsHub Files}
+      OPSHUB_DESKTOP_PROVIDER: ironrdp
+      OPSHUB_DESKTOP_TOKEN_TTL_SECONDS: ${OPSHUB_DESKTOP_TOKEN_TTL_SECONDS:-60}
+      OPSHUB_DESKTOP_GATEWAY_URL: http://desktop-gateway:7171
+      OPSHUB_DESKTOP_GATEWAY_PROVISIONER_PRIVATE_KEY_FILE: /run/secrets/opshub/desktop-gateway/provisioner.key
+      OPSHUB_DESKTOP_GATEWAY_TLS_CA_FILE: ""
+      OPSHUB_DESKTOP_RECORDING_PATH: /app/data/desktop-recordings
       OPSHUB_DESKTOP_DISABLE_UPLOAD: ${OPSHUB_DESKTOP_DISABLE_UPLOAD:-false}
       OPSHUB_DESKTOP_DISABLE_DOWNLOAD: ${OPSHUB_DESKTOP_DISABLE_DOWNLOAD:-false}
       OPSHUB_AGENT_ENABLED: ${OPSHUB_AGENT_ENABLED:-true}
@@ -91,9 +96,38 @@ services:
       OPSHUB_AGENT_BINARY_NAME: ${OPSHUB_AGENT_BINARY_NAME:-opshub-agent}
       OPSHUB_AGENT_SERVICE_PREFIX: ${OPSHUB_AGENT_SERVICE_PREFIX:-opshub-agent}
       OPSHUB_AGENT_REPORT_INTERVAL_SECONDS: ${OPSHUB_AGENT_REPORT_INTERVAL_SECONDS:-60}
+      OPSHUB_AGENT_SITE_GATEWAY_WINDOWS_ONLINE_UPGRADE_ENABLED: ${OPSHUB_AGENT_SITE_GATEWAY_WINDOWS_ONLINE_UPGRADE_ENABLED:-false}
+      # Cloud bill collection remains opt-in. Enabling it starts provider API
+      # requests using the cloud-account credentials already stored in OpsHub.
+      OPSHUB_CLOUD_BILLING_ENABLED: ${OPSHUB_CLOUD_BILLING_ENABLED:-false}
+      OPSHUB_CLOUD_BILLING_TIMEZONE: ${OPSHUB_CLOUD_BILLING_TIMEZONE:-Asia/Shanghai}
+      OPSHUB_CLOUD_BILLING_DAILY_SYNC_AT: "${OPSHUB_CLOUD_BILLING_DAILY_SYNC_AT:-02:20}"
+      OPSHUB_CLOUD_BILLING_MONTHLY_RECONCILE_AT: "${OPSHUB_CLOUD_BILLING_MONTHLY_RECONCILE_AT:-03:10}"
+      OPSHUB_CLOUD_BILLING_MONTHLY_RECONCILE_DAYS: ${OPSHUB_CLOUD_BILLING_MONTHLY_RECONCILE_DAYS:-7}
+      OPSHUB_CLOUD_BILLING_WORKER_SCAN_SECONDS: ${OPSHUB_CLOUD_BILLING_WORKER_SCAN_SECONDS:-30}
+      OPSHUB_CLOUD_BILLING_WORKER_CONCURRENCY: ${OPSHUB_CLOUD_BILLING_WORKER_CONCURRENCY:-3}
+      OPSHUB_CLOUD_BILLING_TASK_TIMEOUT_SECONDS: ${OPSHUB_CLOUD_BILLING_TASK_TIMEOUT_SECONDS:-600}
+      OPSHUB_CLOUD_BILLING_RETRY_MAX_ATTEMPTS: ${OPSHUB_CLOUD_BILLING_RETRY_MAX_ATTEMPTS:-4}
+      OPSHUB_CLOUD_BILLING_RETRY_INITIAL_DELAY_MINUTES: ${OPSHUB_CLOUD_BILLING_RETRY_INITIAL_DELAY_MINUTES:-15}
+      OPSHUB_CLOUD_BILLING_RETRY_MAX_DELAY_MINUTES: ${OPSHUB_CLOUD_BILLING_RETRY_MAX_DELAY_MINUTES:-240}
+      OPSHUB_CLOUD_BILLING_MAX_RECORDS_PER_SYNC: ${OPSHUB_CLOUD_BILLING_MAX_RECORDS_PER_SYNC:-200000}
+      # Deprecated compatibility overrides for prior interval-based scheduling.
+      OPSHUB_CLOUD_BILLING_SYNC_INTERVAL_MINUTES: ${OPSHUB_CLOUD_BILLING_SYNC_INTERVAL_MINUTES:-360}
+      OPSHUB_CLOUD_BILLING_INITIAL_DELAY_SECONDS: ${OPSHUB_CLOUD_BILLING_INITIAL_DELAY_SECONDS:-30}
+      OPSHUB_HOST_INSPECTION_WORKER_ENABLED: ${OPSHUB_HOST_INSPECTION_WORKER_ENABLED:-true}
+      OPSHUB_HOST_INSPECTION_WORKER_INTERVAL_SECONDS: ${OPSHUB_HOST_INSPECTION_WORKER_INTERVAL_SECONDS:-5}
+      OPSHUB_HOST_INSPECTION_MAX_BATCH_HOSTS: ${OPSHUB_HOST_INSPECTION_MAX_BATCH_HOSTS:-200}
+      OPSHUB_HOST_INSPECTION_DEFAULT_BATCH_CONCURRENCY: ${OPSHUB_HOST_INSPECTION_DEFAULT_BATCH_CONCURRENCY:-5}
+      OPSHUB_HOST_INSPECTION_MAX_BATCH_CONCURRENCY: ${OPSHUB_HOST_INSPECTION_MAX_BATCH_CONCURRENCY:-20}
+      OPSHUB_HOST_INSPECTION_PROMETHEUS_QUERY_CONCURRENCY: ${OPSHUB_HOST_INSPECTION_PROMETHEUS_QUERY_CONCURRENCY:-2}
+      OPSHUB_HOST_INSPECTION_REPORT_TIMEOUT_SECONDS: ${OPSHUB_HOST_INSPECTION_REPORT_TIMEOUT_SECONDS:-120}
+      OPSHUB_HOST_INSPECTION_AGENT_STALE_MULTIPLIER: ${OPSHUB_HOST_INSPECTION_AGENT_STALE_MULTIPLIER:-3}
+      OPSHUB_HOST_INSPECTION_HOST_COLLECT_STALE_HOURS: ${OPSHUB_HOST_INSPECTION_HOST_COLLECT_STALE_HOURS:-24}
       OPSHUB_TERMINAL_RECORDING_PATH: /app/data/terminal-recordings
       OPSHUB_MONITORING_PROMETHEUS_ENABLED: ${OPSHUB_MONITORING_PROMETHEUS_ENABLED:-false}
       OPSHUB_MONITORING_PROMETHEUS_BASE_URL: ${OPSHUB_MONITORING_PROMETHEUS_BASE_URL:-http://prometheus:9090}
+      OPSHUB_MONITORING_PROMETHEUS_SITE_GATEWAY_RECEIVER_URL: ${OPSHUB_MONITORING_PROMETHEUS_SITE_GATEWAY_RECEIVER_URL:-http://site-gateway-metrics:9090}
+      OPSHUB_MONITORING_PROMETHEUS_SITE_AGENT_REPORT_LISTEN_ADDR: ${OPSHUB_MONITORING_PROMETHEUS_SITE_AGENT_REPORT_LISTEN_ADDR-:9192}
       OPSHUB_MONITORING_PROMETHEUS_FILE_SD_DIR: /app/data/prometheus/file_sd
       OPSHUB_MONITORING_PROMETHEUS_QUERY_TIMEOUT_SECONDS: ${OPSHUB_MONITORING_PROMETHEUS_QUERY_TIMEOUT_SECONDS:-10}
       OPSHUB_VIRTUALIZATION_SYNC_ENABLED: ${OPSHUB_VIRTUALIZATION_SYNC_ENABLED:-true}
@@ -103,11 +137,21 @@ services:
       OPSHUB_VIRTUALIZATION_SYNC_CONCURRENCY: ${OPSHUB_VIRTUALIZATION_SYNC_CONCURRENCY:-4}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
+      - ${OPSHUB_CAPABILITY_READONLY_DIR:-/etc/opshub/capability-readonly}:/run/secrets/opshub/capability-readonly:ro
       - ./logs:/app/logs
       - ./data/database-backups:/app/data/database-backups
       - ./data/terminal-recordings:/app/data/terminal-recordings
-      - ./data/guacamole:/var/lib/guacamole
+      - ./data/desktop-recordings:/app/data/desktop-recordings
+      - ./data/desktop-gateway/backend:/run/secrets/opshub/desktop-gateway:ro
+      # Legacy recordings remain available without running Guacamole.
+      - ./data/guacamole:/var/lib/guacamole:ro
       - ./data/prometheus/file_sd:/app/data/prometheus/file_sd
+      - type: bind
+        source: ${OPSHUB_CREDENTIAL_KEYRING_HOST_FILE:-/var/lib/opshub/secrets/credential-keyring.json}
+        target: /run/secrets/opshub/credential-keyring.json
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9876/health >/dev/null || exit 1"]
       interval: 15s
@@ -130,6 +174,7 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./logs/nginx:/var/log/nginx
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
       interval: 15s
@@ -139,35 +184,33 @@ services:
     networks:
       - opshub-network
 
-  guacd:
-    profiles: ["desktop"]
-    image: ${GUACD_IMAGE:-guacamole/guacd:1.6.0}
-    container_name: opshub-guacd
+  desktop-gateway:
+    profiles: [desktop]
+    container_name: opshub-desktop-gateway
+    image: ${DESKTOP_GATEWAY_IMAGE:-devolutions/devolutions-gateway:2026.3.2}
     restart: unless-stopped
-    volumes:
-      - ./data/guacamole:/var/lib/guacamole
-    networks:
-      - opshub-network
-
-  guacamole:
-    profiles: ["desktop"]
-    image: ${GUACAMOLE_IMAGE:-guacamole/guacamole:1.6.0}
-    container_name: opshub-guacamole
-    restart: unless-stopped
-    depends_on:
-      - guacd
-    ports:
-      - "${GUACAMOLE_PORT:-18080}:8080"
+    entrypoint: ["/opt/devolutions/gateway/devolutions-gateway"]
     environment:
-      GUACD_HOSTNAME: guacd
-      JSON_ENABLED: "true"
-      JSON_SECRET_KEY: ${GUACAMOLE_JSON_SECRET_KEY:-7f2d4a9c1b6e8d0f5a3c7e1b9d4f6a2c}
-      RECORDING_SEARCH_PATH: /var/lib/guacamole/recordings
+      DGATEWAY_CONFIG_PATH: /var/lib/devolutions-gateway
       TZ: ${TZ:-Asia/Shanghai}
+    # The browser reaches this service only through the authenticated backend.
+    # Deliberately no host ports and no standalone Gateway web application.
     volumes:
-      - ./data/guacamole:/var/lib/guacamole
-    networks:
-      - opshub-network
+      - ./data/desktop-gateway/gateway:/etc/devolutions-gateway:ro
+      - ./data/desktop-gateway/state:/var/lib/devolutions-gateway
+      - type: bind
+        source: ./data/desktop-gateway/gateway/gateway.json
+        target: /var/lib/devolutions-gateway/gateway.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7171/jet/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [opshub-network]
 
   prometheus:
     profiles: ["monitoring"]
@@ -182,7 +225,7 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
     volumes:
       - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./data/prometheus/file_sd:/etc/prometheus/file_sd
@@ -190,7 +233,23 @@ services:
     networks:
       - opshub-network
 
+  site-gateway-metrics:
+    profiles: ["monitoring"]
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.54.1}
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
+      - --web.enable-remote-write-receiver
+    volumes:
+      - ./deploy/prometheus/site-gateway-receiver.yml:/etc/prometheus/prometheus.yml:ro
+      - site-gateway-metrics-data:/prometheus
+    networks:
+      - opshub-network
+
 volumes:
+  site-gateway-metrics-data:
   mysql-data:
     driver: local
   redis-data:

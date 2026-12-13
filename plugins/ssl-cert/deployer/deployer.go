@@ -38,8 +38,20 @@ func (f *Factory) Create(deployType string, deps *Dependencies) (Deployer, error
 
 // Dependencies 部署器依赖
 type Dependencies struct {
+	AuthorizeTarget func(context.Context, *model.DeployConfig, bool) error
 	HostGetter    HostGetter
 	ClusterGetter ClusterGetter
+}
+
+type deploymentActorKey struct{}
+
+func WithDeploymentActor(ctx context.Context, userID uint) context.Context {
+	return context.WithValue(ctx, deploymentActorKey{}, userID)
+}
+
+func DeploymentActor(ctx context.Context) uint {
+	userID, _ := ctx.Value(deploymentActorKey{}).(uint)
+	return userID
 }
 
 // HostGetter 主机信息获取接口

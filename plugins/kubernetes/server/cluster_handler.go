@@ -20,11 +20,10 @@
 package server
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -218,6 +217,28 @@ func (h *ClusterHandler) GetCluster(c *gin.Context) {
 		return
 	}
 
+	actor, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+	ids, admin, err := h.clusterService.AllowedResourceClusterIDs(c.Request.Context(), actor)
+	if err != nil {
+		if !writeGovernanceAccessError(c, err) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 503, "message": "无法确认集群访问权限"})
+		}
+		return
+	}
+	allowed := admin
+	for _, candidate := range ids {
+		if candidate == uint(id) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "没有目标集群的访问权限"})
+		return
+	}
 	cluster, err := h.clusterService.GetCluster(c.Request.Context(), uint(id))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -243,6 +264,17 @@ func (h *ClusterHandler) GetCluster(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters [get]
 func (h *ClusterHandler) ListClusters(c *gin.Context) {
+	actor, ok := GetCurrentUserID(c)
+	if !ok {
+		return
+	}
+	ids, admin, err := h.clusterService.AllowedResourceClusterIDs(c.Request.Context(), actor)
+	if err != nil {
+		if !writeGovernanceAccessError(c, err) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 503, "message": "无法确认集群访问权限"})
+		}
+		return
+	}
 	clusters, err := h.clusterService.ListClusters(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -252,6 +284,19 @@ func (h *ClusterHandler) ListClusters(c *gin.Context) {
 		return
 	}
 
+	if !admin {
+		allowed := make(map[uint]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
+		}
+		visible := make([]service.ClusterDetailResponse, 0)
+		for _, cluster := range clusters {
+			if allowed[cluster.ID] {
+				visible = append(visible, cluster)
+			}
+		}
+		clusters = visible
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
 		"message": "success",
@@ -269,6 +314,9 @@ func (h *ClusterHandler) ListClusters(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/{id}/test [post]
 func (h *ClusterHandler) TestClusterConnection(c *gin.Context) {
+	if !h.requireClusterCredentialAdmin(c) {
+		return
+	}
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 32)
 	if err != nil {
@@ -312,8 +360,7 @@ func (h *ClusterHandler) TestClusterConnection(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/{id}/config [get]
 func (h *ClusterHandler) GetClusterConfig(c *gin.Context) {
-	// 检查是否为管理员
-	if !RequireAdmin(c, h.db) {
+	if !h.requireClusterCredentialAdmin(c) {
 		return
 	}
 
@@ -343,6 +390,22 @@ func (h *ClusterHandler) GetClusterConfig(c *gin.Context) {
 	})
 }
 
+// These endpoints use the cluster's registered credential, so delegated
+// Kubernetes roles must not authorize them. Recheck current account and role
+// state rather than trusting a stale role name from a session.
+func (h *ClusterHandler) requireClusterCredentialAdmin(c *gin.Context) bool {
+	userID, ok := GetCurrentUserID(c)
+	if !ok {
+		return false
+	}
+	admin, err := service.CurrentPlatformAdministrator(c.Request.Context(), h.db, userID)
+	if err != nil || !admin {
+		c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "message": "权限不足：集群连接凭据仅限当前有效的平台管理员管理"})
+		return false
+	}
+	return true
+}
+
 // GenerateKubeConfig 生成用户的 KubeConfig 凭据
 // @Summary 生成 KubeConfig
 // @Description 为当前用户生成集群的 KubeConfig 凭据
@@ -352,6 +415,10 @@ func (h *ClusterHandler) GetClusterConfig(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/kubeconfig [post]
 func (h *ClusterHandler) GenerateKubeConfig(c *gin.Context) {
+	actor, username, ok := h.currentCredentialPrincipal(c)
+	if !ok {
+		return
+	}
 	var req service.GenerateKubeConfigRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -361,32 +428,18 @@ func (h *ClusterHandler) GenerateKubeConfig(c *gin.Context) {
 		return
 	}
 
-	// 从上下文获取用户名和用户ID（从 JWT token 中提取）
-	username, exists := c.Get("username")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
 	// 生成 KubeConfig
 	kubeConfig, uniqueUsername, err := h.clusterService.GenerateUserKubeConfig(
 		c.Request.Context(),
 		req.ClusterID,
-		username.(string),
-		userID.(uint),
+		username,
+		actor,
 	)
+	if errors.Is(err, service.ErrClusterAccessDenied) {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "没有该集群的凭据签发权限"})
+		return
+	}
+
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
@@ -423,25 +476,7 @@ func (h *ClusterHandler) RevokeKubeConfig(c *gin.Context) {
 		return
 	}
 
-	// 验证权限：从上下文获取用户名（从 JWT token 中提取）
-	username, exists := c.Get("username")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	// 确保请求的用户名与当前登录用户匹配
-	// req.Username 应该是完整的 ServiceAccount 名称（如 opshub-dujie-45h2d）
-	// 我们需要验证这个 ServiceAccount 是否属于当前用户
-	expectedPrefix := "opshub-" + username.(string)
-	if !strings.HasPrefix(req.Username, expectedPrefix) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"code":    403,
-			"message": "无权吊销其他用户的凭据",
-		})
+	if _, _, ok := h.requireOwnClusterCredential(c, req.ClusterID, req.Username); !ok {
 		return
 	}
 
@@ -474,6 +509,9 @@ func (h *ClusterHandler) RevokeKubeConfig(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/kubeconfig/revoke [delete]
 func (h *ClusterHandler) RevokeCredentialFully(c *gin.Context) {
+	if !h.requireClusterCredentialAdmin(c) {
+		return
+	}
 	var req struct {
 		ClusterID      uint   `json:"clusterId" binding:"required"`
 		ServiceAccount string `json:"serviceAccount" binding:"required"`
@@ -517,6 +555,9 @@ func (h *ClusterHandler) RevokeCredentialFully(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /plugins/kubernetes/clusters/kubeconfig/sa [post]
 func (h *ClusterHandler) GetServiceAccountKubeConfig(c *gin.Context) {
+	if !h.requireClusterCredentialAdmin(c) {
+		return
+	}
 	var req struct {
 		ClusterID      uint   `json:"clusterId" binding:"required"`
 		ServiceAccount string `json:"serviceAccount" binding:"required"`
@@ -552,6 +593,7 @@ func (h *ClusterHandler) GetServiceAccountKubeConfig(c *gin.Context) {
 
 	// 为ServiceAccount生成kubeconfig
 	kubeConfig, err := h.clusterService.GenerateKubeConfigForSA(
+		c.Request.Context(),
 		clientset,
 		&models.Cluster{
 			ID:          req.ClusterID,
@@ -605,22 +647,8 @@ func (h *ClusterHandler) GetExistingKubeConfig(c *gin.Context) {
 		return
 	}
 
-	// 从上下文获取用户名和用户ID（从 JWT token 中提取）
-	username, exists := c.Get("username")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
-		return
-	}
-
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "未授权",
-		})
+	actor, username, ok := h.requireOwnClusterCredential(c, uint(clusterID), "")
+	if !ok {
 		return
 	}
 
@@ -628,9 +656,14 @@ func (h *ClusterHandler) GetExistingKubeConfig(c *gin.Context) {
 	kubeConfig, saName, err := h.clusterService.GetUserExistingKubeConfig(
 		c.Request.Context(),
 		uint(clusterID),
-		username.(string),
-		userID.(uint),
+		username,
+		actor,
 	)
+
+	if errors.Is(err, service.ErrClusterAccessDenied) {
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "没有该集群的凭据签发权限"})
+		return
+	}
 
 	if err != nil {
 		// 如果是"用户尚未申请凭据"错误，返回404
@@ -669,9 +702,12 @@ func (h *ClusterHandler) GetExistingKubeConfig(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/{id}/sync [post]
 func (h *ClusterHandler) SyncClusterStatus(c *gin.Context) {
+	if !h.requireClusterCredentialAdmin(c) {
+		return
+	}
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
+	if err != nil || id == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "无效的集群ID",
@@ -679,15 +715,14 @@ func (h *ClusterHandler) SyncClusterStatus(c *gin.Context) {
 		return
 	}
 
-	// 异步同步状态
-	go func() {
-		ctx := context.Background()
-		_ = h.clusterService.SyncClusterStatus(ctx, uint(id))
-	}()
+	if err := h.clusterService.SyncClusterStatus(c.Request.Context(), uint(id)); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"code": http.StatusBadGateway, "message": "同步失败: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
-		"message": "同步任务已启动",
+		"message": "同步成功",
 	})
 }
 
@@ -700,14 +735,16 @@ func (h *ClusterHandler) SyncClusterStatus(c *gin.Context) {
 // @Success 200 {object} map[string]interface{} "成功"
 // @Router /plugins/kubernetes/clusters/sync-all [post]
 func (h *ClusterHandler) SyncAllClustersStatus(c *gin.Context) {
-	// 异步同步所有集群状态
-	go func() {
-		ctx := context.Background()
-		_ = h.clusterService.SyncAllClustersStatus(ctx)
-	}()
+	if !h.requireClusterCredentialAdmin(c) {
+		return
+	}
+	if err := h.clusterService.SyncAllClustersStatus(c.Request.Context()); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"code": http.StatusBadGateway, "message": "同步失败: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
-		"message": "批量同步任务已启动",
+		"message": "同步成功",
 	})
 }

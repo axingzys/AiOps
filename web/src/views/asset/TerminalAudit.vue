@@ -1,50 +1,42 @@
 <template>
   <div class="terminal-audit-container">
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Monitor /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">会话审计</h2>
-          <p class="page-subtitle">查看和管理 SSH 终端与 Windows 桌面会话录制</p>
-        </div>
-      </div>
-    </div>
+    <AssetPageHeader title="会话审计" description="查看和管理 SSH 终端与 Windows 桌面会话录制">
+      <template #icon><el-icon><Monitor /></el-icon></template>
+    </AssetPageHeader>
 
-    <div class="audit-tabs-card">
-      <el-tabs v-model="activeTab" class="audit-tabs">
+    <div class="asset-tab-panel">
+      <el-tabs v-model="activeTab" class="asset-tabs">
         <el-tab-pane label="SSH终端" name="terminal">
-          <div class="search-bar">
-            <div class="search-inputs">
+          <div class="asset-filter-bar">
+            <div class="asset-filter-fields">
               <el-input
                 v-model="searchKeyword"
                 placeholder="搜索主机名、IP或用户名..."
                 clearable
-                class="search-input"
+                class="asset-filter-search"
                 @keyup.enter="loadSessions"
                 @clear="loadSessions"
               >
                 <template #prefix>
-                  <el-icon class="search-icon"><Search /></el-icon>
+                  <el-icon class="asset-filter-icon"><Search /></el-icon>
                 </template>
               </el-input>
             </div>
 
-            <div class="search-actions">
-              <el-button class="reset-btn" @click="handleRefresh">
+            <div class="asset-filter-actions">
+              <el-button @click="handleRefresh">
                 <el-icon style="margin-right: 4px;"><RefreshLeft /></el-icon>
                 重置
               </el-button>
             </div>
           </div>
 
-          <div class="table-wrapper">
+          <div class="asset-table-panel">
             <el-table
               :data="filteredSessions"
               v-loading="loading"
-              class="modern-table"
-              :header-cell-style="{ background: '#fafbfc', color: '#606266', fontWeight: '600' }"
+              class="asset-list-table"
+              :scrollbar-tabindex="0"
             >
               <el-table-column prop="id" label="ID" width="80" align="center" />
 
@@ -95,9 +87,15 @@
                 </template>
               </el-table-column>
 
-              <el-table-column prop="statusText" label="状态" min-width="100" align="center">
+              <el-table-column prop="statusText" label="状态" min-width="110" align="center">
                 <template #default="{ row }">
-                  <el-tag :type="getStatusType(row.status)">{{ row.statusText }}</el-tag>
+                  <el-tooltip
+                    :disabled="!row.closeReasonText"
+                    :content="row.closeReasonText"
+                    placement="top"
+                  >
+                    <el-tag :type="getStatusType(row.status)">{{ row.statusText }}</el-tag>
+                  </el-tooltip>
                 </template>
               </el-table-column>
 
@@ -140,22 +138,12 @@
                         <el-icon><Warning /></el-icon>
                       </el-button>
                     </el-tooltip>
-                    <el-tooltip content="删除" placement="top">
-                      <el-button
-                        link
-                        class="action-btn action-delete"
-                        @click="handleDeleteClick(row)"
-                        :loading="deletingSession === row.id"
-                      >
-                        <el-icon><Delete /></el-icon>
-                      </el-button>
-                    </el-tooltip>
                   </div>
                 </template>
               </el-table-column>
             </el-table>
 
-            <div class="pagination-container">
+            <div class="asset-table-footer">
               <el-pagination
                 v-model:current-page="page"
                 v-model:page-size="pageSize"
@@ -178,18 +166,27 @@
     <el-dialog
       v-model="playerVisible"
       :title="`终端回放 - ${currentSession?.hostName}`"
-      width="80%"
+      width="min(1280px, 92vw)"
       top="5vh"
       class="terminal-player-dialog responsive-dialog"
       :close-on-click-modal="false"
       @close="handlePlayerClose"
     >
-      <AsciinemaPlayer
-        v-if="recordingUrl && playerVisible"
-        :src="recordingUrl"
-        :autoplay="true"
-        @error="handlePlayerError"
-      />
+      <div class="terminal-player-container">
+        <AsciinemaPlayer
+          v-if="recordingUrl && playerVisible"
+          :src="recordingUrl"
+          :autoplay="true"
+          :preload="true"
+          :start-time="playerStartTime"
+          fit="none"
+          fit-strategy="shrink"
+          terminal-font-size="14px"
+          height="100%"
+          min-height="360px"
+          @error="handlePlayerError"
+        />
+      </div>
     </el-dialog>
 
     <el-dialog
@@ -215,17 +212,25 @@
         </el-table-column>
         <el-table-column prop="commandText" label="命令" min-width="280" show-overflow-tooltip />
         <el-table-column prop="ruleName" label="命中规则" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="ruleDescription" label="说明" min-width="220" show-overflow-tooltip />
+        <el-table-column prop="ruleDescription" label="说明" min-width="200" show-overflow-tooltip />
+        <el-table-column v-if="riskSession?.recordingAvailable" label="回放" width="95" align="center" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="handleJumpPlayFromRisk(row)">
+              跳转回放
+            </el-button>
+          </template>
+        </el-table-column>
       </el-table>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import AssetPageHeader from './components/AssetPageHeader.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import {
-  Delete,
   Download,
   Monitor,
   RefreshLeft,
@@ -235,7 +240,6 @@ import {
   Warning,
 } from '@element-plus/icons-vue'
 import {
-  deleteTerminalSession,
   downloadTerminalSession,
   getTerminalSessionEvents,
   getTerminalSessions,
@@ -270,6 +274,7 @@ interface TerminalSession {
   endedAt: string
   endedAtText: string
   closeReason?: string
+  closeReasonText?: string
 }
 
 interface TerminalCommandEvent {
@@ -298,7 +303,9 @@ const total = ref(0)
 
 const playerVisible = ref(false)
 const recordingUrl = ref('')
+const playerStartTime = ref(0)
 const currentSession = ref<TerminalSession | null>(null)
+const route = useRoute()
 const playingSession = ref(0)
 const downloadingSession = ref(0)
 
@@ -309,7 +316,6 @@ const riskSession = ref<TerminalSession | null>(null)
 const riskEvents = ref<TerminalCommandEvent[]>([])
 const riskSummary = ref({ highRiskCount: 0, mediumRiskCount: 0 })
 
-const deletingSession = ref(0)
 
 const filteredSessions = computed(() => {
   if (!searchKeyword.value) {
@@ -394,13 +400,14 @@ const loadSessions = async () => {
   }
 }
 
-const handlePlay = async (session: TerminalSession) => {
+const handlePlay = async (session: TerminalSession, startOffsetSec = 0) => {
   if (!session.recordingAvailable) {
     ElMessage.warning(session.recordingIssue || '录屏文件不可用')
     return
   }
 
   playingSession.value = session.id
+  playerStartTime.value = Math.max(0, Math.floor(Number(startOffsetSec) || 0))
   try {
     cleanupRecordingUrl()
     const response = await playTerminalSession(session.id)
@@ -467,29 +474,6 @@ const handleOpenRiskRecords = async (session: TerminalSession) => {
   }
 }
 
-const handleDeleteClick = (row: TerminalSession) => {
-  ElMessageBox.confirm('确定删除此会话录制吗？相关高危命令记录也会一并删除。', '提示', {
-    confirmButtonText: '确定',
-    cancelButtonText: '取消',
-    type: 'warning'
-  }).then(async () => {
-    await handleDelete(row.id)
-  }).catch(() => {})
-}
-
-const handleDelete = async (id: number) => {
-  deletingSession.value = id
-  try {
-    await deleteTerminalSession(id)
-    ElMessage.success('删除成功')
-    await loadSessions()
-  } catch (error: any) {
-    ElMessage.error('删除失败: ' + extractErrorMessage(error, '未知错误'))
-  } finally {
-    deletingSession.value = 0
-  }
-}
-
 const buildDownloadName = (session: TerminalSession) => {
   const host = sanitizeFileName(session.hostName || session.hostIp || `terminal-session-${session.id}`)
   return `${host}-${session.id}.cast`
@@ -515,6 +499,20 @@ const handlePageChange = () => {
 const handlePlayerClose = () => {
   cleanupRecordingUrl()
   currentSession.value = null
+  playerStartTime.value = 0
+}
+
+const handleJumpPlayFromRisk = async (row: TerminalCommandEvent) => {
+  const session = riskSession.value
+  if (!session || !session.recordingAvailable) return
+  let offsetSec = 0
+  const startMs = Date.parse(session.startedAt || session.createdAt || '')
+  const execMs = Date.parse(row.executedAt || '')
+  if (Number.isFinite(startMs) && Number.isFinite(execMs) && execMs > startMs) {
+    offsetSec = Math.max(0, Math.floor((execMs - startMs) / 1000) - 3)
+  }
+  riskDialogVisible.value = false
+  await handlePlay(session, offsetSec)
 }
 
 const handlePlayerError = (message: string) => {
@@ -525,6 +523,7 @@ const getStatusType = (status: string): 'success' | 'info' | 'warning' | 'danger
   const typeMap: Record<string, 'success' | 'info' | 'warning' | 'danger'> = {
     completed: 'success',
     recording: 'warning',
+    interrupted: 'info',
     failed: 'danger',
     timeout: 'warning'
   }
@@ -541,8 +540,26 @@ const getRiskTagType = (riskLevel: string): 'danger' | 'warning' | 'info' => {
   return 'info'
 }
 
-onMounted(() => {
-  loadSessions()
+onMounted(async () => {
+  await loadSessions()
+  const targetSessionId = Number(route.query.sessionId || 0)
+  const targetOffset = Math.max(0, Number(route.query.offset || 0))
+  if (targetSessionId > 0) {
+    let matched = sessions.value.find(item => Number(item.id) === targetSessionId)
+    if (!matched) {
+      try {
+        const resp = await getTerminalSessions({ page: 1, pageSize: 100 })
+        matched = (resp.list || []).find((item: TerminalSession) => Number(item.id) === targetSessionId)
+      } catch {
+        /* ignore fallback lookup failure */
+      }
+    }
+    if (matched && matched.recordingAvailable) {
+      await handlePlay(matched, targetOffset)
+    } else if (matched) {
+      ElMessage.warning(matched.recordingIssue || '该会话录屏文件不可用')
+    }
+  }
 })
 
 onBeforeUnmount(() => {
@@ -555,162 +572,6 @@ onBeforeUnmount(() => {
   background-color: transparent;
 }
 
-/* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
-
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
-
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
-
-.audit-tabs-card {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  padding: 0 16px 16px;
-}
-
-.audit-tabs-card :deep(.el-tabs__header) {
-  margin-bottom: 12px;
-}
-
-.audit-tabs-card :deep(.el-tabs__nav-wrap::after) {
-  background-color: #ebeef5;
-}
-
-.audit-tabs-card :deep(.el-tabs__item.is-active) {
-  color: #303133;
-  font-weight: 600;
-}
-
-.audit-tabs-card :deep(.el-tabs__active-bar) {
-  background-color: #d4af37;
-}
-
-.search-bar {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-}
-
-.search-inputs {
-  display: flex;
-  gap: 12px;
-  flex: 1;
-}
-
-.search-input {
-  width: 280px;
-}
-
-.search-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.reset-btn {
-  background: #f5f7fa;
-  border-color: #dcdfe6;
-  color: #606266;
-}
-
-.reset-btn:hover {
-  background: #e6e8eb;
-  border-color: #c0c4cc;
-}
-
-.search-bar :deep(.el-input__wrapper) {
-  border-radius: 8px;
-  border: 1px solid #dcdfe6;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
-  transition: all 0.3s ease;
-  background-color: #fff;
-}
-
-.search-bar :deep(.el-input__wrapper:hover) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.15);
-}
-
-.search-bar :deep(.el-input__wrapper.is-focus) {
-  border-color: #d4af37;
-  box-shadow: 0 2px 12px rgba(212, 175, 55, 0.25);
-}
-
-.search-icon {
-  color: #d4af37;
-}
-
-/* 表格容器 */
-.table-wrapper {
-  background: #fff;
-  border-radius: 12px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.modern-table {
-  width: 100%;
-}
-
-.modern-table :deep(.el-table__body-wrapper) {
-  border-radius: 0 0 12px 12px;
-}
-
-.modern-table :deep(.el-table__row) {
-  transition: background-color 0.2s ease;
-}
-
-.modern-table :deep(.el-table__row:hover) {
-  background-color: #f8fafc !important;
-}
-
-/* 主机信息 */
 .host-info {
   .host-name {
     display: flex;
@@ -814,34 +675,35 @@ onBeforeUnmount(() => {
   color: #f56c6c;
 }
 
-/* 分页 */
-.pagination-container {
-  padding: 12px 20px;
-  background: #fff;
-  border-top: 1px solid #f0f0f0;
-  border-radius: 0 0 12px 12px;
-  display: flex;
-  justify-content: flex-end;
-}
-
 /* 播放对话框样式 */
 :deep(.terminal-player-dialog) {
   border-radius: 12px;
+  max-width: 92vw;
 }
 
 :deep(.terminal-player-dialog .el-dialog__header) {
-  padding: 20px 24px 16px;
+  padding: 18px 22px 14px;
   border-bottom: 1px solid #f0f0f0;
 }
 
 :deep(.terminal-player-dialog .el-dialog__body) {
-  padding: 20px;
+  padding: 0;
   background: #000;
 }
 
 :deep(.terminal-player-dialog .el-dialog__footer) {
   padding: 16px 24px;
   border-top: 1px solid #f0f0f0;
+}
+
+.terminal-player-container {
+  width: 100%;
+  height: min(72vh, 720px);
+  min-height: 360px;
+  padding: 12px;
+  overflow: hidden;
+  background: #000;
+  box-sizing: border-box;
 }
 
 /* 标签样式 */
@@ -858,10 +720,16 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 768px) {
-  :deep(.responsive-dialog .el-dialog) {
-    width: 95% !important;
+  :deep(.responsive-dialog) {
+    width: 95vw !important;
     max-width: none;
     min-width: auto;
+  }
+
+  .terminal-player-container {
+    height: 68vh;
+    min-height: 300px;
+    padding: 8px;
   }
 
   .search-input {

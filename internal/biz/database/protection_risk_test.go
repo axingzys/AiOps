@@ -67,3 +67,34 @@ func TestExpandProtectionRisksFiltersIssueType(t *testing.T) {
 		t.Fatalf("issue = %s", risks[0].IssueType)
 	}
 }
+
+func TestExpandProtectionRisksSuppressesReplicaDelayIssue(t *testing.T) {
+	profile := &DatabaseProtectionProfileVO{
+		ProfileID:    "instance-15",
+		InstanceID:   15,
+		InstanceName: "192.168.1.15-pg",
+		Engine:       DBTypePostgreSQL,
+		RiskLevel:    DatabaseQueryRiskCritical,
+		RiskMessages: []string{
+			"当前实例没有启用备份策略或成功备份记录",
+			"延迟副本保护窗口不可用或降级",
+		},
+		RecommendedActions: []DatabaseProtectionActionVO{
+			protectionAction(DatabaseQueryRiskCritical, "enable_protection", "启用数据库保护策略", true),
+		},
+	}
+
+	risks := expandProtectionRisks(profile, "")
+	if len(risks) != 1 {
+		t.Fatalf("risks len = %d, want 1", len(risks))
+	}
+	if risks[0].IssueType != DatabaseProtectionIssueMissingFullBackup {
+		t.Fatalf("first issue = %s, want %s", risks[0].IssueType, DatabaseProtectionIssueMissingFullBackup)
+	}
+	if legacy := expandProtectionRisks(profile, DatabaseProtectionIssueReplicaDelayUnavailable); len(legacy) != 0 {
+		t.Fatalf("legacy replica delay filter emitted %d risks, want 0", len(legacy))
+	}
+	if got := ProtectionIssueTypeText(DatabaseProtectionIssueReplicaDelayUnavailable); got != "延迟副本不可用" {
+		t.Fatalf("legacy issue text = %q, want 延迟副本不可用", got)
+	}
+}

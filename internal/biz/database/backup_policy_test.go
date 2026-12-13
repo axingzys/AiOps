@@ -9,6 +9,23 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestDuePolicyRunAtAfterFailedAttemptWaitsForNextCron(t *testing.T) {
+	lastSuccess := time.Date(2026, 7, 28, 3, 0, 0, 0, time.Local)
+	lastAttempt := time.Date(2026, 7, 29, 3, 0, 8, 0, time.Local)
+	now := time.Date(2026, 7, 29, 3, 1, 0, 0, time.Local)
+
+	due, nextRun, err := duePolicyRunAtAfterAttempt("0 3 * * *", &lastSuccess, &lastAttempt, time.Time{}, now)
+	if err != nil {
+		t.Fatalf("duePolicyRunAtAfterAttempt() error = %v", err)
+	}
+	if due {
+		t.Fatalf("failed run already attempted at %s must not be retried before the next cron", lastAttempt)
+	}
+	if got := nextRun.Format("2006-01-02 15:04:05"); got != "2026-07-30 03:00:00" {
+		t.Fatalf("next run = %s, want 2026-07-30 03:00:00", got)
+	}
+}
+
 func TestValidatePolicyIncrementalParent(t *testing.T) {
 	policy := &DatabaseBackupPolicyConfig{
 		Model:            gorm.Model{ID: 7},
@@ -85,6 +102,32 @@ func TestBuildMySQLPhysicalBackupPolicyScriptIncrementalUsesCnfAndParent(t *test
 	}
 	if strings.Contains(script, "--password=") || strings.Contains(script, "-psecret-pass") {
 		t.Fatalf("script should not pass database password via process arguments")
+	}
+}
+
+func TestBuildMySQLPhysicalBackupPolicyScriptCleansStagingAfterPackaging(t *testing.T) {
+	policy := &DatabaseBackupPolicyConfig{
+		Model:        gorm.Model{ID: 7},
+		Engine:       DBTypeMySQL,
+		BackupEngine: "xtrabackup_8_0",
+	}
+	record := &DatabaseBackupRecord{
+		Model:       gorm.Model{ID: 99},
+		BackupLevel: DatabaseBackupLevelFull,
+		FileName:    "full.physical.tar.gz",
+	}
+	script := buildMySQLPhysicalBackupPolicyScript(
+		policy,
+		record,
+		"",
+		&DatabaseInstance{Host: "10.0.0.8", Port: 3306},
+		&DatabaseRunnerHost{Model: gorm.Model{ID: 3}, WorkDir: "/var/lib/opshub-runner"},
+		&ConnectionCredential{Username: "backup_user", Password: "secret-pass"},
+	)
+
+	const expected = "step \"package_backup\" \"success\"\nrm -rf \"$TARGET_DIR\" \"$PARENT_DIR\""
+	if !strings.Contains(script, expected) {
+		t.Fatalf("physical backup script must clean staging directories after packaging\n%s", script)
 	}
 }
 
@@ -232,6 +275,29 @@ func TestBuildSyntheticFullPreviewSelectsOldestIncrementals(t *testing.T) {
 	}
 	if got := preview.SelectedIncrementalRecordIDs; len(got) != 2 || got[0] != 2 || got[1] != 3 {
 		t.Fatalf("unexpected selected incrementals: %v", got)
+	}
+}
+
+func TestBuildSyntheticFullPreviewAutoRuleSelectsCompleteChain(t *testing.T) {
+	policy := &DatabaseBackupPolicyConfig{
+		Model:             gorm.Model{ID: 7},
+		SyntheticEnabled:  true,
+		BinlogStreamID:    2,
+		SyntheticRuleJSON: `{"autoRun":true,"triggerAfterIncrementals":2,"mergeOldestIncrementals":2,"requireRestoreProof":false}`,
+	}
+	base := testPolicyBackupRecord(1, DatabaseBackupLevelFull, 0, 1, "", "1000")
+	inc1 := testPolicyBackupRecord(2, DatabaseBackupLevelIncremental, 1, 1, "1000", "2000")
+	inc2 := testPolicyBackupRecord(3, DatabaseBackupLevelIncremental, 2, 1, "2000", "3000")
+	inc3 := testPolicyBackupRecord(4, DatabaseBackupLevelIncremental, 3, 1, "3000", "4000")
+	preview := (&UseCase{}).buildSyntheticFullPreview(policy, &backupPolicyChainValidation{
+		Policy: policy, Status: DatabaseBackupChainStatusComplete, BaseRecord: base, LatestRecord: inc3,
+		Records: []*DatabaseBackupRecord{base, inc1, inc2, inc3},
+	})
+	if got := preview.SelectedIncrementalRecordIDs; len(got) != 3 || got[0] != 2 || got[1] != 3 || got[2] != 4 {
+		t.Fatalf("automatic synthetic preview must include the complete chain, got %v", got)
+	}
+	if preview.NewSyntheticFullAfterRecordID != 4 {
+		t.Fatalf("synthetic full must replace the latest chain record, got #%d", preview.NewSyntheticFullAfterRecordID)
 	}
 }
 
@@ -491,6 +557,28 @@ func TestBuildMySQLSyntheticFullScriptVerifiesArtifactsAndPrepares(t *testing.T)
 	}
 	if strings.Contains(script, "--password=") {
 		t.Fatalf("synthetic script should not include database password arguments")
+	}
+}
+
+func TestBuildMySQLSyntheticFullScriptCleansStagingAfterPackaging(t *testing.T) {
+	policy := &DatabaseBackupPolicyConfig{
+		Model:        gorm.Model{ID: 7},
+		Engine:       DBTypeMySQL,
+		BackupEngine: "xtrabackup_8_0",
+	}
+	record := &DatabaseBackupRecord{
+		Model:    gorm.Model{ID: 99},
+		FileName: "synthetic.physical.tar.gz",
+	}
+	host := &DatabaseRunnerHost{Model: gorm.Model{ID: 3}, WorkDir: "/var/lib/opshub-runner"}
+	script := buildMySQLSyntheticFullScript(policy, record, host, []syntheticFullArtifactInput{
+		{RecordID: 1, BackupLevel: DatabaseBackupLevelFull, Path: "/backup/base.tar.gz", ChecksumSHA256: "base-sha"},
+		{RecordID: 2, BackupLevel: DatabaseBackupLevelIncremental, Path: "/backup/inc1.tar.gz", ChecksumSHA256: "inc-sha"},
+	})
+
+	const expected = "step \"package_backup\" \"success\"\nrm -rf \"$BASE_DIR\" \"$INC_ROOT\""
+	if !strings.Contains(script, expected) {
+		t.Fatalf("synthetic full script must clean staging directories after packaging\n%s", script)
 	}
 }
 

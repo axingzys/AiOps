@@ -176,6 +176,9 @@ export const getVirtualizationClusterTrend = (id: number, params?: { range?: '24
 export const getVirtualizationTopology = (platformId?: number) =>
   request.get('/api/v1/virtualization/topology', { params: platformId ? { platformId } : {} })
 
+export const bindVirtualizationHostAsset = (virtualizationHostId: number, assetHostId: number) =>
+  request.put(`/api/v1/virtualization/hosts/${virtualizationHostId}/asset-binding`, { assetHostId })
+
 export const listVirtualizationGuests = (params: VirtualizationGuestQuery) =>
   request.get('/api/v1/virtualization/guests', { params })
 

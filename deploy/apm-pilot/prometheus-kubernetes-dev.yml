@@ -1,0 +1,17 @@
+scrape_configs:
+  - job_name: opshub_apm_cluster5_proxy
+    scheme: https
+    metrics_path: /api/v1/namespaces/ids-service-dev/services/http:opscenter-apm-pilot-metrics:http/proxy/metrics
+    authorization:
+      credentials_file: /etc/prometheus/file_sd/apm-identity/pilot.token
+    tls_config:
+      ca_file: /etc/prometheus/file_sd/apm-identity/ca.crt
+    static_configs:
+      - targets: ['192.168.169.14:6443']
+        labels:
+          apm_cluster_uid: e2de6ed7-7a6c-4e6a-9ed3-2757e09331c3
+          apm_namespace: ids-service-dev
+          apm_service: ids-event-bridge-client
+    relabel_configs:
+      - target_label: job
+        replacement: opshub_apm_spans

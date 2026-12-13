@@ -29,9 +29,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ydcloud-dy/opshub/plugins/nginx/model"
+	nginxparser "github.com/ydcloud-dy/opshub/plugins/nginx/parser"
 )
 
 // ParserService 日志解析服务
@@ -51,6 +51,7 @@ func (s *ParserService) ParseLogs(content string, format string) []model.ParsedL
 	var entries []model.ParsedLogEntry
 
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -81,97 +82,37 @@ func (s *ParserService) ParseLogs(content string, format string) []model.ParsedL
 
 // parseCombinedLine 解析 combined 格式日志
 func (s *ParserService) parseCombinedLine(line string) (model.ParsedLogEntry, error) {
-	var entry model.ParsedLogEntry
-
-	// combined 格式: $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
-	// 可选: $request_time $upstream_response_time $host
-	pattern := regexp.MustCompile(`^(\S+)\s+-\s+(\S+)\s+\[([^\]]+)\]\s+"([^"]+)"\s+(\d+)\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"(?:\s+(\S+))?(?:\s+(\S+))?(?:\s+(\S+))?`)
-
-	matches := pattern.FindStringSubmatch(line)
-	if matches == nil {
-		return entry, fmt.Errorf("cannot parse log line")
-	}
-
-	entry.RemoteAddr = matches[1]
-	entry.RemoteUser = matches[2]
-	if entry.RemoteUser == "-" {
-		entry.RemoteUser = ""
-	}
-
-	// 解析时间
-	timeStr := matches[3]
-	t, err := time.Parse("02/Jan/2006:15:04:05 -0700", timeStr)
+	entry, err := nginxparser.ParseLine(line, nginxparser.Config{Format: "combined"})
 	if err != nil {
-		t, err = time.Parse("02/Jan/2006:15:04:05", timeStr)
-		if err != nil {
-			return entry, fmt.Errorf("parse time failed: %w", err)
-		}
+		return model.ParsedLogEntry{}, err
 	}
-	entry.Timestamp = t
-
-	// 解析请求行
-	request := matches[4]
-	parts := strings.SplitN(request, " ", 3)
-	if len(parts) >= 2 {
-		entry.Method = parts[0]
-		entry.URI = parts[1]
-		if len(parts) >= 3 {
-			entry.Protocol = parts[2]
-		}
-	}
-
-	entry.Status, _ = strconv.Atoi(matches[5])
-	entry.BodyBytesSent, _ = strconv.ParseInt(matches[6], 10, 64)
-
-	entry.HTTPReferer = matches[7]
-	if entry.HTTPReferer == "-" {
-		entry.HTTPReferer = ""
-	}
-
-	entry.HTTPUserAgent = matches[8]
-	if entry.HTTPUserAgent == "-" {
-		entry.HTTPUserAgent = ""
-	}
-
-	// 可选字段
-	if len(matches) > 9 && matches[9] != "" && matches[9] != "-" {
-		entry.RequestTime, _ = strconv.ParseFloat(matches[9], 64)
-	}
-	if len(matches) > 10 && matches[10] != "" && matches[10] != "-" {
-		entry.UpstreamTime, _ = strconv.ParseFloat(matches[10], 64)
-	}
-	if len(matches) > 11 && matches[11] != "" && matches[11] != "-" {
-		entry.Host = matches[11]
-	}
-
-	// 尝试从 referer 提取 host
-	if entry.Host == "" {
-		entry.Host = s.extractHost(entry.HTTPReferer)
-	}
-
-	return entry, nil
+	return parsedLogEntryFromParserEntry(entry), nil
 }
 
 // JSONLogEntry JSON 日志格式
 type JSONLogEntry struct {
-	RemoteAddr     string  `json:"remote_addr"`
-	RemoteUser     string  `json:"remote_user"`
-	TimeLocal      string  `json:"time_local"`
-	Time           string  `json:"time"`
-	Timestamp      string  `json:"@timestamp"`
-	Request        string  `json:"request"`
-	RequestMethod  string  `json:"request_method"`
-	RequestURI     string  `json:"request_uri"`
-	URI            string  `json:"uri"`
-	ServerProtocol string  `json:"server_protocol"`
-	Status         int     `json:"status"`
-	BodyBytesSent  int64   `json:"body_bytes_sent"`
-	HTTPReferer    string  `json:"http_referer"`
-	HTTPUserAgent  string  `json:"http_user_agent"`
-	RequestTime    float64 `json:"request_time"`
-	UpstreamTime   string  `json:"upstream_response_time"`
-	Host           string  `json:"host"`
-	ServerName     string  `json:"server_name"`
+	RemoteAddr     string `json:"remote_addr"`
+	RemoteUser     string `json:"remote_user"`
+	TimeLocal      string `json:"time_local"`
+	Time           string `json:"time"`
+	Timestamp      string `json:"@timestamp"`
+	Request        string `json:"request"`
+	RequestMethod  string `json:"request_method"`
+	RequestURI     string `json:"request_uri"`
+	URI            string `json:"uri"`
+	ServerProtocol string `json:"server_protocol"`
+	Status         any    `json:"status"`
+	StatusCode     any    `json:"status_code"`
+	BodyBytesSent  any    `json:"body_bytes_sent"`
+	Bytes          any    `json:"bytes"`
+	BytesSent      any    `json:"bytes_sent"`
+	HTTPReferer    string `json:"http_referer"`
+	HTTPUserAgent  string `json:"http_user_agent"`
+	RequestTime    any    `json:"request_time"`
+	UpstreamTime   any    `json:"upstream_response_time"`
+	UpstreamTime2  any    `json:"upstream_time"`
+	Host           string `json:"host"`
+	ServerName     string `json:"server_name"`
 
 	// K8s Ingress 特有字段
 	IngressName  string `json:"ingress_name"`
@@ -184,98 +125,137 @@ type JSONLogEntry struct {
 
 // parseJSONLine 解析 JSON 格式日志
 func (s *ParserService) parseJSONLine(line string) (model.ParsedLogEntry, error) {
-	var entry model.ParsedLogEntry
-	var jsonEntry JSONLogEntry
-
-	if err := json.Unmarshal([]byte(line), &jsonEntry); err != nil {
-		return entry, fmt.Errorf("json unmarshal failed: %w", err)
+	entry, err := nginxparser.ParseLine(line, nginxparser.Config{Format: "json"})
+	if err != nil {
+		return model.ParsedLogEntry{}, err
 	}
+	return parsedLogEntryFromParserEntry(entry), nil
+}
 
-	entry.RemoteAddr = jsonEntry.RemoteAddr
-	entry.RemoteUser = jsonEntry.RemoteUser
-	if entry.RemoteUser == "-" {
-		entry.RemoteUser = ""
+func parsedLogEntryFromParserEntry(entry nginxparser.Entry) model.ParsedLogEntry {
+	return model.ParsedLogEntry{
+		Timestamp:     entry.Timestamp,
+		RemoteAddr:    entry.RemoteAddr,
+		RemoteUser:    entry.RemoteUser,
+		Method:        entry.Method,
+		URI:           entry.URI,
+		Protocol:      entry.Protocol,
+		Status:        entry.Status,
+		BodyBytesSent: entry.BodyBytesSent,
+		HTTPReferer:   entry.HTTPReferer,
+		HTTPUserAgent: entry.HTTPUserAgent,
+		RequestTime:   entry.RequestTime,
+		UpstreamTime:  entry.UpstreamTime,
+		Host:          entry.Host,
+		IngressName:   entry.IngressName,
+		ServiceName:   entry.ServiceName,
+		PodName:       entry.PodName,
 	}
+}
 
-	// 解析时间
-	timeStr := jsonEntry.TimeLocal
-	if timeStr == "" {
-		timeStr = jsonEntry.Time
+func cleanParserValue(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.Trim(value, `"`)
+	if value == "-" {
+		return ""
 	}
-	if timeStr == "" {
-		timeStr = jsonEntry.Timestamp
-	}
+	return value
+}
 
-	if timeStr != "" {
-		// 尝试多种时间格式
-		formats := []string{
-			"02/Jan/2006:15:04:05 -0700",
-			"02/Jan/2006:15:04:05",
-			time.RFC3339,
-			"2006-01-02T15:04:05Z07:00",
-			"2006-01-02 15:04:05",
+func parseParserInt64(value string) int64 {
+	value = cleanParserValue(value)
+	if value == "" {
+		return 0
+	}
+	parsed, _ := strconv.ParseInt(value, 10, 64)
+	return parsed
+}
+
+func parseParserFloat(value string) float64 {
+	return parseParserFloatValue(value, false)
+}
+
+func parseParserFloatMax(value string) float64 {
+	return parseParserFloatValue(value, true)
+}
+
+func parseParserFloatValue(value string, useMax bool) float64 {
+	value = cleanParserValue(value)
+	if value == "" {
+		return 0
+	}
+	parts := strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ':' || r == ' ' || r == '\t'
+	})
+	var result float64
+	found := false
+	for _, part := range parts {
+		part = cleanParserValue(part)
+		if part == "" {
+			continue
 		}
-		for _, f := range formats {
-			t, err := time.Parse(f, timeStr)
-			if err == nil {
-				entry.Timestamp = t
-				break
-			}
+		parsed, err := strconv.ParseFloat(part, 64)
+		if err != nil {
+			continue
+		}
+		if !useMax {
+			return parsed
+		}
+		if !found || parsed > result {
+			result = parsed
+			found = true
 		}
 	}
+	return result
+}
 
-	// 解析请求
-	if jsonEntry.RequestMethod != "" {
-		entry.Method = jsonEntry.RequestMethod
-	}
-	if jsonEntry.RequestURI != "" {
-		entry.URI = jsonEntry.RequestURI
-	} else if jsonEntry.URI != "" {
-		entry.URI = jsonEntry.URI
-	}
-	if jsonEntry.ServerProtocol != "" {
-		entry.Protocol = jsonEntry.ServerProtocol
-	}
-
-	// 如果有完整的 request 字段，解析它
-	if entry.Method == "" && jsonEntry.Request != "" {
-		parts := strings.SplitN(jsonEntry.Request, " ", 3)
-		if len(parts) >= 2 {
-			entry.Method = parts[0]
-			entry.URI = parts[1]
-			if len(parts) >= 3 {
-				entry.Protocol = parts[2]
-			}
+func firstParserNonNil(values ...any) any {
+	for _, value := range values {
+		if value == nil {
+			continue
 		}
+		if cleanParserValue(parserJSONString(value)) == "" {
+			continue
+		}
+		return value
 	}
+	return nil
+}
 
-	entry.Status = jsonEntry.Status
-	entry.BodyBytesSent = jsonEntry.BodyBytesSent
-	entry.HTTPReferer = jsonEntry.HTTPReferer
-	if entry.HTTPReferer == "-" {
-		entry.HTTPReferer = ""
+func parserJSONString(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case json.Number:
+		return v.String()
+	default:
+		return fmt.Sprint(v)
 	}
-	entry.HTTPUserAgent = jsonEntry.HTTPUserAgent
-	if entry.HTTPUserAgent == "-" {
-		entry.HTTPUserAgent = ""
-	}
+}
 
-	entry.RequestTime = jsonEntry.RequestTime
-	if jsonEntry.UpstreamTime != "" && jsonEntry.UpstreamTime != "-" {
-		entry.UpstreamTime, _ = strconv.ParseFloat(jsonEntry.UpstreamTime, 64)
-	}
+func parseParserJSONInt(value any) int {
+	parsed, _ := strconv.Atoi(cleanParserValue(parserJSONString(value)))
+	return parsed
+}
 
-	entry.Host = jsonEntry.Host
-	if entry.Host == "" {
-		entry.Host = jsonEntry.ServerName
-	}
+func parseParserJSONInt64(value any) int64 {
+	return parseParserInt64(parserJSONString(value))
+}
 
-	// K8s 字段
-	entry.IngressName = jsonEntry.IngressName
-	entry.ServiceName = jsonEntry.ServiceName
-	entry.PodName = jsonEntry.PodName
+func parseParserJSONFloat(value any) float64 {
+	return parseParserFloat(parserJSONString(value))
+}
 
-	return entry, nil
+func parseParserJSONFloatMax(value any) float64 {
+	return parseParserFloatMax(parserJSONString(value))
 }
 
 // extractHost 从 URL 提取主机名

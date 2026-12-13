@@ -20,6 +20,7 @@
 package rbac
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -27,103 +28,172 @@ import (
 	"github.com/ydcloud-dy/opshub/internal/biz/rbac"
 )
 
+const (
+	authTokenType         = "auth"
+	mfaTokenType          = "mfa"
+	mfaSetupTokenType     = "mfa_setup"
+	defaultSessionTimeout = time.Hour
+	mfaTokenTimeout       = 5 * time.Minute
+)
+
+var ErrInvalidSession = errors.New("登录会话无效或已过期")
+
 type JwtClaims struct {
-	UserID    uint   `json:"user_id"`
-	Username  string `json:"username"`
-	TokenType string `json:"token_type"`
+	UserID       uint   `json:"user_id"`
+	Username     string `json:"username"`
+	TokenType    string `json:"token_type"`
+	TokenVersion uint64 `json:"token_version"`
 	jwt.RegisteredClaims
 }
 
+type MFAJwtClaims = JwtClaims
+
 type AuthService struct {
-	secretKey   string
-	roleUseCase *rbac.RoleUseCase
+	secretKey     string
+	roleUseCase   *rbac.RoleUseCase
+	sessionPolicy func(context.Context) (time.Duration, bool, error)
+	mfaEnrolled   func(context.Context, uint) (bool, error)
+	sessionUser   func(context.Context, uint) (bool, uint64, error)
 }
 
 func NewAuthService(secretKey string, roleUseCase *rbac.RoleUseCase) *AuthService {
-	return &AuthService{
-		secretKey:   secretKey,
-		roleUseCase: roleUseCase,
-	}
+	return &AuthService{secretKey: secretKey, roleUseCase: roleUseCase}
+}
+
+func (s *AuthService) SetSessionUserLookup(lookup func(context.Context, uint) (bool, uint64, error)) {
+	s.sessionUser = lookup
 }
 
 func (s *AuthService) GenerateToken(userID uint, username string) (string, error) {
+	token, _, err := s.IssueSession(context.Background(), userID, username, 0)
+	return token, err
+}
+
+func (s *AuthService) IssueSession(ctx context.Context, userID uint, username string, version uint64) (string, time.Duration, error) {
+	ttl, requireMFA, err := s.currentSessionPolicy(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := s.checkSessionUser(ctx, userID, version); err != nil {
+		return "", 0, err
+	}
+	if err := s.requireEnrollment(ctx, userID, requireMFA); err != nil {
+		return "", 0, err
+	}
+	token, err := s.signToken(userID, username, version, authTokenType, ttl)
+	return token, ttl, err
+}
+
+func (s *AuthService) currentSessionPolicy(ctx context.Context) (time.Duration, bool, error) {
+	if s.sessionPolicy == nil {
+		return defaultSessionTimeout, false, nil
+	}
+	return s.sessionPolicy(ctx)
+}
+
+func (s *AuthService) requireEnrollment(ctx context.Context, id uint, required bool) error {
+	if !required {
+		return nil
+	}
+	if s.mfaEnrolled == nil {
+		return errors.New("MFA服务未初始化")
+	}
+	enrolled, err := s.mfaEnrolled(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !enrolled {
+		return ErrInvalidSession
+	}
+	return nil
+}
+
+func (s *AuthService) ValidateSession(ctx context.Context, claims *JwtClaims) error {
+	if claims == nil || claims.TokenType != authTokenType || claims.IssuedAt == nil || claims.ExpiresAt == nil {
+		return ErrInvalidSession
+	}
+	ttl, requireMFA, err := s.currentSessionPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if claims.IssuedAt.After(now) || !now.Before(claims.ExpiresAt.Time) || !now.Before(claims.IssuedAt.Add(ttl)) {
+		return ErrInvalidSession
+	}
+	if err := s.checkSessionUser(ctx, claims.UserID, claims.TokenVersion); err != nil {
+		return err
+	}
+	return s.requireEnrollment(ctx, claims.UserID, requireMFA)
+}
+
+func (s *AuthService) CheckPendingMFAUser(ctx context.Context, claims *MFAJwtClaims) error {
+	if claims == nil || claims.ExpiresAt == nil || !time.Now().Before(claims.ExpiresAt.Time) {
+		return ErrInvalidSession
+	}
+	return s.checkSessionUser(ctx, claims.UserID, claims.TokenVersion)
+}
+
+func (s *AuthService) checkSessionUser(ctx context.Context, id uint, version uint64) error {
+	if id == 0 {
+		return ErrInvalidSession
+	}
+	if s.sessionUser == nil {
+		return nil
+	}
+	active, currentVersion, err := s.sessionUser(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !active || currentVersion != version {
+		return ErrInvalidSession
+	}
+	return nil
+}
+
+func (s *AuthService) signToken(userID uint, username string, version uint64, kind string, ttl time.Duration) (string, error) {
+	now := time.Now()
 	claims := JwtClaims{
-		UserID:    userID,
-		Username:  username,
-		TokenType: "auth",
+		UserID: userID, Username: username, TokenType: kind, TokenVersion: version,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			NotBefore: jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.secretKey))
+}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(s.secretKey))
+func (s *AuthService) parseToken(tokenString, kind string) (*JwtClaims, error) {
+	claims := &JwtClaims{}
+	token, err := jwt.ParseWithClaims(tokenString, claims, func(*jwt.Token) (any, error) {
+		return []byte(s.secretKey), nil
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	if err != nil || !token.Valid || claims.UserID == 0 || claims.TokenType != kind || claims.IssuedAt == nil {
+		return nil, ErrInvalidSession
+	}
+	return claims, nil
 }
 
 func (s *AuthService) ParseToken(tokenString string) (*JwtClaims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &JwtClaims{}, func(token *jwt.Token) (interface{}, error) {
-		return []byte(s.secretKey), nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-
-	if claims, ok := token.Claims.(*JwtClaims); ok && token.Valid {
-		// 验证token类型，防止MFA token被当作普通token使用
-		if claims.TokenType == "mfa" {
-			return nil, errors.New("invalid token type")
-		}
-		return claims, nil
-	}
-
-	return nil, errors.New("invalid token")
+	return s.parseToken(tokenString, authTokenType)
 }
 
-// MFAJwtClaims MFA临时Token的Claims
-type MFAJwtClaims struct {
-	UserID    uint   `json:"user_id"`
-	Username  string `json:"username"`
-	TokenType string `json:"token_type"`
-	jwt.RegisteredClaims
-}
-
-// GenerateMFAToken 生成MFA临时Token（5分钟有效）
-func (s *AuthService) GenerateMFAToken(userID uint, username string) (string, error) {
-	claims := MFAJwtClaims{
-		UserID:    userID,
-		Username:  username,
-		TokenType: "mfa",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			NotBefore: jwt.NewNumericDate(time.Now()),
-		},
+func (s *AuthService) GenerateMFAToken(userID uint, username string, versions ...uint64) (string, error) {
+	var version uint64
+	if len(versions) != 0 {
+		version = versions[0]
 	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(s.secretKey))
+	return s.signToken(userID, username, version, mfaTokenType, mfaTokenTimeout)
 }
 
-// ParseMFAToken 解析MFA临时Token
 func (s *AuthService) ParseMFAToken(tokenString string) (*MFAJwtClaims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &MFAJwtClaims{}, func(token *jwt.Token) (interface{}, error) {
-		return []byte(s.secretKey), nil
-	})
+	return s.parseToken(tokenString, mfaTokenType)
+}
 
-	if err != nil {
-		return nil, err
-	}
+func (s *AuthService) GenerateMFASetupToken(userID uint, username string, version uint64) (string, error) {
+	return s.signToken(userID, username, version, mfaSetupTokenType, mfaTokenTimeout)
+}
 
-	if claims, ok := token.Claims.(*MFAJwtClaims); ok && token.Valid {
-		// 验证token类型，确保是MFA token而不是普通auth token
-		if claims.TokenType != "mfa" {
-			return nil, errors.New("invalid mfa token type")
-		}
-		return claims, nil
-	}
-
-	return nil, errors.New("invalid mfa token")
+func (s *AuthService) ParseMFASetupToken(tokenString string) (*MFAJwtClaims, error) {
+	return s.parseToken(tokenString, mfaSetupTokenType)
 }

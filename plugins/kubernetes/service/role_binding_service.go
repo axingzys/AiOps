@@ -27,12 +27,12 @@ import (
 
 	"gorm.io/gorm"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/biz"
+	"github.com/ydcloud-dy/opshub/plugins/kubernetes/data/models"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/model"
 )
 
@@ -52,186 +52,254 @@ func NewRoleBindingService(db *gorm.DB) *RoleBindingService {
 
 // BindUserRole 绑定用户到K8s角色
 func (s *RoleBindingService) BindUserRole(ctx context.Context, clusterID, userID uint64, roleName, roleNamespace, roleType string, boundBy uint64) error {
-	// 检查表是否存在
-	if !s.db.Migrator().HasTable(&model.K8sUserRoleBinding{}) {
-		return errors.New("数据表不存在，请重启服务")
-	}
+	_, err := s.bindUserRole(ctx, clusterID, userID, roleName, roleNamespace, roleType, boundBy)
+	return err
+}
 
-	// 检查是否已经绑定
+func (s *RoleBindingService) bindUserRole(ctx context.Context, clusterID, userID uint64, roleName, roleNamespace, roleType string, boundBy uint64) (*model.K8sUserRoleBinding, error) {
+	binding := &model.K8sUserRoleBinding{ClusterID: clusterID, UserID: userID, RoleName: roleName, RoleNamespace: roleNamespace, RoleType: roleType, BoundBy: boundBy}
+	err := withMemberBindingTransaction(ctx, s.db, func(tx *gorm.DB, changes *memberBindingChanges) error {
+		return NewRoleBindingService(tx).createRoleReference(ctx, binding, changes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return binding, nil
+}
+
+func (s *RoleBindingService) createRoleReference(ctx context.Context, binding *model.K8sUserRoleBinding, changes *memberBindingChanges) error {
+	if binding.ClusterID == 0 || binding.UserID == 0 || strings.TrimSpace(binding.RoleName) == "" ||
+		(binding.RoleType != "ClusterRole" && binding.RoleType != "Role") ||
+		(binding.RoleType == "Role" && strings.TrimSpace(binding.RoleNamespace) == "") {
+		return ErrMemberAccessInvalid
+	}
+	if template, ok := FindMemberRoleTemplate(binding.RoleName); ok && (binding.RoleType != "ClusterRole" || !template.AllowsScope(memberScope(binding.RoleNamespace))) {
+		return ErrMemberAccessInvalid
+	}
 	var existing model.K8sUserRoleBinding
-	err := s.db.Where("cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ?",
-		clusterID, userID, roleName, roleNamespace).First(&existing).Error
-
+	err := s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ? AND source_role_id = ?", binding.ClusterID, binding.UserID, binding.RoleName, binding.RoleNamespace, binding.SourceRoleID).First(&existing).Error
 	if err == nil {
-		return errors.New("用户已绑定该角色")
+		return fmt.Errorf("%w：该来源已绑定角色", ErrMemberAccessInvalid)
 	}
-	if err != gorm.ErrRecordNotFound {
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	var user struct{ Username string }
+	if err := s.db.WithContext(ctx).Table("sys_user").Select("username").Where("id = ? AND status = 1 AND deleted_at IS NULL", binding.UserID).Take(&user).Error; err != nil {
+		return fmt.Errorf("读取授权用户失败: %w", err)
+	}
+	clientset, err := s.bindingClient(ctx, binding.ClusterID)
+	if err != nil {
+		return err
+	}
+	if binding.SourceRoleID != 0 {
+		template, ok := FindMemberRoleTemplate(binding.RoleName)
+		if !ok {
+			return ErrMemberAccessInvalid
+		}
+		if err := EnsureMemberRoleTemplate(ctx, clientset, template); err != nil {
+			return err
+		}
+	}
+	if err := validateMemberRoleRef(ctx, clientset, binding.RoleName, binding.RoleNamespace, binding.RoleType); err != nil {
+		return err
+	}
+	binding.SubjectName, binding.SubjectNamespace = "opshub-"+user.Username, OpsHubAuthNamespace
+	var credential model.UserKubeConfig
+	err = s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ?", binding.ClusterID, binding.UserID).First(&credential).Error
+	tracked := err == nil
+	if tracked {
+		if !credential.IsActive || credential.RevokedAt != nil || credential.ServiceAccount == "" {
+			return errors.New("用户的集群访问凭据已停用，请先处理凭据状态后再授权")
+		}
+		binding.SubjectName, binding.SubjectNamespace = credential.ServiceAccount, credential.Namespace
+		if binding.SubjectNamespace == "" {
+			binding.SubjectNamespace = "default"
+		}
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if !tracked {
+		if err := s.ensureOpsHubAuthNamespace(ctx, clientset); err != nil {
+			return err
+		}
+	}
+	createdSA, err := ensureMemberServiceAccountWithResult(ctx, clientset, binding.SubjectName, binding.SubjectNamespace, tracked)
+	if err != nil {
+		return err
+	}
+	if createdSA != nil && !tracked {
+		changes.add(func(undoCtx context.Context, _ *gorm.DB) error {
+			err := clientset.CoreV1().ServiceAccounts(binding.SubjectNamespace).Delete(undoCtx, createdSA.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &createdSA.UID}})
+			if k8serrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		})
+	}
+	if err := s.ensureUserKubeConfigRecord(binding.ClusterID, binding.UserID, binding.SubjectName, binding.SubjectNamespace); err != nil {
 		return err
 	}
 
-	// 获取集群信息
-	cluster, err := s.clusterBiz.GetCluster(ctx, uint(clusterID))
+	binding.BindingKind = "RoleBinding"
+	if binding.RoleNamespace == "" {
+		binding.BindingKind = "ClusterRoleBinding"
+	}
+	binding.BindingName = effectiveMemberBindingName(binding)
+	references, err := s.physicalRoleReferences(ctx, binding)
 	if err != nil {
-		return fmt.Errorf("获取集群信息失败: %w", err)
+		return err
 	}
-
-	// 获取 K8s 客户端
-	clientset, _, err := s.clusterBiz.GetRepo().GetClientset(cluster)
-	if err != nil {
-		return fmt.Errorf("获取K8s客户端失败: %w", err)
-	}
-
-	// 获取用户信息
-	var user struct {
-		Username string
-	}
-	if err := s.db.Table("sys_user").Select("username").Where("id = ?", userID).First(&user).Error; err != nil {
-		return fmt.Errorf("获取用户信息失败: %w", err)
-	}
-
-	// ServiceAccount 名称格式: opshub-{username}
-	saName := fmt.Sprintf("opshub-%s", user.Username)
-
-	// 确保 OpsHub 认证命名空间存在
-	if err := s.ensureOpsHubAuthNamespace(ctx, clientset); err != nil {
-		return fmt.Errorf("确保命名空间存在失败: %w", err)
-	}
-
-	// 确保用户有 ServiceAccount（用于 kubeconfig 凭据）
-	if err := s.ensureServiceAccount(ctx, clientset, saName, OpsHubAuthNamespace); err != nil {
-		return fmt.Errorf("确保ServiceAccount存在失败: %w", err)
-	}
-
-	// 确保用户在数据库中有凭据记录（这样才能通过 GetClientsetForUser 访问集群）
-	if err := s.ensureUserKubeConfigRecord(clusterID, userID, saName, OpsHubAuthNamespace); err != nil {
-		return fmt.Errorf("确保用户凭据记录存在失败: %w", err)
-	}
-
-	// 在 K8s 中创建 ClusterRoleBinding 或 RoleBinding
-	if roleType == "ClusterRole" {
-		if err := s.createClusterRoleBinding(ctx, clientset, roleName, saName, OpsHubAuthNamespace); err != nil {
-			return fmt.Errorf("创建ClusterRoleBinding失败: %w", err)
+	if len(references) == 0 {
+		if err := createMemberBinding(ctx, clientset, binding); err != nil {
+			return err
 		}
+		changes.add(func(undoCtx context.Context, _ *gorm.DB) error {
+			return deleteMemberBinding(undoCtx, clientset, binding)
+		})
 	} else {
-		if err := s.createRoleBinding(ctx, clientset, roleName, roleNamespace, saName, OpsHubAuthNamespace); err != nil {
-			return fmt.Errorf("创建RoleBinding失败: %w", err)
+		object, err := readMemberBinding(ctx, clientset, &references[0])
+		if err != nil {
+			return fmt.Errorf("读取现有角色绑定失败: %w", err)
+		}
+		if err := validateMemberBindingOwner(binding, object.metadata, object.roleRef, object.subjects); err != nil {
+			return err
+		}
+		binding.BindingUID = string(object.metadata.UID)
+	}
+	return s.db.WithContext(ctx).Create(binding).Error
+}
+
+func (s *RoleBindingService) bindingClient(ctx context.Context, clusterID uint64) (kubernetes.Interface, error) {
+	var cluster models.Cluster
+	if err := s.db.WithContext(ctx).Where("id = ? AND is_deleted = 0", clusterID).Take(&cluster).Error; err != nil {
+		return nil, fmt.Errorf("获取集群信息失败: %w", err)
+	}
+	clientset, _, err := s.clusterBiz.GetRepo().GetClientset(&cluster)
+	if err != nil {
+		return nil, fmt.Errorf("获取K8s客户端失败: %w", err)
+	}
+	return clientset, nil
+}
+
+func (s *RoleBindingService) physicalRoleReferences(ctx context.Context, binding *model.K8sUserRoleBinding) ([]model.K8sUserRoleBinding, error) {
+	var records []model.K8sUserRoleBinding
+	if err := s.db.WithContext(ctx).Where("cluster_id = ? AND role_name = ? AND id <> ?", binding.ClusterID, binding.RoleName, binding.ID).
+		Where("(user_id = ? OR (subject_name = ? AND subject_namespace = ?))", binding.UserID, binding.SubjectName, binding.SubjectNamespace).
+		Order("id").Find(&records).Error; err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if err := s.resolveLegacyBindingSubject(ctx, &records[i]); err != nil {
+			return nil, err
 		}
 	}
+	return sharedMemberBindingReferences(binding, records), nil
+}
 
-	// 创建数据库绑定记录
-	binding := model.K8sUserRoleBinding{
-		ClusterID:     clusterID,
-		UserID:        userID,
-		RoleName:      roleName,
-		RoleNamespace: roleNamespace,
-		RoleType:      roleType,
-		BoundBy:       boundBy,
+func sharedMemberBindingReferences(binding *model.K8sUserRoleBinding, records []model.K8sUserRoleBinding) []model.K8sUserRoleBinding {
+	matching := make([]model.K8sUserRoleBinding, 0, len(records))
+	kind := effectiveMemberBindingKind(binding)
+	for i := range records {
+		record := &records[i]
+		if record.RoleType == binding.RoleType &&
+			record.SubjectName == binding.SubjectName && record.SubjectNamespace == binding.SubjectNamespace &&
+			effectiveMemberBindingKind(record) == kind && effectiveMemberBindingName(record) == effectiveMemberBindingName(binding) &&
+			(kind != "RoleBinding" || record.RoleNamespace == binding.RoleNamespace) &&
+			(binding.BindingUID == "" || record.BindingUID == "" || record.BindingUID == binding.BindingUID) {
+			matching = append(matching, *record)
+		}
 	}
+	return matching
+}
 
-	if err := s.db.Create(&binding).Error; err != nil {
-		// 数据库创建失败，尝试回滚 K8s 绑定
-		_ = s.rollbackK8sBinding(ctx, clientset, roleType, roleName, roleNamespace, saName, OpsHubAuthNamespace)
-		return fmt.Errorf("创建角色绑定失败: %w", err)
+func (s *RoleBindingService) resolveLegacyBindingSubject(ctx context.Context, binding *model.K8sUserRoleBinding) error {
+	if binding.SubjectName != "" {
+		return nil
 	}
-
+	var user struct{ Username string }
+	if err := s.db.WithContext(ctx).Table("sys_user").Select("username").Where("id = ?", binding.UserID).Take(&user).Error; err != nil {
+		return err
+	}
+	binding.SubjectName, binding.SubjectNamespace = "opshub-"+user.Username, OpsHubAuthNamespace
 	return nil
 }
 
-// UnbindUserRole 解绑用户K8s角色
 func (s *RoleBindingService) UnbindUserRole(ctx context.Context, clusterID, userID uint64, roleName, roleNamespace string) error {
-	// 获取集群信息
-	cluster, err := s.clusterBiz.GetCluster(ctx, uint(clusterID))
-	if err != nil {
-		return fmt.Errorf("获取集群信息失败: %w", err)
-	}
+	return s.unbindDirectRole(ctx, "cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ?", clusterID, userID, roleName, roleNamespace)
+}
 
-	// 获取 K8s 客户端
-	clientset, _, err := s.clusterBiz.GetRepo().GetClientset(cluster)
-	if err != nil {
-		return fmt.Errorf("获取K8s客户端失败: %w", err)
-	}
+func (s *RoleBindingService) UnbindUserRoleByID(ctx context.Context, clusterID, bindingID uint64) error {
+	return s.unbindDirectRole(ctx, "id = ? AND cluster_id = ?", bindingID, clusterID)
+}
 
-	// 获取用户信息
-	var user struct {
-		Username string
-	}
-	if err := s.db.Table("sys_user").Select("username").Where("id = ?", userID).First(&user).Error; err != nil {
-		return fmt.Errorf("获取用户信息失败: %w", err)
-	}
-
-	// ServiceAccount 名称
-	saName := fmt.Sprintf("opshub-%s", user.Username)
-
-	// 确定角色类型
-	var roleType string
-	var count int64
-	s.db.Table("k8s_user_role_bindings").
-		Where("cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ?",
-			clusterID, userID, roleName, roleNamespace).
-		Count(&count)
-
-	if count == 0 {
-		return errors.New("绑定关系不存在")
-	}
-
-	// 获取角色类型
-	s.db.Table("k8s_user_role_bindings").
-		Select("role_type").
-		Where("cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ?",
-			clusterID, userID, roleName, roleNamespace).
-		Scan(&roleType)
-
-	// 删除 K8s 绑定
-	if roleType == "ClusterRole" {
-		bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-		if err := clientset.RbacV1().ClusterRoleBindings().Delete(ctx, bindingName, metav1.DeleteOptions{}); err != nil {
-			// 忽略不存在的错误
-			if !strings.Contains(err.Error(), "not found") {
-				// 错误日志已移除
-			}
+func (s *RoleBindingService) unbindDirectRole(ctx context.Context, query string, args ...interface{}) error {
+	return withMemberBindingTransaction(ctx, s.db, func(tx *gorm.DB, changes *memberBindingChanges) error {
+		var binding model.K8sUserRoleBinding
+		if err := tx.Where(query, args...).Where("source_role_id = 0").First(&binding).Error; err != nil {
+			return fmt.Errorf("查询个人角色绑定失败: %w", err)
 		}
-	} else {
-		bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-		if err := clientset.RbacV1().RoleBindings(roleNamespace).Delete(ctx, bindingName, metav1.DeleteOptions{}); err != nil {
-			// 忽略不存在的错误
-			if !strings.Contains(err.Error(), "not found") {
-				// 错误日志已移除
-			}
+		return NewRoleBindingService(tx).deleteRoleReference(ctx, &binding, changes)
+	})
+}
+
+func (s *RoleBindingService) deleteRoleReference(ctx context.Context, binding *model.K8sUserRoleBinding, changes *memberBindingChanges) error {
+	if err := s.resolveLegacyBindingSubject(ctx, binding); err != nil {
+		return err
+	}
+	references, err := s.physicalRoleReferences(ctx, binding)
+	if err != nil {
+		return err
+	}
+	if len(references) == 0 {
+		client, err := s.bindingClient(ctx, binding.ClusterID)
+		if err != nil {
+			return err
+		}
+		object, err := removeMemberBinding(ctx, client, binding)
+		if err != nil {
+			return fmt.Errorf("撤销 Kubernetes 角色绑定失败: %w", err)
+		}
+		if object != nil {
+			changes.add(func(undoCtx context.Context, db *gorm.DB) error {
+				uid, err := restoreMemberBinding(undoCtx, client, binding, object)
+				if err != nil {
+					return err
+				}
+				restored := *binding
+				restored.BindingUID = string(object.metadata.UID)
+				references, err := NewRoleBindingService(db).physicalRoleReferences(undoCtx, &restored)
+				if err != nil {
+					return err
+				}
+				ids := []uint64{binding.ID}
+				for _, reference := range references {
+					ids = append(ids, reference.ID)
+				}
+				return db.Model(&model.K8sUserRoleBinding{}).Where("id IN ?", ids).UpdateColumn("binding_uid", uid).Error
+			})
 		}
 	}
-
-	// 删除数据库记录
-	result := s.db.Where("cluster_id = ? AND user_id = ? AND role_name = ? AND role_namespace = ?",
-		clusterID, userID, roleName, roleNamespace).Delete(&model.K8sUserRoleBinding{})
-
-	if result.Error != nil {
-		return fmt.Errorf("解绑角色失败: %w", result.Error)
-	}
-
-	if result.RowsAffected == 0 {
-		return errors.New("绑定关系不存在")
-	}
-
-	return nil
+	return s.db.WithContext(ctx).Delete(binding).Error
 }
 
 // GetRoleBoundUsers 获取角色已绑定的用户列表
 func (s *RoleBindingService) GetRoleBoundUsers(ctx context.Context, clusterID uint64, roleName, roleNamespace string) ([]map[string]interface{}, error) {
 	type Result struct {
-		UserID    uint64 `json:"userId"`
-		Username  string `json:"username"`
-		RealName  string `json:"realName"`
-		BoundAt   string `json:"boundAt"`
+		UserID   uint64 `json:"userId"`
+		Username string `json:"username"`
+		RealName string `json:"realName"`
+		BoundAt  string `json:"boundAt"`
 	}
 
 	var results []Result
 
 	// 查询绑定关系及用户信息
 	err := s.db.Table("k8s_user_role_bindings as b").
-		Select("b.user_id as user_id, u.username, u.real_name, b.created_at as bound_at").
+		Select("b.user_id as user_id, u.username, u.real_name, MIN(b.created_at) as bound_at").
 		Joins("LEFT JOIN sys_user u ON u.id = b.user_id").
-		Where("b.cluster_id = ? AND b.role_name = ? AND b.role_namespace = ?", clusterID, roleName, roleNamespace).
-		Scan(&results).Error
+		Where("b.cluster_id = ? AND b.role_name = ? AND b.role_namespace = ? AND b.source_role_id = 0", clusterID, roleName, roleNamespace).
+		Group("b.user_id, u.username, u.real_name").Scan(&results).Error
 
 	if err != nil {
 		return nil, err
@@ -241,10 +309,10 @@ func (s *RoleBindingService) GetRoleBoundUsers(ctx context.Context, clusterID ui
 	users := make([]map[string]interface{}, 0, len(results))
 	for _, r := range results {
 		users = append(users, map[string]interface{}{
-			"userId":    r.UserID,
-			"username":  r.Username,
-			"realName":  r.RealName,
-			"boundAt":   r.BoundAt,
+			"userId":   r.UserID,
+			"username": r.Username,
+			"realName": r.RealName,
+			"boundAt":  r.BoundAt,
 		})
 	}
 
@@ -282,11 +350,11 @@ func (s *RoleBindingService) GetAvailableUsers(ctx context.Context, keyword stri
 	var results []UserResult
 	var total int64
 
-	query := s.db.Table("sys_user").Select("id, username, real_name, email").Where("deleted_at IS NULL")
+	query := s.db.WithContext(ctx).Table("sys_user").Select("id, username, real_name, email").Where("deleted_at IS NULL AND status = 1")
 
 	if keyword != "" {
 		keywordLike := "%" + keyword + "%"
-		query = query.Where("username LIKE ? OR real_name LIKE ? OR email LIKE ?", keywordLike, keywordLike, keywordLike)
+		query = query.Where("(username LIKE ? OR real_name LIKE ? OR email LIKE ?)", keywordLike, keywordLike, keywordLike)
 	}
 
 	// 获取总数
@@ -296,7 +364,7 @@ func (s *RoleBindingService) GetAvailableUsers(ctx context.Context, keyword stri
 
 	// 分页查询
 	offset := (page - 1) * pageSize
-	if err := query.Offset(offset).Limit(pageSize).Scan(&results).Error; err != nil {
+	if err := query.Order("id ASC").Offset(offset).Limit(pageSize).Scan(&results).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -407,10 +475,10 @@ func (s *RoleBindingService) GetClusterCredentialUsers(ctx context.Context, clus
 		credentialUsers = append(credentialUsers, map[string]interface{}{
 			"username":       username,      // 平台用户名
 			"realName":       user.RealName, // 真实姓名
-			"serviceAccount": saName,       // K8s ServiceAccount 完整名称
-			"namespace":      sa.Namespace, // 命名空间
-			"userId":         user.ID,      // 平台用户ID
-			"createdAt":      createdAt,    // 创建时间
+			"serviceAccount": saName,        // K8s ServiceAccount 完整名称
+			"namespace":      sa.Namespace,  // 命名空间
+			"userId":         user.ID,       // 平台用户ID
+			"createdAt":      createdAt,     // 创建时间
 		})
 	}
 
@@ -470,139 +538,8 @@ func (s *RoleBindingService) GetUserRoleBindings(ctx context.Context, clusterID 
 	return bindings, nil
 }
 
-// ensureServiceAccount 确保 ServiceAccount 存在
-func (s *RoleBindingService) ensureServiceAccount(ctx context.Context, clientset *kubernetes.Clientset, saName, saNamespace string) error {
-	saClient := clientset.CoreV1().ServiceAccounts(saNamespace)
-
-	// 检查是否已存在
-	_, err := saClient.Get(ctx, saName, metav1.GetOptions{})
-	if err == nil {
-		// 已存在，直接返回
-		return nil
-	}
-
-	// 不存在，创建新的
-	sa := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: saName,
-			Annotations: map[string]string{
-				"description": "Created by OpsHub for user authentication",
-			},
-		},
-	}
-
-	_, err = saClient.Create(ctx, sa, metav1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("创建ServiceAccount失败: %w", err)
-	}
-
-	return nil
-}
-
-// createClusterRoleBinding 创建集群角色绑定
-func (s *RoleBindingService) createClusterRoleBinding(ctx context.Context, clientset *kubernetes.Clientset, roleName, saName, saNamespace string) error {
-	crbClient := clientset.RbacV1().ClusterRoleBindings()
-
-	// 绑定名称格式: opshub-{roleName}-{saName}
-	bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-
-	// 检查是否已存在
-	_, err := crbClient.Get(ctx, bindingName, metav1.GetOptions{})
-	if err == nil {
-		return nil
-	}
-
-	// 创建 ClusterRoleBinding
-	crb := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: bindingName,
-			Labels: map[string]string{
-				"opshub.ydcloud-dy.com/managed-by": "opshub",
-			},
-			Annotations: map[string]string{
-				"description": "Created by OpsHub",
-			},
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      saName,
-				Namespace: saNamespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "ClusterRole",
-			Name:     roleName,
-		},
-	}
-
-	_, err = crbClient.Create(ctx, crb, metav1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("创建ClusterRoleBinding失败: %w", err)
-	}
-
-	return nil
-}
-
-// createRoleBinding 创建命名空间角色绑定
-func (s *RoleBindingService) createRoleBinding(ctx context.Context, clientset *kubernetes.Clientset, roleName, roleNamespace, saName, saNamespace string) error {
-	rbClient := clientset.RbacV1().RoleBindings(roleNamespace)
-
-	// 绑定名称格式: opshub-{roleName}-{saName}
-	bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-
-	// 检查是否已存在
-	_, err := rbClient.Get(ctx, bindingName, metav1.GetOptions{})
-	if err == nil {
-		return nil
-	}
-
-	// 创建 RoleBinding
-	rb := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: bindingName,
-			Labels: map[string]string{
-				"opshub.ydcloud-dy.com/managed-by": "opshub",
-			},
-			Annotations: map[string]string{
-				"description": "Created by OpsHub",
-			},
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      saName,
-				Namespace: saNamespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "Role",
-			Name:     roleName,
-		},
-	}
-
-	_, err = rbClient.Create(ctx, rb, metav1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("创建RoleBinding失败: %w", err)
-	}
-
-	return nil
-}
-
-// rollbackK8sBinding 回滚 K8s 绑定（用于数据库操作失败时）
-func (s *RoleBindingService) rollbackK8sBinding(ctx context.Context, clientset *kubernetes.Clientset, roleType, roleName, roleNamespace, saName, saNamespace string) error {
-	if roleType == "ClusterRole" {
-		bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-		_ = clientset.RbacV1().ClusterRoleBindings().Delete(ctx, bindingName, metav1.DeleteOptions{})
-	} else {
-		bindingName := fmt.Sprintf("opshub-%s-%s", roleName, saName)
-		_ = clientset.RbacV1().RoleBindings(roleNamespace).Delete(ctx, bindingName, metav1.DeleteOptions{})
-	}
-	return nil
-}
-
 // ensureOpsHubAuthNamespace 确保 OpsHub 认证命名空间存在
-func (s *RoleBindingService) ensureOpsHubAuthNamespace(ctx context.Context, clientset *kubernetes.Clientset) error {
+func (s *RoleBindingService) ensureOpsHubAuthNamespace(ctx context.Context, clientset kubernetes.Interface) error {
 	nsClient := clientset.CoreV1().Namespaces()
 
 	// 检查命名空间是否已存在
@@ -647,18 +584,11 @@ func (s *RoleBindingService) ensureUserKubeConfigRecord(clusterID, userID uint64
 	err := s.db.Where("cluster_id = ? AND user_id = ?", clusterID, userID).First(&existing).Error
 
 	if err == nil {
-		// 记录已存在，检查 service_account 是否匹配
-		if existing.ServiceAccount == serviceAccount {
-			// 完全匹配，无需更新
-			return nil
+		if !existing.IsActive || existing.RevokedAt != nil {
+			return errors.New("用户的集群凭据已停用")
 		}
-
-		// ServiceAccount 名称不同，更新记录
-		existing.ServiceAccount = serviceAccount
-		existing.Namespace = namespace
-		existing.IsActive = true
-		if err := s.db.Save(&existing).Error; err != nil {
-			return fmt.Errorf("更新凭据记录失败: %w", err)
+		if existing.ServiceAccount != serviceAccount || (existing.Namespace != namespace && !(existing.Namespace == "" && namespace == "default")) {
+			return errors.New("现有凭据身份不匹配，拒绝自动覆盖")
 		}
 		return nil
 	}

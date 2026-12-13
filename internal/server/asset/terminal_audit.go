@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -107,9 +108,14 @@ func (h *TerminalAuditHandler) ListTerminalSessions(c *gin.Context) {
 			if displayDuration < 0 {
 				displayDuration = 0
 			}
+		} else if displayDuration <= 0 && session.Status != "recording" && strings.TrimSpace(session.RecordingPath) != "" {
+			if stats, statErr := h.recordingStore.InspectStats(session.RecordingPath); statErr == nil && stats.DurationSeconds > 0 {
+				displayDuration = stats.DurationSeconds
+			}
 		}
 
 		recordingAvailable, recordingIssue := h.inspectRecording(session)
+		effectiveStatus, statusText, closeReasonText := resolveTerminalSessionStatus(session.Status, session.CloseReason)
 		summary := riskSummary[session.ID]
 		topRiskLevel := ""
 		if summary.HighRiskCount > 0 {
@@ -129,8 +135,8 @@ func (h *TerminalAuditHandler) ListTerminalSessions(c *gin.Context) {
 			DurationText:       formatDuration(displayDuration),
 			FileSize:           session.FileSize,
 			FileSizeText:       formatFileSize(session.FileSize),
-			Status:             session.Status,
-			StatusText:         getStatusText(session.Status),
+			Status:             effectiveStatus,
+			StatusText:         statusText,
 			RecordingAvailable: recordingAvailable,
 			RecordingIssue:     recordingIssue,
 			HighRiskCount:      int(summary.HighRiskCount),
@@ -144,6 +150,7 @@ func (h *TerminalAuditHandler) ListTerminalSessions(c *gin.Context) {
 			EndedAt:            endAt,
 			EndedAtText:        endedAtText,
 			CloseReason:        session.CloseReason,
+			CloseReasonText:    closeReasonText,
 		}
 		list = append(list, info)
 	}
@@ -443,15 +450,46 @@ func formatFileSize(size int64) string {
 
 func getStatusText(status string) string {
 	statusMap := map[string]string{
-		"recording": "录制中",
-		"completed": "已完成",
-		"failed":    "失败",
-		"timeout":   "超时",
+		"recording":   "录制中",
+		"completed":   "已完成",
+		"interrupted": "已中断",
+		"failed":      "失败",
+		"timeout":     "超时",
 	}
 	if text, ok := statusMap[status]; ok {
 		return text
 	}
 	return status
+}
+
+func resolveTerminalSessionStatus(status, closeReason string) (string, string, string) {
+	effectiveStatus := strings.TrimSpace(status)
+	reason := strings.TrimSpace(closeReason)
+	if reason == "server_restarted" || reason == "server_shutdown" {
+		effectiveStatus = "interrupted"
+	}
+
+	var reasonText string
+	switch reason {
+	case "ssh_stream_closed":
+		reasonText = "远端 SSH 会话正常退出"
+	case "client_closed", "websocket_read_error", "websocket_write_error":
+		reasonText = "终端页面关闭或网络连接断开"
+	case "stdin_write_error":
+		reasonText = "SSH 输入通道断开"
+	case "permission_revoked":
+		reasonText = "登录态失效或主机权限被收回"
+	case "server_shutdown":
+		reasonText = "服务更新或重启导致会话中断（录屏已自动保存）"
+	case "server_restarted":
+		reasonText = "服务更新或重启导致在线会话中断"
+	default:
+		if effectiveStatus == "timeout" {
+			reasonText = "会话连接超时"
+		}
+	}
+
+	return effectiveStatus, getStatusText(effectiveStatus), reasonText
 }
 
 func getRiskLevelText(level string) string {

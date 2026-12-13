@@ -106,6 +106,8 @@
 </template>
 
 <script setup lang="ts">
+import { toRef } from 'vue'
+import { preferenceField, useKubernetesPreferences } from '../composables/useKubernetesPreferences'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Key, View, Delete } from '@element-plus/icons-vue'
@@ -138,6 +140,7 @@ const searchKeyword = ref('')
 const selectedNamespace = ref('default')
 const roleList = ref<NamespaceRole[]>([])
 const namespaces = ref<Namespace[]>([])
+const pagePreferences = useKubernetesPreferences({ page: 'namespace-roles', cluster: toRef(props, 'clusterId'), namespace: selectedNamespace, namespaceDefault: 'default', fields: { searchKeyword: preferenceField(searchKeyword, { session: true }) } })
 
 // 过滤后的角色列表
 const filteredRoles = computed(() => {

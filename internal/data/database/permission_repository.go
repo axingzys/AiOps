@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -16,15 +17,17 @@ type permissionRepo struct {
 }
 
 type databasePermissionRow struct {
-	ID           uint
-	RoleID       uint
-	RoleName     string
-	RoleCode     string
-	InstanceID   uint
-	InstanceName string
-	Permissions  uint
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	DatabaseScope string
+	DatabaseNames string
+	ID            uint
+	RoleID        uint
+	RoleName      string
+	RoleCode      string
+	InstanceID    uint
+	InstanceName  string
+	Permissions   uint
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 func NewDatabasePermissionRepo(db *gorm.DB) dbbiz.DatabasePermissionRepo {
@@ -33,7 +36,14 @@ func NewDatabasePermissionRepo(db *gorm.DB) dbbiz.DatabasePermissionRepo {
 
 func (r *permissionRepo) HasAnyRules(ctx context.Context) (bool, error) {
 	var count int64
-	if err := r.db.WithContext(ctx).Model(&dbbiz.DatabaseInstancePermission{}).Count(&count).Error; err != nil {
+	err := r.db.WithContext(ctx).
+		Table("database_instance_permissions AS p").
+		Joins("JOIN sys_role AS r ON r.id = p.role_id AND r.status = 1 AND r.deleted_at IS NULL").
+		Joins("JOIN database_instances AS i ON i.id = p.instance_id AND i.deleted_at IS NULL").
+		Where("p.deleted_at IS NULL").
+		Limit(1).
+		Count(&count).Error
+	if err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -47,6 +57,7 @@ func (r *permissionRepo) IsAdmin(ctx context.Context, userID uint) (bool, error)
 	err := r.db.WithContext(ctx).
 		Table("sys_user_role AS ur").
 		Joins("JOIN sys_role AS r ON ur.role_id = r.id").
+		Joins("JOIN sys_user AS u ON ur.user_id = u.id AND u.status = 1 AND u.deleted_at IS NULL").
 		Where("ur.user_id = ? AND r.code = ? AND r.status = 1 AND r.deleted_at IS NULL", userID, "admin").
 		Count(&count).Error
 	return count > 0, err
@@ -69,6 +80,7 @@ func (r *permissionRepo) GetUserInstancePermissions(ctx context.Context, userID,
 		Table("database_instance_permissions AS p").
 		Joins("JOIN sys_user_role AS ur ON p.role_id = ur.role_id").
 		Joins("JOIN sys_role AS r ON ur.role_id = r.id").
+		Joins("JOIN sys_user AS u ON ur.user_id = u.id AND u.status = 1 AND u.deleted_at IS NULL").
 		Where("ur.user_id = ? AND p.instance_id = ? AND p.deleted_at IS NULL AND r.status = 1 AND r.deleted_at IS NULL", userID, instanceID).
 		Pluck("p.permissions", &permissions).Error
 	if err != nil {
@@ -82,6 +94,14 @@ func (r *permissionRepo) GetUserInstancePermissions(ctx context.Context, userID,
 }
 
 func (r *permissionRepo) GetUserAccessibleInstanceIDs(ctx context.Context, userID uint, required uint) ([]uint, error) {
+	return r.getUserAccessibleInstanceIDs(ctx, userID, required, false)
+}
+
+func (r *permissionRepo) GetUserAccessibleWholeInstanceIDs(ctx context.Context, userID uint, required uint) ([]uint, error) {
+	return r.getUserAccessibleInstanceIDs(ctx, userID, required, true)
+}
+
+func (r *permissionRepo) getUserAccessibleInstanceIDs(ctx context.Context, userID uint, required uint, wholeInstance bool) ([]uint, error) {
 	if userID == 0 {
 		return nil, nil
 	}
@@ -101,7 +121,12 @@ func (r *permissionRepo) GetUserAccessibleInstanceIDs(ctx context.Context, userI
 		Table("database_instance_permissions AS p").
 		Joins("JOIN sys_user_role AS ur ON p.role_id = ur.role_id").
 		Joins("JOIN sys_role AS r ON ur.role_id = r.id").
+		Joins("JOIN sys_user AS u ON ur.user_id = u.id AND u.status = 1 AND u.deleted_at IS NULL").
 		Where("ur.user_id = ? AND p.deleted_at IS NULL AND r.status = 1 AND r.deleted_at IS NULL", userID)
+	if wholeInstance {
+		query = query.Joins("JOIN database_instances AS i ON i.id = p.instance_id AND i.deleted_at IS NULL").
+			Where("(i.db_type <> ? OR p.database_scope = ?)", dbbiz.DBTypePostgreSQL, "all")
+	}
 	if required > 0 {
 		query = query.Where("(p.permissions & ?) > 0", required)
 	} else {
@@ -176,7 +201,7 @@ func (r *permissionRepo) permissionVOQuery(ctx context.Context) *gorm.DB {
 	return r.db.WithContext(ctx).
 		Table("database_instance_permissions AS p").
 		Select(`p.id, p.role_id, r.name AS role_name, r.code AS role_code,
-			p.instance_id, i.name AS instance_name, p.permissions, p.created_at, p.updated_at`).
+			p.instance_id, i.name AS instance_name, p.permissions, p.database_scope, p.database_names, p.created_at, p.updated_at`).
 		Joins("LEFT JOIN sys_role AS r ON p.role_id = r.id").
 		Joins("LEFT JOIN database_instances AS i ON p.instance_id = i.id AND i.deleted_at IS NULL").
 		Where("p.deleted_at IS NULL")
@@ -194,16 +219,20 @@ func (r *permissionRepo) scanPermissionVO(query *gorm.DB) (*dbbiz.DatabaseInstan
 }
 
 func databasePermissionRowToVO(item databasePermissionRow) *dbbiz.DatabaseInstancePermissionVO {
+	var names []string
+	_ = json.Unmarshal([]byte(item.DatabaseNames), &names)
 	return &dbbiz.DatabaseInstancePermissionVO{
-		ID:           item.ID,
-		RoleID:       item.RoleID,
-		RoleName:     item.RoleName,
-		RoleCode:     item.RoleCode,
-		InstanceID:   item.InstanceID,
-		InstanceName: item.InstanceName,
-		Permissions:  item.Permissions,
-		CreatedAt:    item.CreatedAt.Format("2006-01-02 15:04:05"),
-		UpdatedAt:    item.UpdatedAt.Format("2006-01-02 15:04:05"),
+		DatabaseScope: item.DatabaseScope,
+		DatabaseNames: names,
+		ID:            item.ID,
+		RoleID:        item.RoleID,
+		RoleName:      item.RoleName,
+		RoleCode:      item.RoleCode,
+		InstanceID:    item.InstanceID,
+		InstanceName:  item.InstanceName,
+		Permissions:   item.Permissions,
+		CreatedAt:     item.CreatedAt.Format("2006-01-02 15:04:05"),
+		UpdatedAt:     item.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}
 }
 
@@ -245,9 +274,11 @@ func (r *permissionRepo) Upsert(ctx context.Context, item *dbbiz.DatabaseInstanc
 		Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "role_id"}, {Name: "instance_id"}},
 			DoUpdates: clause.Assignments(map[string]any{
-				"permissions": item.Permissions,
-				"updated_at":  now,
-				"deleted_at":  nil,
+				"permissions":    item.Permissions,
+				"database_scope": item.DatabaseScope,
+				"database_names": item.DatabaseNames,
+				"updated_at":     now,
+				"deleted_at":     nil,
 			}),
 		}).
 		Create(item).Error
@@ -255,4 +286,14 @@ func (r *permissionRepo) Upsert(ctx context.Context, item *dbbiz.DatabaseInstanc
 
 func (r *permissionRepo) Delete(ctx context.Context, id uint) error {
 	return r.db.WithContext(ctx).Delete(&dbbiz.DatabaseInstancePermission{}, id).Error
+}
+
+func (r *permissionRepo) GetUserDatabaseGrants(ctx context.Context, userID, instanceID uint) ([]*dbbiz.DatabaseInstancePermission, error) {
+	var items []*dbbiz.DatabaseInstancePermission
+	err := r.db.WithContext(ctx).Table("database_instance_permissions AS p").Select("p.*").
+		Joins("JOIN sys_user_role AS ur ON p.role_id = ur.role_id").
+		Joins("JOIN sys_role AS r ON ur.role_id = r.id").
+		Joins("JOIN sys_user AS u ON ur.user_id = u.id AND u.status = 1 AND u.deleted_at IS NULL").
+		Where("ur.user_id = ? AND p.instance_id = ? AND p.deleted_at IS NULL AND r.status = 1 AND r.deleted_at IS NULL", userID, instanceID).Scan(&items).Error
+	return items, err
 }

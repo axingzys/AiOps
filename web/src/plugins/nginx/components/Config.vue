@@ -28,12 +28,21 @@
       <div class="search-inputs">
         <el-select v-model="filterForm.type" placeholder="数据源类型" clearable class="search-input">
           <el-option label="主机Nginx" value="host" />
-          <el-option label="K8s Ingress (暂不支持)" value="k8s_ingress" disabled />
+          <el-option label="K8s Ingress" value="k8s_ingress" />
         </el-select>
         <el-select v-model="filterForm.status" placeholder="状态" clearable class="search-input-xs">
           <el-option label="启用" :value="1" />
           <el-option label="禁用" :value="0" />
         </el-select>
+        <el-select v-model="filterForm.clusterId" placeholder="K8s 集群" clearable filterable class="search-input" :disabled="filterForm.type === 'host'">
+          <el-option
+            v-for="cluster in clusters"
+            :key="cluster.ID || cluster.id"
+            :label="cluster.name"
+            :value="cluster.ID || cluster.id"
+          />
+        </el-select>
+        <el-input v-model="filterForm.namespace" placeholder="Namespace" clearable class="search-input-xs" :disabled="filterForm.type === 'host'" />
       </div>
       <div class="search-actions">
         <el-button class="black-button" @click="loadData">查询</el-button>
@@ -62,9 +71,29 @@
             />
           </template>
         </el-table-column>
+        <el-table-column label="健康" width="110" align="center">
+          <template #default="{ row }">
+            <el-tag :type="healthTagType(row)" effect="dark">{{ healthText(row) }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="采集间隔" prop="collectInterval" width="100" align="center">
           <template #default="{ row }">
             {{ row.collectInterval }}秒
+          </template>
+        </el-table-column>
+        <el-table-column label="最近采集" prop="lastCollectAt" width="180">
+          <template #default="{ row }">
+            {{ formatTime(row.lastCollectAt) || '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="最近入库" prop="lastCollectLogs" width="100" align="right">
+          <template #default="{ row }">
+            {{ row.lastCollectLogs || 0 }}
+          </template>
+        </el-table-column>
+        <el-table-column label="最近错误" prop="lastError" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span :class="{ 'error-text': row.lastError }">{{ row.lastError || '-' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="创建时间" prop="createdAt" width="180">
@@ -72,9 +101,19 @@
             {{ formatTime(row.createdAt) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="100" fixed="right" align="center">
+        <el-table-column label="操作" width="180" fixed="right" align="center">
           <template #default="{ row }">
             <div class="action-btns">
+              <el-tooltip content="立即采集" placement="top">
+                <el-button link type="success" @click="handleCollect(row)" class="action-btn" :disabled="row.status !== 1">
+                  <el-icon :size="18"><VideoPlay /></el-icon>
+                </el-button>
+              </el-tooltip>
+              <el-tooltip content="健康详情" placement="top">
+                <el-button link type="info" @click="handleHealth(row)" class="action-btn">
+                  <el-icon :size="18"><View /></el-icon>
+                </el-button>
+              </el-tooltip>
               <el-tooltip content="编辑" placement="top">
                 <el-button link type="primary" @click="handleEdit(row)" class="action-btn">
                   <el-icon :size="18"><Edit /></el-icon>
@@ -135,7 +174,7 @@
             <el-form-item label="类型" prop="type">
               <el-select v-model="formData.type" placeholder="请选择数据源类型" style="width: 100%">
                 <el-option label="主机Nginx" value="host" />
-                <el-option label="K8s Ingress (暂不支持)" value="k8s_ingress" disabled />
+                <el-option label="K8s Ingress" value="k8s_ingress" />
               </el-select>
             </el-form-item>
 
@@ -288,22 +327,141 @@
               />
             </div>
 
-            <div class="feature-item disabled-feature">
+            <div class="feature-item session-feature">
               <div class="feature-info">
                 <div class="feature-title">
                   <el-icon><User /></el-icon>
                   <span>会话跟踪</span>
-                  <el-tag size="small" type="info" effect="plain">暂未开放</el-tag>
+                  <el-tag size="small" type="success" effect="plain">已开放</el-tag>
                 </div>
-                <div class="feature-desc">跟踪用户会话，用于更精确的 UV 统计</div>
+                <div class="feature-desc">按访客连续请求生成会话，用于真实新老访客、跳出率和访问路径分析</div>
+                <div v-if="formData.sessionEnabled" class="session-settings">
+                  <span class="session-setting-label">超时</span>
+                  <el-input-number
+                    v-model="formData.sessionTimeoutMinutes"
+                    :min="5"
+                    :max="1440"
+                    :step="5"
+                    size="small"
+                    controls-position="right"
+                  />
+                  <span class="session-setting-unit">分钟</span>
+                  <el-select v-model="formData.visitorKeyStrategy" size="small" style="width: 160px">
+                    <el-option label="IP + User-Agent" value="ip_ua" />
+                    <el-option label="仅 IP" value="ip" />
+                    <el-option label="Header/Cookie" value="custom" />
+                  </el-select>
+                  <el-input
+                    v-if="formData.visitorKeyStrategy === 'custom'"
+                    v-model="formData.visitorKeyHeader"
+                    size="small"
+                    placeholder="Header 名，例如 X-Visitor-ID"
+                    style="width: 210px"
+                  />
+                  <el-input
+                    v-if="formData.visitorKeyStrategy === 'custom'"
+                    v-model="formData.visitorKeyCookie"
+                    size="small"
+                    placeholder="Cookie 名，例如 sid"
+                    style="width: 190px"
+                  />
+                </div>
               </div>
               <el-switch
                 v-model="formData.sessionEnabled"
-                disabled
                 inline-prompt
                 active-text="开"
                 inactive-text="关"
+                style="--el-switch-on-color: #000; --el-switch-off-color: #dcdfe6"
               />
+            </div>
+
+            <div class="feature-item">
+              <div class="feature-info">
+                <div class="feature-title">
+                  <el-icon><Platform /></el-icon>
+                  <span>真实 IP 提取</span>
+                  <el-tag size="small" type="success" effect="plain">P2</el-tag>
+                </div>
+                <div class="feature-desc">从 CDN / 代理 Header 中提取真实访客 IP，影响 UV、Geo、Top IP、安全分析和会话识别</div>
+                <div v-if="formData.realIpEnabled" class="advanced-settings">
+                  <el-input
+                    v-model="formData.realIpHeaderPriority"
+                    placeholder="Header 优先级，逗号分隔"
+                    size="small"
+                  />
+                  <el-select v-model="formData.realIpXffMode" size="small" style="width: 160px">
+                    <el-option label="首个非可信代理" value="first_untrusted" />
+                    <el-option label="首个 IP" value="first" />
+                  </el-select>
+                  <el-input
+                    v-model="formData.trustedProxyCidrs"
+                    type="textarea"
+                    :rows="2"
+                    placeholder="可信代理 CIDR，逗号或换行分隔"
+                  />
+                </div>
+              </div>
+              <el-switch
+                v-model="formData.realIpEnabled"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                style="--el-switch-on-color: #000; --el-switch-off-color: #dcdfe6"
+              />
+            </div>
+
+            <div class="feature-item">
+              <div class="feature-info">
+                <div class="feature-title">
+                  <el-icon><Delete /></el-icon>
+                  <span>保留策略自动清理</span>
+                  <el-tag size="small" type="success" effect="plain">审计</el-tag>
+                </div>
+                <div class="feature-desc">按保留天数定期清理明细、任务、失败样例和导出审计，执行记录可在采集任务页查看</div>
+                <div class="advanced-settings">
+                  <div class="inline-switches">
+                    <el-checkbox v-model="formData.retentionAutoCleanupEnabled">启用自动清理</el-checkbox>
+                  </div>
+                  <div v-if="formData.retentionAutoCleanupEnabled" class="session-settings">
+                    <span class="session-setting-label">保留</span>
+                    <el-input-number v-model="formData.retentionDays" :min="1" :max="3650" size="small" controls-position="right" />
+                    <span class="session-setting-unit">天</span>
+                    <span class="session-setting-label">间隔</span>
+                    <el-input-number
+                      v-model="formData.retentionCleanupIntervalHour"
+                      :min="1"
+                      :max="720"
+                      size="small"
+                      controls-position="right"
+                    />
+                    <span class="session-setting-unit">小时</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="feature-item">
+              <div class="feature-info">
+                <div class="feature-title">
+                  <el-icon><View /></el-icon>
+                  <span>日志展示脱敏</span>
+                  <el-tag size="small" type="warning" effect="plain">安全</el-tag>
+                </div>
+                <div class="feature-desc">访问明细、会话列表和访问路径展示时隐藏 IP 尾段与敏感 Query 参数，不影响原始采集入库</div>
+                <div class="advanced-settings">
+                  <div class="inline-switches">
+                    <el-checkbox v-model="formData.maskIpEnabled">IP 脱敏</el-checkbox>
+                    <el-checkbox v-model="formData.maskQueryEnabled">Query 参数脱敏</el-checkbox>
+                  </div>
+                  <el-input
+                    v-if="formData.maskQueryEnabled"
+                    v-model="formData.sensitiveQueryKeys"
+                    placeholder="敏感参数名，逗号分隔。默认已包含 token/password/sign/code/phone/email 等"
+                    size="small"
+                  />
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -318,6 +476,64 @@
         </div>
       </template>
     </el-dialog>
+
+    <el-drawer v-model="healthVisible" title="数据源健康" size="520px">
+      <div v-loading="healthLoading">
+        <template v-if="currentHealth">
+          <el-alert
+            v-if="currentHealth.lastError"
+            :title="currentHealth.lastError"
+            type="warning"
+            show-icon
+            :closable="false"
+            class="health-alert"
+          />
+          <el-descriptions :column="1" border>
+            <el-descriptions-item label="数据源">{{ currentHealth.sourceName }}</el-descriptions-item>
+            <el-descriptions-item label="健康状态">
+              <el-tag :type="healthStatusTagType(currentHealth.status)" effect="dark">
+                {{ healthStatusText(currentHealth.status) }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="最近采集">{{ formatTime(currentHealth.lastCollectAt) || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="最近成功">{{ formatTime(currentHealth.lastSuccessAt) || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="最近失败">{{ formatTime(currentHealth.lastFailureAt) || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="连续失败">{{ currentHealth.consecutiveFailures }}</el-descriptions-item>
+            <el-descriptions-item label="读取字节">{{ formatBytes(currentHealth.lastBytesRead) }}</el-descriptions-item>
+            <el-descriptions-item label="读取/解析/入库">
+              {{ currentHealth.lastLineTotal }}/{{ currentHealth.lastLineParsed }}/{{ currentHealth.lastLineInserted }}
+            </el-descriptions-item>
+            <el-descriptions-item label="重复/失败">
+              {{ currentHealth.lastLineDuplicate }}/{{ currentHealth.lastLineFailed }}
+            </el-descriptions-item>
+            <el-descriptions-item label="解析失败率">
+              {{ (currentHealth.parseFailureRate * 100).toFixed(2) }}%
+            </el-descriptions-item>
+            <el-descriptions-item label="文件大小">{{ formatBytes(currentHealth.logFileSize) }}</el-descriptions-item>
+            <el-descriptions-item label="当前 offset">{{ currentHealth.currentOffset }}</el-descriptions-item>
+            <el-descriptions-item label="当前 inode">{{ currentHealth.currentInode }}</el-descriptions-item>
+            <el-descriptions-item label="采集延迟">{{ currentHealth.collectDelaySeconds }}s</el-descriptions-item>
+            <el-descriptions-item label="下次采集">{{ formatTime(currentHealth.nextCollectAt) || '-' }}</el-descriptions-item>
+          </el-descriptions>
+          <div v-if="currentHealth.checkpoints?.length" class="checkpoint-section">
+            <div class="section-title">采集 Checkpoint</div>
+            <el-table :data="currentHealth.checkpoints" size="small" border max-height="260">
+              <el-table-column label="来源" prop="sourceIdentity" min-width="180" show-overflow-tooltip />
+              <el-table-column label="对象" prop="filePath" min-width="220" show-overflow-tooltip />
+              <el-table-column label="Offset" prop="lastOffset" width="110" align="right" />
+              <el-table-column label="大小" width="100" align="right">
+                <template #default="{ row }">{{ formatBytes(row.fileSize) }}</template>
+              </el-table-column>
+              <el-table-column label="inode" prop="fileInode" width="100" align="right" />
+              <el-table-column label="最近采集" width="160">
+                <template #default="{ row }">{{ formatTime(row.lastCollectAt) || '-' }}</template>
+              </el-table-column>
+              <el-table-column label="最后行 Hash" prop="lastLineHash" width="150" show-overflow-tooltip />
+            </el-table>
+          </div>
+        </template>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -325,13 +541,16 @@
 import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
-import { Setting, Plus, Refresh, InfoFilled, Monitor, Platform, Timer, Operation, Location, User, Edit, Delete } from '@element-plus/icons-vue'
+import { Setting, Plus, Refresh, InfoFilled, Monitor, Platform, Timer, Operation, Location, User, Edit, Delete, VideoPlay, View } from '@element-plus/icons-vue'
 import {
   getNginxSources,
   createNginxSource,
   updateNginxSource,
   deleteNginxSource,
+  collectNginxSource,
+  getNginxSourceHealth,
   type NginxSource,
+  type NginxSourceHealth,
 } from '@/api/nginx'
 import { getHostList } from '@/api/host'
 import { getClusterList } from '@/api/kubernetes'
@@ -339,15 +558,20 @@ import { getClusterList } from '@/api/kubernetes'
 const loading = ref(false)
 const submitLoading = ref(false)
 const dialogVisible = ref(false)
+const healthVisible = ref(false)
+const healthLoading = ref(false)
 const isEdit = ref(false)
 const tableData = ref<NginxSource[]>([])
 const hosts = ref<any[]>([])
 const clusters = ref<any[]>([])
 const formRef = ref<FormInstance>()
+const currentHealth = ref<NginxSourceHealth | null>(null)
 
 const filterForm = ref({
   type: '',
   status: undefined as number | undefined,
+  clusterId: undefined as number | undefined,
+  namespace: '',
 })
 
 const pagination = ref({
@@ -371,8 +595,21 @@ const defaultFormData: NginxSource = {
   k8sContainerName: 'controller',
   geoEnabled: true,
   sessionEnabled: false,
+  sessionTimeoutMinutes: 30,
+  visitorKeyStrategy: 'ip_ua',
+  visitorKeyHeader: '',
+  visitorKeyCookie: '',
+  realIpEnabled: true,
+  realIpHeaderPriority: 'CF-Connecting-IP, True-Client-IP, X-Real-IP, X-Client-IP, X-Forwarded-For, remote_addr',
+  realIpXffMode: 'first_untrusted',
+  trustedProxyCidrs: '',
+  maskIpEnabled: false,
+  maskQueryEnabled: false,
+  sensitiveQueryKeys: '',
   collectInterval: 60,
   retentionDays: 30,
+  retentionAutoCleanupEnabled: false,
+  retentionCleanupIntervalHour: 24,
 }
 
 const formData = ref<NginxSource>({ ...defaultFormData })
@@ -407,6 +644,12 @@ const loadData = async () => {
     if (filterForm.value.status !== undefined) {
       params.status = filterForm.value.status
     }
+    if (filterForm.value.clusterId) {
+      params.clusterId = filterForm.value.clusterId
+    }
+    if (filterForm.value.namespace) {
+      params.namespace = filterForm.value.namespace
+    }
 
     const res = await getNginxSources(params)
     // request.ts 拦截器已解包响应，直接返回 data
@@ -425,6 +668,8 @@ const handleReset = () => {
   filterForm.value = {
     type: '',
     status: undefined,
+    clusterId: undefined,
+    namespace: '',
   }
   pagination.value.page = 1
   loadData()
@@ -440,7 +685,23 @@ const handleAdd = () => {
 // 编辑
 const handleEdit = (row: NginxSource) => {
   isEdit.value = true
-  formData.value = { ...row }
+  formData.value = {
+    ...defaultFormData,
+    ...row,
+    sessionTimeoutMinutes: row.sessionTimeoutMinutes || 30,
+    visitorKeyStrategy: row.visitorKeyStrategy || 'ip_ua',
+    visitorKeyHeader: row.visitorKeyHeader || '',
+    visitorKeyCookie: row.visitorKeyCookie || '',
+    realIpEnabled: row.realIpEnabled !== false,
+    realIpHeaderPriority: row.realIpHeaderPriority || defaultFormData.realIpHeaderPriority,
+    realIpXffMode: row.realIpXffMode || 'first_untrusted',
+    trustedProxyCidrs: row.trustedProxyCidrs || '',
+    maskIpEnabled: !!row.maskIpEnabled,
+    maskQueryEnabled: !!row.maskQueryEnabled,
+    sensitiveQueryKeys: row.sensitiveQueryKeys || '',
+    retentionAutoCleanupEnabled: !!row.retentionAutoCleanupEnabled,
+    retentionCleanupIntervalHour: row.retentionCleanupIntervalHour || 24,
+  }
   dialogVisible.value = true
 }
 
@@ -453,6 +714,31 @@ const handleStatusChange = async (row: NginxSource) => {
     console.error('状态更新失败:', error)
     ElMessage.error('状态更新失败')
     row.status = row.status === 1 ? 0 : 1
+  }
+}
+
+const handleCollect = async (row: NginxSource) => {
+  try {
+    await collectNginxSource(row.id!)
+    ElMessage.success('已完成采集')
+    loadData()
+  } catch (error) {
+    console.error('采集失败:', error)
+    ElMessage.error('采集失败')
+  }
+}
+
+const handleHealth = async (row: NginxSource) => {
+  healthVisible.value = true
+  healthLoading.value = true
+  currentHealth.value = null
+  try {
+    currentHealth.value = await getNginxSourceHealth(row.id!)
+  } catch (error) {
+    console.error('获取健康状态失败:', error)
+    ElMessage.error('获取健康状态失败')
+  } finally {
+    healthLoading.value = false
   }
 }
 
@@ -533,6 +819,52 @@ const loadClusters = async () => {
   } catch (error) {
     console.error('获取集群列表失败:', error)
   }
+}
+
+const healthText = (row: NginxSource) => {
+  if (row.status === 0) return '已禁用'
+  if (row.lastError) return '异常'
+  if (!row.lastCollectAt) return '未采集'
+  const last = new Date(row.lastCollectAt).getTime()
+  const interval = (row.collectInterval || 60) * 2 * 1000
+  if (Date.now() - last > interval) return '延迟'
+  return '正常'
+}
+
+const healthTagType = (row: NginxSource) => {
+  const text = healthText(row)
+  if (text === '正常') return 'success'
+  if (text === '异常') return 'danger'
+  if (text === '延迟' || text === '未采集') return 'warning'
+  return 'info'
+}
+
+const healthStatusText = (status: string) => {
+  const map: Record<string, string> = {
+    healthy: '正常',
+    warning: '告警',
+    failed: '失败',
+    stale: '采集延迟',
+    disabled: '已禁用',
+    running: '采集中',
+  }
+  return map[status] || status
+}
+
+const healthStatusTagType = (status: string) => {
+  if (status === 'healthy') return 'success'
+  if (status === 'failed') return 'danger'
+  if (status === 'warning' || status === 'stale') return 'warning'
+  if (status === 'running') return 'primary'
+  return 'info'
+}
+
+const formatBytes = (bytes?: number) => {
+  if (!bytes) return '0 B'
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(2)} KB`
+  return `${bytes} B`
 }
 </script>
 
@@ -696,6 +1028,25 @@ const loadClusters = async () => {
   transform: scale(1.1);
 }
 
+.error-text {
+  color: #f56c6c;
+}
+
+.health-alert {
+  margin-bottom: 16px;
+}
+
+.checkpoint-section {
+  margin-top: 14px;
+}
+
+.checkpoint-section .section-title {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+}
+
 .pagination-wrapper {
   margin-top: 16px;
   display: flex;
@@ -844,13 +1195,40 @@ const loadClusters = async () => {
   line-height: 1.5;
 }
 
-.disabled-feature {
-  opacity: 0.6;
+.session-settings {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
 }
 
-.disabled-feature:hover {
-  border-color: #ebeef5;
-  background: #fafafa;
+.session-settings .el-input-number {
+  width: 120px;
+}
+
+.advanced-settings {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) auto;
+  gap: 8px;
+  margin-top: 10px;
+  max-width: 620px;
+}
+
+.advanced-settings .el-textarea {
+  grid-column: 1 / -1;
+}
+
+.inline-switches {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.session-setting-label,
+.session-setting-unit {
+  font-size: 12px;
+  color: #606266;
 }
 
 /* 对话框底部 */

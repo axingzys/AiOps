@@ -318,7 +318,16 @@ CREATE TABLE IF NOT EXISTS `hosts` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `name` varchar(100) NOT NULL COMMENT '主机名称',
   `group_id` bigint unsigned COMMENT '所属组ID',
-  `type` varchar(20) DEFAULT 'self' COMMENT '主机类型 self:自建 cloud:云实例',
+  `type` varchar(20) DEFAULT 'self' COMMENT '资源来源 self:自建 cloud:云平台',
+  `machine_type` varchar(20) NOT NULL DEFAULT 'unknown' COMMENT '资源形态 physical:物理机 virtual:虚拟机 unknown:待识别',
+  `machine_type_source` varchar(20) NOT NULL DEFAULT 'unknown' COMMENT '形态判定来源 manual/cloud/virtualization/agent/unknown',
+  `machine_type_locked` tinyint(1) NOT NULL DEFAULT 0 COMMENT '是否锁定人工判定',
+  `machine_type_confidence` int NOT NULL DEFAULT 0 COMMENT '形态判定置信度0-100',
+  `machine_type_detected_at` datetime(3) DEFAULT NULL COMMENT '最近形态判定时间',
+  `machine_type_evidence` text COMMENT '最近形态判定证据JSON',
+  `machine_type_conflict` tinyint(1) NOT NULL DEFAULT 0 COMMENT '自动证据是否与当前判定冲突',
+  `machine_type_conflict_message` varchar(500) COMMENT '形态判定冲突说明',
+  `virtualization_vendor` varchar(64) COMMENT '虚拟化厂商或技术',
   `cloud_provider` varchar(50) COMMENT '云厂商',
   `cloud_instance_id` varchar(100) COMMENT '云实例ID',
   `cloud_account_id` bigint unsigned COMMENT '云账户ID',
@@ -330,6 +339,10 @@ CREATE TABLE IF NOT EXISTS `hosts` (
   `management_mode` varchar(20) DEFAULT 'ssh' COMMENT '管理方式 ssh/winrm/agent/none',
   `management_port` int DEFAULT 22 COMMENT '管理端口',
   `management_credential_id` bigint unsigned COMMENT '管理凭证ID',
+  `collection_mode_explicit` tinyint(1) NOT NULL DEFAULT 0,
+  `winrm_port` int DEFAULT NULL,
+  `winrm_credential_id` bigint unsigned DEFAULT NULL,
+  `ssh_access_enabled` tinyint(1) DEFAULT NULL,
   `desktop_enabled` tinyint(1) DEFAULT 0 COMMENT '是否启用桌面访问',
   `desktop_protocol` varchar(20) DEFAULT 'rdp' COMMENT '桌面协议 rdp',
   `desktop_port` int DEFAULT 3389 COMMENT '桌面端口',
@@ -372,6 +385,9 @@ CREATE TABLE IF NOT EXISTS `hosts` (
   KEY `idx_group_id` (`group_id`),
   KEY `idx_ip` (`ip`),
   KEY `idx_status` (`status`),
+  KEY `idx_hosts_machine_type` (`machine_type`),
+  KEY `idx_hosts_machine_type_locked` (`machine_type_locked`),
+  KEY `idx_hosts_machine_type_conflict` (`machine_type_conflict`),
   KEY `idx_deleted_at` (`deleted_at`),
   CONSTRAINT `fk_hosts_group` FOREIGN KEY (`group_id`) REFERENCES `asset_group` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -388,6 +404,7 @@ CREATE TABLE IF NOT EXISTS `asset_agents` (
   `version` varchar(50) COMMENT 'Agent版本',
   `status` varchar(32) DEFAULT 'pending' COMMENT 'Agent状态',
   `listen_port` int DEFAULT 19100 COMMENT 'Agent监听端口',
+  `last_endpoint` varchar(255) DEFAULT '' COMMENT '最近可用访问地址',
   `install_path` varchar(255) COMMENT '安装目录',
   `service_name` varchar(64) COMMENT '服务名',
   `install_progress` int DEFAULT 0 COMMENT '安装进度',
@@ -439,11 +456,40 @@ CREATE TABLE IF NOT EXISTS `asset_host_inventory` (
   `disks_json` json COMMENT '磁盘详情',
   `top_processes_json` json COMMENT '进程快照',
   `listening_ports_json` json COMMENT '监听端口快照',
+  `watch_results_json` json COMMENT '关键进程端口监控结果',
   `config_summary_json` json COMMENT '配置摘要',
+  `machine_identity_json` json COMMENT '机器形态识别证据',
   `collected_at` datetime COMMENT '采集时间',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_asset_host_inventory_host_id` (`host_id`),
   KEY `idx_asset_host_inventory_deleted_at` (`deleted_at`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 主机机器形态识别证据历史
+CREATE TABLE IF NOT EXISTS `host_machine_identity_events` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `host_id` bigint unsigned NOT NULL COMMENT '主机ID',
+  `machine_type` varchar(20) NOT NULL COMMENT '观测到的资源形态',
+  `source` varchar(20) NOT NULL COMMENT '证据来源',
+  `confidence` int NOT NULL DEFAULT 0 COMMENT '置信度0-100',
+  `virtualization_vendor` varchar(64) DEFAULT NULL COMMENT '虚拟化厂商或技术',
+  `detector_version` varchar(64) DEFAULT NULL COMMENT '识别器版本',
+  `evidence_json` text COMMENT '识别证据JSON',
+  `applied` tinyint(1) NOT NULL DEFAULT 0 COMMENT '是否更新当前判定',
+  `conflict` tinyint(1) NOT NULL DEFAULT 0 COMMENT '是否与当前判定冲突',
+  `decision_reason` varchar(500) DEFAULT NULL COMMENT '判定说明',
+  `observed_at` datetime(3) NOT NULL COMMENT '观测时间',
+  `operator_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '操作人ID，0为系统',
+  PRIMARY KEY (`id`),
+  KEY `idx_host_machine_identity_events_deleted_at` (`deleted_at`),
+  KEY `idx_host_machine_identity_events_host_id` (`host_id`),
+  KEY `idx_host_machine_identity_events_source` (`source`),
+  KEY `idx_host_machine_identity_events_applied` (`applied`),
+  KEY `idx_host_machine_identity_events_conflict` (`conflict`),
+  KEY `idx_host_machine_identity_events_observed_at` (`observed_at`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 云账户表
@@ -462,6 +508,298 @@ CREATE TABLE IF NOT EXISTS `cloud_accounts` (
   PRIMARY KEY (`id`),
   KEY `idx_provider` (`provider`),
   KEY `idx_deleted_at` (`deleted_at`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 云资源账单快照表
+CREATE TABLE IF NOT EXISTS `cloud_bill_records` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `cloud_account_id` bigint unsigned NOT NULL,
+	`amap_billing_source_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '高德费用数据源ID；云账号账单为0',
+  `provider` varchar(32) NOT NULL,
+  `billing_month` char(7) NOT NULL,
+  `billing_date` char(10) DEFAULT NULL,
+  `billing_date_end` char(10) DEFAULT NULL,
+  `billing_date_count` int NOT NULL DEFAULT 0,
+  `payment_time` varchar(40) NOT NULL DEFAULT '',
+  `provider_record_id` varchar(255) NOT NULL DEFAULT '',
+  `sub_order_id` varchar(255) NOT NULL DEFAULT '',
+  `record_key` char(64) NOT NULL,
+  `source_record_id` varchar(255) DEFAULT NULL,
+  `product_code` varchar(100) DEFAULT NULL,
+  `product_name` varchar(255) DEFAULT NULL,
+  `product_type` varchar(255) DEFAULT NULL,
+  `region` varchar(100) DEFAULT NULL,
+  `region_name` varchar(255) DEFAULT NULL,
+  `resource_id` varchar(255) DEFAULT NULL,
+  `resource_name` varchar(255) DEFAULT NULL,
+  `billing_item` varchar(255) DEFAULT NULL,
+  `payment_mode` varchar(100) DEFAULT NULL,
+  `charge_type` varchar(255) DEFAULT NULL,
+  `project_name` varchar(255) DEFAULT NULL,
+	`cost_center` varchar(255) DEFAULT NULL,
+	`data_quality_status` varchar(32) DEFAULT NULL,
+	`data_quality_message` varchar(500) DEFAULT NULL,
+	`usage_quantity` decimal(24,8) NOT NULL DEFAULT 0,
+	`usage_unit` varchar(64) DEFAULT NULL,
+	`free_quota` decimal(24,8) NOT NULL DEFAULT 0,
+	`deduction_quantity` decimal(24,8) NOT NULL DEFAULT 0,
+	`balance_amount` decimal(20,8) NOT NULL DEFAULT 0,
+	`package_name` varchar(255) DEFAULT NULL,
+	`currency` varchar(16) NOT NULL DEFAULT 'CNY',
+  `amount` decimal(20,8) NOT NULL DEFAULT 0,
+  `original_amount` decimal(20,8) NOT NULL DEFAULT 0,
+  `discount_amount` decimal(20,8) NOT NULL DEFAULT 0,
+  `cash_amount` decimal(20,8) NOT NULL DEFAULT 0,
+  `usage_start_time` varchar(40) DEFAULT NULL,
+  `usage_end_time` varchar(40) DEFAULT NULL,
+  `service_period` varchar(64) DEFAULT NULL,
+  `service_period_unit` varchar(32) DEFAULT NULL,
+  `host_id` bigint unsigned DEFAULT NULL,
+  `raw_payload` longtext,
+  `synced_at` datetime(3) NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_cloud_bill_record_key` (`record_key`),
+  KEY `idx_cloud_bill_records_deleted_at` (`deleted_at`),
+  KEY `idx_cloud_bill_account_month` (`cloud_account_id`, `billing_month`),
+	KEY `idx_cloud_bill_amap_source_month` (`amap_billing_source_id`, `billing_month`),
+  KEY `idx_cloud_bill_provider_month` (`provider`, `billing_month`),
+  KEY `idx_cloud_bill_records_billing_date` (`billing_date`),
+  KEY `idx_cloud_bill_records_payment_time` (`payment_time`),
+  KEY `idx_cloud_bill_records_provider_record_id` (`provider_record_id`),
+  KEY `idx_cloud_bill_records_sub_order_id` (`sub_order_id`),
+  KEY `idx_cloud_bill_records_source_record_id` (`source_record_id`),
+  KEY `idx_cloud_bill_records_product_code` (`product_code`),
+  KEY `idx_cloud_bill_records_product_name` (`product_name`),
+  KEY `idx_cloud_bill_records_region` (`region`),
+  KEY `idx_cloud_bill_records_resource_id` (`resource_id`),
+  KEY `idx_cloud_bill_records_payment_mode` (`payment_mode`),
+  KEY `idx_cloud_bill_records_host_id` (`host_id`),
+  KEY `idx_cloud_bill_records_synced_at` (`synced_at`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 云费用同步任务表
+CREATE TABLE IF NOT EXISTS `cloud_bill_sync_jobs` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `cloud_account_id` bigint unsigned NOT NULL,
+	`amap_billing_source_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '高德费用数据源ID；云账号任务为0',
+  `provider` varchar(32) NOT NULL,
+  `billing_month` char(7) NOT NULL,
+  `trigger_type` varchar(32) NOT NULL,
+  `status` varchar(32) NOT NULL,
+  `record_count` bigint NOT NULL DEFAULT 0,
+  `started_at` datetime(3) NOT NULL,
+  `finished_at` datetime(3) DEFAULT NULL,
+  `error_message` varchar(1000) DEFAULT NULL,
+  `request_id` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_cloud_bill_sync_jobs_deleted_at` (`deleted_at`),
+  KEY `idx_cloud_bill_sync_account_month` (`cloud_account_id`, `billing_month`),
+	KEY `idx_cloud_bill_sync_amap_source_month` (`amap_billing_source_id`, `billing_month`),
+  KEY `idx_cloud_bill_sync_jobs_provider` (`provider`),
+  KEY `idx_cloud_bill_sync_jobs_status` (`status`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 高德开放平台费用数据源。该表只保存加密后的浏览器会话，不属于云资源账号。
+CREATE TABLE IF NOT EXISTS `amap_billing_sources` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `name` varchar(100) NOT NULL,
+  `authorization_reference` varchar(255) NOT NULL,
+  `encrypted_session_cookie` text NOT NULL,
+  `cookie_updated_at` datetime(3) DEFAULT NULL,
+  `cookie_expires_at` datetime(3) DEFAULT NULL,
+  `default_project_name` varchar(255) DEFAULT NULL,
+  `default_cost_center` varchar(255) DEFAULT NULL,
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `auto_sync_enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `last_verified_at` datetime(3) DEFAULT NULL,
+  `last_sync_at` datetime(3) DEFAULT NULL,
+	`last_probed_at` datetime(3) DEFAULT NULL,
+	`last_probe_summary` varchar(1000) DEFAULT NULL,
+  `last_error` varchar(1000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_amap_billing_sources_deleted_at` (`deleted_at`),
+  KEY `idx_amap_billing_sources_enabled` (`enabled`),
+  KEY `idx_amap_billing_sources_auto_sync` (`auto_sync_enabled`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 高德费用源按账期互斥锁。不会保存 Cookie 或账单原文。
+CREATE TABLE IF NOT EXISTS `amap_billing_sync_locks` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `amap_billing_source_id` bigint unsigned NOT NULL,
+  `billing_month` char(7) NOT NULL,
+  `lease_token` varchar(128) NOT NULL DEFAULT '',
+  `lease_until` datetime(3) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_amap_bill_sync_lock_source_month` (`amap_billing_source_id`, `billing_month`),
+  KEY `idx_amap_billing_sync_locks_deleted_at` (`deleted_at`),
+  KEY `idx_amap_billing_sync_locks_lease_token` (`lease_token`),
+  KEY `idx_amap_billing_sync_locks_lease_until` (`lease_until`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 高德已购服务用量快照。该表不保存 Cookie、原始响应、Key 或账单标识，
+-- 并且与 CNY 账单明细隔离，避免额度计数被计入费用汇总。
+CREATE TABLE IF NOT EXISTS `amap_service_usage_snapshots` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `amap_billing_source_id` bigint unsigned NOT NULL,
+  `service_key` char(64) NOT NULL,
+  `observed_date` char(10) NOT NULL,
+  `observed_at` datetime(3) NOT NULL,
+  `service_name` varchar(255) NOT NULL,
+  `product_code` varchar(255) DEFAULT NULL,
+  `used_quantity` decimal(24,8) NOT NULL DEFAULT 0,
+  `total_quantity` decimal(24,8) NOT NULL DEFAULT 0,
+  `remaining_quantity` decimal(24,8) NOT NULL DEFAULT 0,
+  `usage_percent` decimal(10,4) NOT NULL DEFAULT 0,
+  `usage_unit` varchar(64) DEFAULT NULL,
+  `purchase_channel` varchar(255) DEFAULT NULL,
+  `available_apis` varchar(1000) DEFAULT NULL,
+  `billing_period` varchar(255) DEFAULT NULL,
+  `expires_at` datetime(3) DEFAULT NULL,
+  `data_quality_status` varchar(32) NOT NULL DEFAULT 'collected',
+  `data_quality_message` varchar(500) DEFAULT NULL,
+  `source_endpoint` varchar(100) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_amap_service_usage_source_key_day` (`amap_billing_source_id`, `service_key`, `observed_date`),
+  KEY `idx_amap_service_usage_snapshots_deleted_at` (`deleted_at`),
+  KEY `idx_amap_service_usage_source_observed` (`amap_billing_source_id`, `observed_at`),
+  KEY `idx_amap_service_usage_service_name` (`service_name`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 阿里云账单详单补充暂存表：与资源账单快照隔离，不能写入费用金额
+CREATE TABLE IF NOT EXISTS `aliyun_bill_detail_stages` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `cloud_account_id` bigint unsigned NOT NULL,
+  `billing_month` char(7) NOT NULL,
+  `source_type` varchar(32) NOT NULL,
+  `source_key` char(64) NOT NULL,
+  `provider_record_id` varchar(255) NOT NULL,
+  `order_id` varchar(255) DEFAULT NULL,
+  `sub_order_id` varchar(255) DEFAULT NULL,
+  `payment_transaction_id` varchar(255) DEFAULT NULL,
+  `resource_id` varchar(255) DEFAULT NULL,
+  `product_code` varchar(100) DEFAULT NULL,
+  `product_type` varchar(255) DEFAULT NULL,
+  `billing_item` varchar(255) DEFAULT NULL,
+  `billing_item_code` varchar(255) DEFAULT NULL,
+  `payment_mode` varchar(100) DEFAULT NULL,
+  `oss_import_id` bigint unsigned DEFAULT NULL,
+  `source_object_key` varchar(1024) DEFAULT NULL,
+  `source_object_etag` varchar(255) DEFAULT NULL,
+  `source_line_number` int DEFAULT NULL,
+  `source_line_key` char(64) DEFAULT NULL,
+  `source_account_uid` varchar(64) DEFAULT NULL,
+  `period_kind` varchar(32) NOT NULL,
+  `payment_time` varchar(40) DEFAULT NULL,
+  `usage_start_time` varchar(40) DEFAULT NULL,
+  `usage_end_time` varchar(40) DEFAULT NULL,
+  `service_period` varchar(255) DEFAULT NULL,
+  `service_period_unit` varchar(32) DEFAULT NULL,
+  `provider_request_id` varchar(255) DEFAULT NULL,
+  `payload_sha256` char(64) DEFAULT NULL,
+  `raw_payload` longtext,
+  `observed_at` datetime(3) NOT NULL,
+  `validation_status` varchar(32) NOT NULL,
+  `validation_error` varchar(1000) DEFAULT NULL,
+  `validated_at` datetime(3) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_aliyun_bill_detail_source_key` (`source_key`),
+  KEY `idx_aliyun_bill_detail_stages_deleted_at` (`deleted_at`),
+  KEY `idx_aliyun_bill_detail_scope` (`cloud_account_id`, `billing_month`, `source_type`),
+  KEY `idx_aliyun_bill_detail_identity` (`cloud_account_id`, `billing_month`, `provider_record_id`, `sub_order_id`),
+  KEY `idx_aliyun_bill_detail_order_id` (`order_id`),
+  KEY `idx_aliyun_bill_detail_payment_transaction_id` (`payment_transaction_id`),
+  KEY `idx_aliyun_bill_detail_resource_id` (`resource_id`),
+  KEY `idx_aliyun_bill_detail_product_code` (`product_code`),
+  KEY `idx_aliyun_bill_detail_oss_import` (`oss_import_id`),
+  KEY `idx_aliyun_bill_detail_source_line_key` (`source_line_key`),
+  KEY `idx_aliyun_bill_detail_source_account_uid` (`source_account_uid`),
+  KEY `idx_aliyun_bill_detail_payment_time` (`payment_time`),
+  KEY `idx_aliyun_bill_detail_payload_sha256` (`payload_sha256`),
+  KEY `idx_aliyun_bill_detail_observed_at` (`observed_at`),
+  KEY `idx_aliyun_bill_detail_validation_status` (`validation_status`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 阿里云 OSS 账单详单只读来源；不保存额外密钥，复用已纳管阿里云账号的只读权限。
+CREATE TABLE IF NOT EXISTS `aliyun_bill_oss_sources` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `name` varchar(100) NOT NULL,
+  `reader_cloud_account_id` bigint unsigned NOT NULL,
+  `target_cloud_account_id` bigint unsigned NOT NULL,
+  `expected_account_uid` varchar(64) NOT NULL,
+  `bucket` varchar(255) NOT NULL,
+  `endpoint` varchar(255) NOT NULL,
+  `path_prefix` varchar(1024) DEFAULT NULL,
+  `file_format` varchar(64) NOT NULL,
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `last_scanned_at` datetime(3) DEFAULT NULL,
+  `last_imported_at` datetime(3) DEFAULT NULL,
+  `last_error` varchar(1000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_aliyun_bill_oss_sources_deleted_at` (`deleted_at`),
+  KEY `idx_aliyun_bill_oss_source_reader` (`reader_cloud_account_id`),
+  KEY `idx_aliyun_bill_oss_source_target` (`target_cloud_account_id`),
+  KEY `idx_aliyun_bill_oss_sources_enabled` (`enabled`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 文件导入审计与来源暂存数据分离，金额不会回写资源账单快照。
+CREATE TABLE IF NOT EXISTS `aliyun_bill_oss_imports` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `source_id` bigint unsigned NOT NULL,
+  `cloud_account_id` bigint unsigned NOT NULL,
+  `billing_month` char(7) NOT NULL,
+  `content_key` char(64) NOT NULL,
+  `import_key` char(64) NOT NULL,
+  `object_key` varchar(1024) NOT NULL,
+  `object_etag` varchar(255) DEFAULT NULL,
+  `object_version_id` varchar(255) DEFAULT NULL,
+  `content_sha256` char(64) DEFAULT NULL,
+  `file_format` varchar(64) NOT NULL,
+  `status` varchar(32) NOT NULL,
+  `started_at` datetime(3) NOT NULL,
+  `finished_at` datetime(3) DEFAULT NULL,
+  `file_count` int NOT NULL DEFAULT 0,
+  `line_count` int NOT NULL DEFAULT 0,
+  `parsed_count` int NOT NULL DEFAULT 0,
+  `staged_count` int NOT NULL DEFAULT 0,
+  `validated_count` int NOT NULL DEFAULT 0,
+  `rejected_count` int NOT NULL DEFAULT 0,
+  `matched_count` int NOT NULL DEFAULT 0,
+  `applied_count` int NOT NULL DEFAULT 0,
+  `already_present_count` int NOT NULL DEFAULT 0,
+  `unmatched_count` int NOT NULL DEFAULT 0,
+  `ambiguous_count` int NOT NULL DEFAULT 0,
+  `error_message` varchar(1000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_aliyun_bill_oss_import_key` (`import_key`),
+  KEY `idx_aliyun_bill_oss_imports_deleted_at` (`deleted_at`),
+  KEY `idx_aliyun_bill_oss_import_source_month` (`source_id`, `billing_month`),
+  KEY `idx_aliyun_bill_oss_import_account_month` (`cloud_account_id`, `billing_month`),
+  KEY `idx_aliyun_bill_oss_import_content_key` (`content_key`),
+  KEY `idx_aliyun_bill_oss_imports_status` (`status`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 虚拟化平台表（ESXi/PVE）
@@ -519,6 +857,10 @@ CREATE TABLE IF NOT EXISTS `virtualization_hosts` (
   `external_id` varchar(128) NOT NULL COMMENT '平台内宿主机ID',
   `name` varchar(150) NOT NULL COMMENT '宿主机名称',
   `management_ip` varchar(64) COMMENT '管理IP',
+  `asset_host_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '关联资产主机ID',
+  `asset_binding_type` varchar(20) COMMENT '资产绑定方式 manual/auto',
+  `asset_binding_confidence` int NOT NULL DEFAULT 0 COMMENT '资产绑定置信度0-100',
+  `asset_bound_at` datetime(3) DEFAULT NULL COMMENT '资产绑定时间',
   `cpu_model` varchar(255) COMMENT 'CPU型号',
   `cpu_cores` int NOT NULL DEFAULT 0 COMMENT 'CPU核心数',
   `memory_total_mb` bigint NOT NULL DEFAULT 0 COMMENT '总内存(MB)',
@@ -533,6 +875,7 @@ CREATE TABLE IF NOT EXISTS `virtualization_hosts` (
   UNIQUE KEY `uk_virtualization_host_platform_external` (`platform_id`, `external_id`),
   KEY `idx_virtualization_host_platform` (`platform_id`),
   KEY `idx_virtualization_host_cluster` (`cluster_id`),
+  KEY `idx_virtualization_hosts_asset_host_id` (`asset_host_id`),
   KEY `idx_virtualization_host_status` (`status`),
   KEY `idx_virtualization_host_deleted_at` (`deleted_at`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1788,12 +2131,13 @@ VALUES
 
   -- ========== 资产管理子菜单 (parent_id=15) ==========
   (16, '主机管理', 'host-management', 2, 15, '/asset/hosts', 'asset/Hosts', 'Monitor', 1, 1, 1, NOW(), NOW()),
-  (19, '凭据管理', 'asset:credentials', 3, 15, '/asset/credentials', 'asset/Credentials', 'Lock', 2, 1, 1, NOW(), NOW()),
-  (17, '业务分组', 'business-group', 2, 15, '/asset/groups', 'asset/Groups', 'Collection', 3, 1, 1, NOW(), NOW()),
+  (35, 'Agent管理', 'asset-agents', 2, 15, '/asset/agents', 'asset/Agents', 'Connection', 2, 1, 1, NOW(), NOW()),
+  (19, '凭据中心', 'asset:credentials', 2, 15, '/asset/credentials', 'asset/Credentials', 'Lock', 2, 1, 1, NOW(), NOW()),
+  (17, '资产分组管理', 'business-group', 2, 15, '/asset/groups', 'asset/Groups', 'Collection', 3, 1, 1, NOW(), NOW()),
   (27, '云账号管理', 'cloud-accounts', 2, 15, '/asset/cloud-accounts', 'asset/CloudAccounts', 'Cloudy', 5, 1, 1, NOW(), NOW()),
+  (69, '费用管理', 'asset_cloud_billing', 2, 15, '/asset/cloud-billing', 'asset/CloudBilling', 'Money', 10, 1, 1, NOW(), NOW()),
   (66, '虚拟化平台', 'asset_virtualization', 2, 15, '/asset/virtualization', 'asset/VirtualizationPlatforms', 'DataBoard', 6, 1, 1, NOW(), NOW()),
   (67, '数据库管理', 'asset_databases', 2, 15, '/asset/databases', 'asset/DatabaseManagement', 'DataLine', 7, 1, 1, NOW(), NOW()),
-  (68, '消息队列管理', 'asset_message_queues', 2, 15, '/asset/message-queues', 'asset/MessageQueueManagement', 'Connection', 8, 1, 1, NOW(), NOW()),
   (34, '会话审计', 'asset_terminal_audit', 2, 15, '/asset/terminal-audit', '', 'View', 8, 1, 1, NOW(), NOW()),
   (65, '权限配置', 'asset_permission', 2, 15, '/asset/permissions', 'views/asset/AssetPermission.vue', 'Lock', 9, 1, 1, NOW(), NOW()),
 
@@ -1803,37 +2147,25 @@ VALUES
 
   -- ========== 插件管理子菜单 (parent_id=30) ==========
   (32, '插件列表', 'plugin-list', 2, 30, '/plugin/list', 'plugin/PluginList', 'Grid', 1, 1, 1, NOW(), NOW()),
-  (33, '插件安装', 'plugin-install', 2, 30, '/plugin/install', 'plugin/PluginInstall', 'Upload', 2, 1, 1, NOW(), NOW()),
-  (35, 'Agent管理', 'plugin-agents', 2, 30, '/plugin/agents', 'asset/Agents', 'Connection', 3, 1, 1, NOW(), NOW());
+  (33, '插件安装', 'plugin-install', 2, 30, '/plugin/install', 'plugin/PluginInstall', 'Upload', 2, 1, 1, NOW(), NOW());
 
--- ========== 消息队列管理按钮权限 ==========
+-- ========== 云费用管理按钮权限 ==========
 INSERT INTO `sys_menu` (`id`, `name`, `code`, `type`, `parent_id`, `path`, `component`, `icon`, `sort`, `visible`, `status`, `created_at`, `updated_at`)
 VALUES
-  (6801, 'MQ实例查看', 'messagequeue:instance:view', 3, 68, '', '', '', 1, 0, 1, NOW(), NOW()),
-  (6802, 'MQ实例创建', 'messagequeue:instance:create', 3, 68, '', '', '', 2, 0, 1, NOW(), NOW()),
-  (6803, 'MQ实例更新', 'messagequeue:instance:update', 3, 68, '', '', '', 3, 0, 1, NOW(), NOW()),
-  (6804, 'MQ实例删除', 'messagequeue:instance:delete', 3, 68, '', '', '', 4, 0, 1, NOW(), NOW()),
-  (6805, 'MQ实例启停', 'messagequeue:instance:status', 3, 68, '', '', '', 5, 0, 1, NOW(), NOW()),
-  (6806, 'MQ连接测试', 'messagequeue:connection:test', 3, 68, '', '', '', 6, 0, 1, NOW(), NOW()),
-  (6807, 'MQ元数据查看', 'messagequeue:metadata:view', 3, 68, '', '', '', 7, 0, 1, NOW(), NOW()),
-  (6808, 'MQ元数据同步', 'messagequeue:metadata:sync', 3, 68, '', '', '', 8, 0, 1, NOW(), NOW()),
-  (6809, 'MQ消费诊断', 'messagequeue:diagnosis:view', 3, 68, '', '', '', 9, 0, 1, NOW(), NOW()),
-  (6810, 'MQ消息查看', 'messagequeue:message:read', 3, 68, '', '', '', 10, 0, 1, NOW(), NOW()),
-  (6811, 'MQ消息导出', 'messagequeue:message:export', 3, 68, '', '', '', 11, 0, 1, NOW(), NOW()),
-  (6812, 'MQ消息写入', 'messagequeue:message:write', 3, 68, '', '', '', 12, 0, 1, NOW(), NOW()),
-  (6813, 'MQ资源管理', 'messagequeue:resource:manage', 3, 68, '', '', '', 13, 0, 1, NOW(), NOW()),
-  (6814, 'MQ高危操作', 'messagequeue:operation:high-risk', 3, 68, '', '', '', 14, 0, 1, NOW(), NOW()),
-  (6815, 'MQ审计查看', 'messagequeue:audit:view', 3, 68, '', '', '', 15, 0, 1, NOW(), NOW()),
-  (6816, 'MQ审计导出', 'messagequeue:audit:export', 3, 68, '', '', '', 16, 0, 1, NOW(), NOW()),
-  (6817, 'MQ实例权限管理', 'messagequeue:permission:manage', 3, 68, '', '', '', 17, 0, 1, NOW(), NOW());
+  (6901, '查看费用', 'asset:billing:view', 3, 69, '', '', '', 1001, 0, 1, NOW(), NOW()),
+  (6902, '同步费用', 'asset:billing:sync', 3, 69, '', '', '', 1002, 0, 1, NOW(), NOW()),
+  (6903, '导出费用', 'asset:billing:export', 3, 69, '', '', '', 1003, 0, 1, NOW(), NOW()),
+  (6905, '管理费用数据源', 'asset:billing:source', 3, 69, '', '', '', 1005, 0, 1, NOW(), NOW()),
+  (6904, '管理 OSS 账单详单', 'asset:billing:oss-detail', 3, 69, '', '', '', 1004, 0, 1, NOW(), NOW());
 
 -- 为管理员角色分配所有菜单权限（不包括插件菜单，插件菜单权限在插件启用后单独分配）
 INSERT INTO `sys_role_menu` (`role_id`, `menu_id`)
 VALUES
   (1, 1), (1, 2), (1, 3), (1, 5), (1, 10), (1, 11), (1, 12), (1, 13), (1, 15), (1, 16), (1, 17), (1, 19),
-  (1, 23), (1, 24), (1, 25), (1, 27), (1, 29), (1, 30), (1, 32), (1, 33), (1, 34), (1, 35), (1, 65), (1, 66), (1, 67), (1, 68),
+  (1, 23), (1, 24), (1, 25), (1, 27), (1, 29), (1, 30), (1, 32), (1, 33), (1, 34), (1, 35), (1, 65), (1, 66), (1, 67), (1, 68), (1, 69),
   (1, 6801), (1, 6802), (1, 6803), (1, 6804), (1, 6805), (1, 6806), (1, 6807), (1, 6808), (1, 6809),
-  (1, 6810), (1, 6811), (1, 6812), (1, 6813), (1, 6814), (1, 6815), (1, 6816), (1, 6817);
+  (1, 6810), (1, 6811), (1, 6812), (1, 6813), (1, 6814), (1, 6815), (1, 6816), (1, 6817),
+  (1, 6901), (1, 6902), (1, 6903), (1, 6904), (1, 6905);
   -- 身份认证模块暂不开放，如需启用请取消注释并改为逗号连接
   -- (1, 90), (1, 91), (1, 92), (1, 93), (1, 94), (1, 95), (1, 96);
 
@@ -1846,7 +2178,91 @@ VALUES
   -- (2, 90), (2, 92), (2, 93), (2, 96);
 
 -- ============================================================
--- 11. 插件状态表
+-- 11. 主机定时巡检任务表
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS `asset_host_inspection_schedules` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `name` varchar(120) NOT NULL COMMENT '定时巡检任务名称',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '是否启用',
+  `target_type` varchar(30) NOT NULL DEFAULT 'selected_hosts' COMMENT '巡检对象类型',
+  `host_ids_json` longtext COMMENT '指定主机ID列表JSON',
+  `collect_mode` varchar(20) NOT NULL DEFAULT 'quick' COMMENT '巡检模式',
+  `metric_window` varchar(20) NOT NULL DEFAULT '24h' COMMENT '指标数据范围',
+  `concurrency` int NOT NULL DEFAULT 5 COMMENT '批量并发数',
+  `schedule_type` varchar(20) NOT NULL COMMENT 'daily/weekly/cron',
+  `schedule_time` varchar(20) DEFAULT NULL COMMENT '每日/每周执行时间 HH:mm',
+  `weekdays_json` varchar(100) DEFAULT NULL COMMENT '每周执行日JSON, 0=周日',
+  `cron_expr` varchar(120) NOT NULL COMMENT '标准五段Cron表达式',
+  `timezone` varchar(60) NOT NULL DEFAULT 'Asia/Shanghai' COMMENT '时区',
+  `overlap_policy` varchar(20) NOT NULL DEFAULT 'skip' COMMENT '重叠策略',
+  `next_run_at` datetime(3) DEFAULT NULL,
+  `last_run_at` datetime(3) DEFAULT NULL,
+  `last_batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `last_status` varchar(20) DEFAULT NULL,
+  `last_error` varchar(1000) DEFAULT NULL,
+  `notify_enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `notify_channel_ids_json` varchar(500) DEFAULT NULL,
+  `notify_statuses_json` varchar(300) DEFAULT NULL,
+  `notify_email_attachment_enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '邮件通知是否附带巡检报告附件',
+  `notify_email_attachment_format` varchar(20) NOT NULL DEFAULT 'docx' COMMENT '邮件报告附件格式 docx/xlsx',
+  `notify_email_report_enabled` tinyint(1) NOT NULL DEFAULT 0 COMMENT '定时巡检是否自动发送邮件报告',
+  `notify_email_report_statuses_json` varchar(300) DEFAULT NULL COMMENT '自动发送邮件报告的批次状态JSON',
+  `notify_email_report_scope` varchar(40) NOT NULL DEFAULT 'batch_summary_and_single_reports_zip' COMMENT '自动邮件报告附件范围',
+  `notify_email_receiver_emails_json` text COMMENT '自动邮件报告收件人邮箱JSON',
+  `last_notified_batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `last_notify_status` varchar(20) DEFAULT NULL,
+  `last_notify_error` varchar(1000) DEFAULT NULL,
+  `created_by` bigint unsigned NOT NULL DEFAULT 0,
+  `created_by_name` varchar(100) DEFAULT NULL,
+  `remark` varchar(500) DEFAULT NULL COMMENT '备注',
+  PRIMARY KEY (`id`),
+  KEY `idx_asset_host_inspection_schedules_deleted_at` (`deleted_at`),
+  KEY `idx_asset_host_inspection_schedules_enabled` (`enabled`),
+  KEY `idx_asset_host_inspection_schedules_next_run_at` (`next_run_at`),
+  KEY `idx_asset_host_inspection_schedules_last_batch_id` (`last_batch_id`),
+  KEY `idx_asset_host_inspection_schedules_last_notified_batch_id` (`last_notified_batch_id`),
+  KEY `idx_asset_host_inspection_schedules_created_by` (`created_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='主机定时巡检任务';
+
+CREATE TABLE IF NOT EXISTS `asset_host_inspection_email_logs` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) DEFAULT NULL,
+  `updated_at` datetime(3) DEFAULT NULL,
+  `deleted_at` datetime(3) DEFAULT NULL,
+  `source_type` varchar(20) NOT NULL COMMENT 'manual/schedule',
+  `target_type` varchar(20) NOT NULL COMMENT 'report/batch',
+  `report_id` bigint unsigned NOT NULL DEFAULT 0,
+  `batch_id` bigint unsigned NOT NULL DEFAULT 0,
+  `schedule_id` bigint unsigned NOT NULL DEFAULT 0,
+  `subject` varchar(255) DEFAULT NULL,
+  `channel_ids_json` varchar(500) DEFAULT NULL,
+  `receiver_count` int NOT NULL DEFAULT 0,
+  `receiver_emails_masked_json` text,
+  `attachment_format` varchar(20) DEFAULT NULL,
+  `attachment_scope` varchar(40) DEFAULT NULL,
+  `attachment_files_json` text,
+  `status` varchar(20) NOT NULL DEFAULT 'pending',
+  `error_message` varchar(1000) DEFAULT NULL,
+  `created_by` bigint unsigned NOT NULL DEFAULT 0,
+  `created_by_name` varchar(100) DEFAULT NULL,
+  `sent_at` datetime(3) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_asset_host_inspection_email_logs_deleted_at` (`deleted_at`),
+  KEY `idx_asset_host_inspection_email_logs_source_type` (`source_type`),
+  KEY `idx_asset_host_inspection_email_logs_target_type` (`target_type`),
+  KEY `idx_asset_host_inspection_email_logs_report_id` (`report_id`),
+  KEY `idx_asset_host_inspection_email_logs_batch_id` (`batch_id`),
+  KEY `idx_asset_host_inspection_email_logs_schedule_id` (`schedule_id`),
+  KEY `idx_asset_host_inspection_email_logs_status` (`status`),
+  KEY `idx_asset_host_inspection_email_logs_created_by` (`created_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='主机巡检邮件发送记录';
+
+-- ============================================================
+-- 12. 插件状态表
 -- ============================================================
 
 -- 插件状态表（用于记录插件启用/禁用状态）
@@ -1892,11 +2308,7 @@ VALUES
   ('audit_log_enabled', 'true', 'bool', 'audit_log', '操作日志记录开关', NOW(), NOW()),
   ('audit_log_retention_days', '30', 'int', 'audit_log', '操作日志保留天数', NOW(), NOW()),
   ('audit_log_auto_cleanup_enabled', 'true', 'bool', 'audit_log', '操作日志自动清理开关', NOW(), NOW()),
-  ('audit_log_excluded_path_prefixes', '["/metrics","/api/v1/public/agents/report","/api/v1/public/agents/echo-ip","/api/v1/public/databases/runner-agents/"]', 'json', 'audit_log', '操作日志排除路径前缀(JSON数组)', NOW(), NOW()),
-  -- 消息队列配置
-  ('messageQueueHighRiskEnabled', 'false', 'bool', 'messagequeue', 'MQ高危操作总开关', NOW(), NOW()),
-  ('messageQueueOperationReasonRequired', 'true', 'bool', 'messagequeue', 'MQ高危操作是否要求填写原因', NOW(), NOW()),
-  ('messageQueueOperationMaxMetadataAgeMinutes', '30', 'int', 'messagequeue', 'MQ资源操作允许的最大元数据年龄(分钟)', NOW(), NOW());
+  ('audit_log_excluded_path_prefixes', '["/metrics","/api/v1/public/agents/report","/api/v1/public/agents/echo-ip","/api/v1/public/databases/runner-agents/"]', 'json', 'audit_log', '操作日志排除路径前缀(JSON数组)', NOW(), NOW());
 
 SET FOREIGN_KEY_CHECKS = 1;
 

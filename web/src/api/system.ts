@@ -24,6 +24,9 @@ export const getSecurityConfig = () => {
   return request.get('/api/v1/system/config/security')
 }
 
+export const getMFAPolicy = () =>
+  request.get<{ mfaEnforced: boolean }>('/api/v1/system/mfa-policy')
+
 // 保存安全配置
 export const saveSecurityConfig = (data: {
   passwordMinLength: number
@@ -47,10 +50,18 @@ export interface MonitoringConfig {
 }
 
 export interface AuditLogConfig {
+ criticalRetentionDays?: number
+ transportRetentionDays?: number
   enabled: boolean
   retentionDays: number
   autoCleanupEnabled: boolean
   excludedPathPrefixes: string[]
+}
+
+export type DatabasePermissionMode = 'open_compat' | 'auto_compat' | 'whitelist'
+
+export function normalizeDatabasePermissionMode(mode: unknown): DatabasePermissionMode {
+  return mode === 'whitelist' || mode === 'open_compat' ? mode : 'auto_compat'
 }
 
 export interface DatabaseConfig {
@@ -65,7 +76,11 @@ export interface DatabaseConfig {
   maxAffectedRows: number
   defaultBackupRetentionDays: number
   backupStoragePath: string
-  instancePermissionMode: 'compat' | 'whitelist'
+  instancePermissionMode: DatabasePermissionMode
+  replicationCheckCleanupEnabled: boolean
+  replicationCheckRoutineRetentionDays: number
+  replicationCheckCleanupBatchSize: number
+  replicationCheckCleanupMaxBatches: number
 }
 
 export const getMonitoringConfig = () => {
@@ -84,11 +99,26 @@ export const saveAuditLogConfig = (data: AuditLogConfig) => {
   return request.put('/api/v1/system/config/audit-log', data)
 }
 
+export interface MySQLStorageUsage {
+  supported: boolean
+  collectedAt?: string
+  tables?: Array<{ table: string; dataIndexBytes: number; allocatedBytes: number | null; reusableBytes?: number }>
+  binlog?: { enabled: boolean; retentionSeconds: number; sizeBytes: number | null; fileCount: number | null } | null
+}
+
+export const getMySQLStorageUsage = () => request.get<MySQLStorageUsage>('/api/v1/system/config/storage-usage')
+
 export const getDatabaseConfig = () => {
   return request.get('/api/v1/system/config/database')
 }
 
-export const saveDatabaseConfig = (data: DatabaseConfig) => {
+export const getDatabaseRuntimePolicy = () =>
+  request.get<Partial<DatabaseConfig>>('/api/v1/system/database-policy')
+
+export const saveDatabasePermissionMode = (mode: DatabasePermissionMode) =>
+  request.put<{ mode: DatabasePermissionMode }>('/api/v1/system/config/database/permission-mode', { mode })
+
+export const saveDatabaseConfig = ({ instancePermissionMode: _mode, ...data }: DatabaseConfig) => {
   return request.put('/api/v1/system/config/database', data)
 }
 
@@ -145,3 +175,25 @@ export const saveLDAPConfig = (data: LDAPConfig) => {
 export const testLDAPConnection = (data: LDAPConfig) => {
   return request.post('/api/v1/system/config/ldap/test', data)
 }
+
+export interface AuditRetentionPreview { dryRun: boolean; deletionExecutionEnabled: boolean; capacityDeletionEnabled?: boolean; replicaDeletionEnabled?: boolean; totalRows: number; buckets: Array<{class:string;days:number;cutoff:string;rows:number}> }
+export const getAuditRetentionPreview=()=>request.get<AuditRetentionPreview>('/api/v1/system/config/audit-log/preview')
+
+export interface DatabaseHistoryPolicy {
+ capacityAutoCleanup:boolean; replicaAutoCleanup:boolean;
+ capacityTrendDays:number; capacityDetailDays:number; replicaRoutineDays:number; replicaEventDays:number; replicaLegacyDays:number;
+ batchSize:number; maxBatches:number;
+}
+export interface DatabaseHistorySettings { policy:DatabaseHistoryPolicy; deletionExecutionEnabled:boolean; capacityDeletionEnabled?:boolean; replicaDeletionEnabled?:boolean; tableDetailLimit:number }
+export interface DatabaseHistoryPreview {
+ dryRun:boolean; deletionExecutionEnabled:boolean; capacityDeletionEnabled?:boolean; replicaDeletionEnabled?:boolean; totalRows:number; generatedAt:string;
+ buckets:Array<{kind:string;table:string;days:number;cutoff:string;rows:number;protectedRows:number;autoCleanup:boolean}>;
+}
+export interface HistoricalLogPreview {
+ dryRun:boolean; generatedAt:string;
+ buckets:Array<{kind:string;table:string;rows:number|null;storedRows?:number;protectedRows?:number;complete:boolean;reviewRequired:boolean;note:string}>;
+}
+export const getDatabaseHistorySettings=()=>request.get<DatabaseHistorySettings>('/api/v1/system/config/database-history')
+export const saveDatabaseHistorySettings=(data:DatabaseHistoryPolicy)=>request.put<DatabaseHistorySettings>('/api/v1/system/config/database-history',data)
+export const getDatabaseHistoryPreview=()=>request.get<DatabaseHistoryPreview>('/api/v1/system/config/database-history/preview',{timeout:30000})
+export const getHistoricalLogPreview=()=>request.get<HistoricalLogPreview>('/api/v1/system/config/log-history-preview',{timeout:45000})

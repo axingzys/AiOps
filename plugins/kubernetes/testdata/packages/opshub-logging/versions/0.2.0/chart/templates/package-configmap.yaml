@@ -1,0 +1,14 @@
+{{- include "opshub-logging.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "opshub-logging.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "opshub-logging.labels" . | nindent 4 }}
+data:
+  package-key: opshub-logging
+  package-version: {{ .Chart.Version | quote }}
+  pipeline-schema: "2"
+  profile: {{ .Values.opshub.profile | quote }}
+  storage-provider: {{ .Values.opshub.objectStorage.provider | quote }}

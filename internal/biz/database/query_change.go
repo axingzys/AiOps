@@ -13,13 +13,14 @@ func (uc *UseCase) ExecuteWriteQuery(ctx context.Context, instanceID uint, req *
 	if req == nil {
 		return nil, fmt.Errorf("请求不能为空")
 	}
+	ctx = withRequestedDatabase(ctx, instanceID, req.DatabaseName)
 
 	item, err := uc.getEnabledQueryInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	policy, err := uc.resolveWritePolicy(ctx)
+	policy, err := uc.GetWritePolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +57,7 @@ func (uc *UseCase) ExecuteWriteQuery(ctx context.Context, instanceID uint, req *
 
 	audit := &DatabaseQueryAudit{
 		InstanceID:        item.ID,
+		DatabaseName:      item.ConnectionDatabase,
 		SchemaName:        schemaName,
 		OperatorID:        operator.ID,
 		OperatorName:      trimText(operator.Username, 100),
@@ -97,6 +99,7 @@ func (uc *UseCase) ExecuteWriteQuery(ctx context.Context, instanceID uint, req *
 		AuditID:           audit.ID,
 		AuditAction:       DatabaseAuditActionChangeExecute,
 		InstanceID:        item.ID,
+		DatabaseName:      item.ConnectionDatabase,
 		InstanceName:      item.Name,
 		DBType:            item.DBType,
 		DBTypeText:        DBTypeText(item.DBType),
@@ -133,6 +136,7 @@ func (uc *UseCase) recordDeniedWriteQuery(ctx context.Context, item *DatabaseIns
 
 	_ = uc.auditRepo.Create(ctx, &DatabaseQueryAudit{
 		InstanceID:        item.ID,
+		DatabaseName:      item.ConnectionDatabase,
 		SchemaName:        schemaName,
 		OperatorID:        operator.ID,
 		OperatorName:      trimText(operator.Username, 100),
@@ -221,11 +225,11 @@ func executeMySQLChange(ctx context.Context, item *DatabaseInstance, credential 
 }
 
 func executePostgreSQLChange(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, schemaName, sqlText string, timeoutSeconds int, rowsAffectedLimit int64) (int64, error) {
-	db, err := openPostgreSQLDB(item, credential)
+	db, release, err := acquirePostgreSQLDB(ctx, item, credential)
 	if err != nil {
 		return 0, err
 	}
-	defer db.Close()
+	defer release()
 
 	queryCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()

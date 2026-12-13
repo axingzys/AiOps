@@ -21,23 +21,24 @@ package service
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"gorm.io/gorm"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	"k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	metricsv "k8s.io/metrics/pkg/client/clientset/versioned"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/api/core/v1"
-	authenticationv1 "k8s.io/api/authentication/v1"
 
-	rbacBiz "github.com/ydcloud-dy/opshub/internal/biz/rbac"
-	rbacData "github.com/ydcloud-dy/opshub/internal/data/rbac"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/biz"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/data/models"
 	"github.com/ydcloud-dy/opshub/plugins/kubernetes/model"
@@ -53,7 +54,7 @@ type ClusterService struct {
 	clusterBiz *biz.ClusterBiz
 	db         *gorm.DB
 
-	// 缓存已连接的集群 clientset (key: "clusterID-userID")
+	// Only internal cluster observers use this cache; user clients are never reused.
 	clientsetCache map[string]*kubernetes.Clientset
 	metricsCache   map[uint]*metricsv.Clientset
 	cacheMutex     sync.RWMutex
@@ -94,18 +95,20 @@ type UpdateClusterRequest struct {
 
 // ClusterDetailResponse 集群详情响应
 type ClusterDetailResponse struct {
-	ID          uint   `json:"id"`
-	Name        string `json:"name"`
-	Alias       string `json:"alias"`
-	APIEndpoint string `json:"apiEndpoint"`
-	Version     string `json:"version"`
-	Status      int    `json:"status"`
-	NodeCount   int    `json:"nodeCount"`   // 节点数量
-	Region      string `json:"region"`
-	Provider    string `json:"provider"`
-	Description string `json:"description"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
+	ID             uint       `json:"id"`
+	Name           string     `json:"name"`
+	Alias          string     `json:"alias"`
+	APIEndpoint    string     `json:"apiEndpoint"`
+	Version        string     `json:"version"`
+	Status         int        `json:"status"`
+	NodeCount      int        `json:"nodeCount"` // 节点数量
+	PodCount       int        `json:"podCount"`
+	StatusSyncedAt *time.Time `json:"statusSyncedAt"`
+	Region         string     `json:"region"`
+	Provider       string     `json:"provider"`
+	Description    string     `json:"description"`
+	CreatedAt      string     `json:"createdAt"`
+	UpdatedAt      string     `json:"updatedAt"`
 }
 
 // CreateCluster 创建集群
@@ -205,18 +208,19 @@ func (s *ClusterService) DeleteCluster(ctx context.Context, id uint) error {
 	wg.Wait()
 	close(errChan)
 
-	// 6. 删除数据库中的角色绑定记录
-	s.db.Table("k8s_user_role_bindings").
-		Where("cluster_id = ?", id).
-		Delete(&model.K8sUserRoleBinding{})
-
-	// 7. 清除缓存
-	s.clearClientsetCache(id)
-
-	// 8. 删除集群
-	if err := s.clusterBiz.DeleteCluster(ctx, id); err != nil {
+	// Remove the cluster and its grant records together under the grant lock.
+	if err := withMemberBindingTransaction(ctx, s.db, func(tx *gorm.DB, _ *memberBindingChanges) error {
+		if err := tx.Where("cluster_id = ?", id).Delete(&model.K8sPlatformRoleTemplate{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("cluster_id = ?", id).Delete(&model.K8sUserRoleBinding{}).Error; err != nil {
+			return err
+		}
+		return biz.NewClusterBiz(tx).DeleteCluster(ctx, id)
+	}); err != nil {
 		return err
 	}
+	s.clearClientsetCache(id)
 
 	// 9. 收集所有错误
 	var errors []error
@@ -480,157 +484,29 @@ func (s *ClusterService) GetCachedClientset(ctx context.Context, id uint) (*kube
 // 这样可以实现真正的用户级权限隔离
 // 平台管理员（role code == "admin"）会直接使用集群注册的 kubeconfig
 func (s *ClusterService) GetClientsetForUser(ctx context.Context, clusterID uint, userID uint) (*kubernetes.Clientset, error) {
-	cacheKey := fmt.Sprintf("%d-%d", clusterID, userID)
-
-	s.cacheMutex.RLock()
-	clientset, exists := s.clientsetCache[cacheKey]
-	s.cacheMutex.RUnlock()
-
-	if exists {
-		return clientset, nil
-	}
-
-	// 检查用户是否是平台管理员（role code == "admin"）
-	isPlatformAdmin, err := s.isPlatformAdmin(ctx, userID)
-	if err != nil {
-		// 如果检查角色失败，继续检查K8s角色
-	}
-
-	if isPlatformAdmin {
-		// 平台管理员直接使用集群注册的 kubeconfig
-		adminClientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
-		if err != nil {
-			return nil, fmt.Errorf("获取集群 clientset 失败: %w", err)
-		}
-
-		// 存入缓存
-		s.cacheMutex.Lock()
-		s.clientsetCache[cacheKey] = adminClientset
-		s.cacheMutex.Unlock()
-
-		return adminClientset, nil
-	}
-
-	// 检查用户在K8s集群中是否有管理员角色（如cluster-owner）
-	hasK8sAdminRole, err := s.hasK8sClusterAdminRole(ctx, clusterID, userID)
-	if err != nil {
-		// 如果检查失败，继续使用普通用户逻辑
-	} else if hasK8sAdminRole {
-		// 有K8s管理员角色的用户也使用集群注册的 kubeconfig
-		adminClientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
-		if err != nil {
-			return nil, fmt.Errorf("获取集群 clientset 失败: %w", err)
-		}
-
-		// 存入缓存
-		s.cacheMutex.Lock()
-		s.clientsetCache[cacheKey] = adminClientset
-		s.cacheMutex.Unlock()
-
-		return adminClientset, nil
-	}
-
-	// 非平台管理员，使用用户个人的 ServiceAccount 凭据
-
-	// 缓存不存在，查询用户的 ServiceAccount 凭据
-	var config model.UserKubeConfig
-	err = s.db.Where("cluster_id = ? AND user_id = ? AND is_active = 1", clusterID, userID).
-		Order("created_at DESC").
-		First(&config).Error
-
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("用户尚未申请该集群的访问凭据，请先申请 kubeconfig")
-		}
-		return nil, fmt.Errorf("查询用户凭据失败: %w", err)
-	}
-
-	// 获取集群信息
-	cluster, err := s.clusterBiz.GetCluster(ctx, clusterID)
+	// Do not reuse user-scoped clientsets: cached administrator credentials can
+	// outlive demotion, revocation, or changes handled by another server instance.
+	config, err := s.GetRESTConfigForUser(ctx, clusterID, userID)
 	if err != nil {
 		return nil, err
 	}
-
-	// 先获取管理员 clientset 用于生成用户的 kubeconfig
-	adminClientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
-	if err != nil {
-		return nil, err
-	}
-
-	// 为用户的 ServiceAccount 生成 kubeconfig
-	kubeConfigContent, err := s.generateKubeConfigForServiceAccount(adminClientset, cluster, config.ServiceAccount)
-	if err != nil {
-		return nil, fmt.Errorf("生成用户 kubeconfig 失败: %w", err)
-	}
-
-	// 使用用户的 kubeconfig 创建 clientset
-	userClientset, err := biz.CreateClientsetFromKubeConfig(kubeConfigContent)
-	if err != nil {
-		return nil, fmt.Errorf("创建用户 clientset 失败: %w", err)
-	}
-
-	// 存入缓存
-	s.cacheMutex.Lock()
-	s.clientsetCache[cacheKey] = userClientset
-	s.cacheMutex.Unlock()
-
-	return userClientset, nil
+	return kubernetes.NewForConfig(config)
 }
 
-// isPlatformAdmin 检查用户是否是平台管理员（是否有 code == "admin" 的角色）
 func (s *ClusterService) isPlatformAdmin(ctx context.Context, userID uint) (bool, error) {
-	// 先获取用户信息
-	userRepo := rbacData.NewUserRepo(s.db)
-	user, err := userRepo.GetByID(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("查询用户信息失败: %w", err)
-	}
-
-	// admin用户自动拥有平台管理员权限
-	if user.Username == "admin" {
-		return true, nil
-	}
-
-	roleRepo := rbacData.NewRoleRepo(s.db)
-	roleUseCase := rbacBiz.NewRoleUseCase(roleRepo)
-
-	roles, err := roleUseCase.GetByUserID(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("查询用户角色失败: %w", err)
-	}
-
-	// 检查是否有 admin 角色的用户
-	for _, role := range roles {
-		if role.Code == "admin" {
-			return true, nil
-		}
-	}
-
-	return false, nil
+	return resolveActivePlatformAdmin(ctx, s.db, userID)
 }
 
-// hasK8sClusterAdminRole 检查用户在K8s集群中是否有管理员角色（如cluster-owner、cluster-admin等）
 func (s *ClusterService) hasK8sClusterAdminRole(ctx context.Context, clusterID, userID uint) (bool, error) {
-	// 查询用户在该集群的角色绑定
 	var bindings []model.K8sUserRoleBinding
-	err := s.db.WithContext(ctx).
-		Where("cluster_id = ? AND user_id = ?", clusterID, userID).
-		Find(&bindings).Error
-
-	if err != nil {
+	if err := s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ?", clusterID, userID).Find(&bindings).Error; err != nil {
 		return false, fmt.Errorf("查询用户K8s角色失败: %w", err)
 	}
-
-	// 检查是否有集群管理员级别的角色
 	for _, binding := range bindings {
-		// 检查是否有cluster-owner、cluster-admin等管理员角色
-		if binding.RoleName == "cluster-owner" ||
-		   binding.RoleName == "cluster-admin" ||
-		   binding.RoleName == "admin" {
+		if clusterGrantAllows(binding, ClusterGovernanceManage) {
 			return true, nil
 		}
 	}
-
 	return false, nil
 }
 
@@ -663,6 +539,7 @@ func (s *ClusterService) clearClientsetCache(id uint) {
 
 	// 由于缓存 key 格式为 "clusterID-userID" 或 "clusterID-admin"
 	// 需要遍历并删除所有以该 clusterID 开头的缓存
+	delete(s.metricsCache, id)
 	clusterPrefix := fmt.Sprintf("%d-", id)
 	for key := range s.clientsetCache {
 		if strings.HasPrefix(key, clusterPrefix) {
@@ -679,18 +556,20 @@ func (s *ClusterService) toClusterResponse(cluster *models.Cluster) *ClusterDeta
 
 	// 使用数据库中缓存的节点数和 Pod 数
 	return &ClusterDetailResponse{
-		ID:          cluster.ID,
-		Name:        cluster.Name,
-		Alias:       cluster.Alias,
-		APIEndpoint: cluster.APIEndpoint,
-		Version:     cluster.Version,
-		Status:      cluster.Status,
-		NodeCount:   cluster.NodeCount,
-		Region:      cluster.Region,
-		Provider:    cluster.Provider,
-		Description: cluster.Description,
-		CreatedAt:   cluster.CreatedAt.Format("2006-01-02 15:04:05"),
-		UpdatedAt:   cluster.UpdatedAt.Format("2006-01-02 15:04:05"),
+		ID:             cluster.ID,
+		Name:           cluster.Name,
+		Alias:          cluster.Alias,
+		APIEndpoint:    cluster.APIEndpoint,
+		Version:        cluster.Version,
+		Status:         cluster.Status,
+		NodeCount:      cluster.NodeCount,
+		PodCount:       cluster.PodCount,
+		StatusSyncedAt: cluster.StatusSyncedAt,
+		Region:         cluster.Region,
+		Provider:       cluster.Provider,
+		Description:    cluster.Description,
+		CreatedAt:      cluster.CreatedAt.Format("2006-01-02 15:04:05"),
+		UpdatedAt:      cluster.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}
 }
 
@@ -784,56 +663,78 @@ func (s *ClusterService) GetClusterConfig(ctx context.Context, id uint) (string,
 // GenerateKubeConfigRequest 生成 KubeConfig 请求
 type GenerateKubeConfigRequest struct {
 	ClusterID uint   `json:"clusterId" binding:"required"`
-	Username string `json:"username" binding:"required"`
+	Username  string `json:"username" binding:"required"`
 }
 
 // GenerateUserKubeConfig 为指定用户生成 KubeConfig
+// CanIssueUserKubeConfig checks a current grant before a user obtains their own
+// credential. A first-time member has no credential record to check yet.
+func (s *ClusterService) CanIssueUserKubeConfig(ctx context.Context, clusterID, userID uint) error {
+	admin, err := s.isPlatformAdmin(ctx, userID)
+	if err != nil {
+		return err
+	}
+	var approved int64
+	query := s.db.WithContext(ctx).Table("k8s_clusters").
+		Where("id = ? AND is_deleted = 0", clusterID)
+	if !admin {
+		query = query.Where("EXISTS (SELECT 1 FROM k8s_user_role_bindings b WHERE b.cluster_id = k8s_clusters.id AND b.user_id = ?)", userID)
+	}
+	if err := query.Count(&approved).Error; err != nil {
+		return err
+	}
+	if approved != 1 {
+		return ErrClusterAccessDenied
+	}
+	return nil
+}
+
 func (s *ClusterService) GenerateUserKubeConfig(ctx context.Context, clusterID uint, username string, userID uint) (string, string, error) {
-	// 获取集群信息
+	var existing model.UserKubeConfig
+	lookupErr := s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ?", clusterID, userID).Order("created_at DESC").First(&existing).Error
+	if lookupErr != nil && lookupErr != gorm.ErrRecordNotFound {
+		return "", "", fmt.Errorf("读取现有凭据失败: %w", lookupErr)
+	}
+	if lookupErr == nil && (!existing.IsActive || existing.RevokedAt != nil || existing.ServiceAccount == "") {
+		return "", "", fmt.Errorf("集群访问凭据已停用或吊销，不能通过重新申请自动恢复")
+	}
+	if err := s.CanIssueUserKubeConfig(ctx, clusterID, userID); err != nil {
+		return "", "", err
+	}
 	cluster, err := s.clusterBiz.GetCluster(ctx, clusterID)
 	if err != nil {
 		return "", "", err
 	}
-
-	// 获取集群的 clientset
 	clientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
 	if err != nil {
 		return "", "", err
 	}
-
-	// 生成 KubeConfig
-	kubeConfig, uniqueUsername, err := s.createKubeConfigForUser(clientset, cluster, username)
+	if lookupErr == nil {
+		content, err := s.generateKubeConfigForServiceAccount(ctx, clientset, cluster, existing.Namespace, existing.ServiceAccount)
+		return content, existing.ServiceAccount, err
+	}
+	content, serviceAccount, err := s.createKubeConfigForUser(ctx, clientset, cluster, username)
 	if err != nil {
 		return "", "", err
 	}
-
-	// 保存或更新凭据记录到数据库
-	kubeConfigRecord := &model.UserKubeConfig{
-		ClusterID:      uint64(clusterID),
-		UserID:         uint64(userID),
-		ServiceAccount: uniqueUsername,
-		Namespace:      OpsHubAuthNamespace,
-		IsActive:       true,
-		CreatedBy:      uint64(userID),
-	}
-
-	// 使用 ON DUPLICATE KEY UPDATE 处理重复记录
-	err = s.db.Where("cluster_id = ? AND user_id = ?", clusterID, userID).
-		Assign(kubeConfigRecord).
-		FirstOrCreate(kubeConfigRecord).Error
-
+	record := &model.UserKubeConfig{ClusterID: uint64(clusterID), UserID: uint64(userID), ServiceAccount: serviceAccount, Namespace: OpsHubAuthNamespace, IsActive: true, CreatedBy: uint64(userID)}
+	// Never use Assign: a concurrent revocation or member-created identity must
+	// not be overwritten by the legacy credential request flow.
+	err = s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ?", clusterID, userID).FirstOrCreate(record).Error
 	if err != nil {
 		return "", "", fmt.Errorf("保存凭据记录失败: %w", err)
 	}
-
-	return kubeConfig, uniqueUsername, nil
+	if !record.IsActive || record.RevokedAt != nil || record.ServiceAccount != serviceAccount || record.Namespace != OpsHubAuthNamespace {
+		return "", "", fmt.Errorf("用户凭据在申请期间发生变化，请重新加载；未覆盖原身份")
+	}
+	return content, serviceAccount, nil
 }
 
 // GetUserExistingKubeConfig 获取用户现有的KubeConfig（如果存在）
 func (s *ClusterService) GetUserExistingKubeConfig(ctx context.Context, clusterID uint, username string, userID uint) (string, string, error) {
 	// 从数据库查询用户在该集群的激活凭据
 	var config model.UserKubeConfig
-	err := s.db.Where("cluster_id = ? AND user_id = ? AND is_active = 1", clusterID, userID).
+	err := s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ? AND is_active = 1 AND revoked_at IS NULL", clusterID, userID).
 		Order("created_at DESC").
 		First(&config).Error
 
@@ -845,6 +746,9 @@ func (s *ClusterService) GetUserExistingKubeConfig(ctx context.Context, clusterI
 	}
 
 	// 获取集群信息
+	if err := s.CanIssueUserKubeConfig(ctx, clusterID, userID); err != nil {
+		return "", "", err
+	}
 	cluster, err := s.clusterBiz.GetCluster(ctx, clusterID)
 	if err != nil {
 		return "", "", err
@@ -857,7 +761,7 @@ func (s *ClusterService) GetUserExistingKubeConfig(ctx context.Context, clusterI
 	}
 
 	// 为现有的ServiceAccount生成kubeconfig
-	kubeConfig, err := s.generateKubeConfigForServiceAccount(clientset, cluster, config.ServiceAccount)
+	kubeConfig, err := s.generateKubeConfigForServiceAccount(ctx, clientset, cluster, config.Namespace, config.ServiceAccount)
 	if err != nil {
 		return "", "", fmt.Errorf("生成KubeConfig失败: %w", err)
 	}
@@ -865,151 +769,151 @@ func (s *ClusterService) GetUserExistingKubeConfig(ctx context.Context, clusterI
 	return kubeConfig, config.ServiceAccount, nil
 }
 
-// GenerateKubeConfigForServiceAccount 为现有的ServiceAccount生成kubeconfig（公开方法）
+// GenerateKubeConfigForServiceAccount resolves only a recorded active identity.
+// An arbitrary same-named SA in another namespace must never be substituted.
 func (s *ClusterService) GenerateKubeConfigForServiceAccount(ctx context.Context, clientset *kubernetes.Clientset, cluster *models.Cluster, saName string) (string, error) {
-	return s.generateKubeConfigForServiceAccount(clientset, cluster, saName)
-}
-
-// GenerateKubeConfigForSA 为现有的ServiceAccount生成kubeconfig（不需要context的版本）
-func (s *ClusterService) GenerateKubeConfigForSA(clientset *kubernetes.Clientset, cluster *models.Cluster, saName string) (string, error) {
-	return s.generateKubeConfigForServiceAccount(clientset, cluster, saName)
-}
-
-// generateKubeConfigForServiceAccount 为现有的ServiceAccount生成kubeconfig
-func (s *ClusterService) generateKubeConfigForServiceAccount(clientset *kubernetes.Clientset, cluster *models.Cluster, saName string) (string, error) {
-	ctx := context.TODO()
-
-	// 尝试从新命名空间获取 token
-	expiration := int64(86400 * 365) // 1年有效期
-	tr, err := clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
-		Spec: authenticationv1.TokenRequestSpec{
-			ExpirationSeconds: &expiration,
-		},
-	}, metav1.CreateOptions{})
-
-	var targetNamespace string
-	if err != nil {
-		// 新命名空间失败，尝试旧的 default 命名空间（兼容旧数据）
-		tr, err = clientset.CoreV1().ServiceAccounts("default").CreateToken(ctx, saName, &authenticationv1.TokenRequest{
-			Spec: authenticationv1.TokenRequestSpec{
-				ExpirationSeconds: &expiration,
-			},
-		}, metav1.CreateOptions{})
-		if err != nil {
-			// 两个命名空间都失败，尝试查找 Secret
-			targetNamespace = s.findServiceAccountNamespace(ctx, clientset, saName)
-			if targetNamespace == "" {
-				return "", fmt.Errorf("未找到 ServiceAccount: %s", saName)
-			}
-		} else {
-			targetNamespace = "default"
-		}
-	} else {
-		targetNamespace = OpsHubAuthNamespace
+	namespaces := []string{}
+	if err := s.db.WithContext(ctx).Model(&model.UserKubeConfig{}).
+		Where("cluster_id = ? AND service_account = ? AND is_active = 1 AND revoked_at IS NULL", cluster.ID, saName).
+		Distinct("namespace").Pluck("namespace", &namespaces).Error; err != nil {
+		return "", err
 	}
-
-	// 如果通过 TokenRequest 成功获取了 token
-	if tr != nil && err == nil {
-		token := tr.Status.Token
-		kubeConfig, err := s.generateKubeConfigContent(clientset, cluster, saName, token)
-		if err != nil {
-			return "", err
-		}
-		return kubeConfig, nil
+	if len(namespaces) != 1 {
+		return "", fmt.Errorf("ServiceAccount 的有效凭据作用域不存在或不唯一")
 	}
-
-	// TokenRequest 失败，尝试查找现有的 Secret
-	var secretName string
-	secrets, err := clientset.CoreV1().Secrets(targetNamespace).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, secret := range secrets.Items {
-			if strings.HasPrefix(secret.Name, saName+"-token") {
-				secretName = secret.Name
-				break
-			}
-		}
-	}
-
-	if secretName == "" {
-		return "", fmt.Errorf("获取 Token 失败且未找到现有 Secret")
-	}
-
-	secret, err := clientset.CoreV1().Secrets(targetNamespace).Get(ctx, secretName, metav1.GetOptions{})
-	if err != nil {
-		return "", fmt.Errorf("获取 Secret 失败: %w", err)
-	}
-
-	token, ok := secret.Data["token"]
-	if !ok {
-		return "", fmt.Errorf("Secret 中缺少 Token")
-	}
-
-	kubeConfig, err := s.generateKubeConfigContent(clientset, cluster, saName, string(token))
+	registered, err := s.clusterBiz.GetCluster(ctx, cluster.ID)
 	if err != nil {
 		return "", err
 	}
-	return kubeConfig, nil
+	return s.generateKubeConfigForServiceAccount(ctx, clientset, registered, namespaces[0], saName)
 }
 
-// findServiceAccountNamespace 查找 ServiceAccount 所在的命名空间
-func (s *ClusterService) findServiceAccountNamespace(ctx context.Context, clientset *kubernetes.Clientset, saName string) string {
-	// 先检查新命名空间
-	_, err := clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).Get(ctx, saName, metav1.GetOptions{})
-	if err == nil {
-		return OpsHubAuthNamespace
-	}
+func (s *ClusterService) GenerateKubeConfigForSA(ctx context.Context, clientset *kubernetes.Clientset, cluster *models.Cluster, saName string) (string, error) {
+	return s.GenerateKubeConfigForServiceAccount(ctx, clientset, cluster, saName)
+}
 
-	// 再检查旧命名空间
-	_, err = clientset.CoreV1().ServiceAccounts("default").Get(ctx, saName, metav1.GetOptions{})
-	if err == nil {
-		return "default"
+func credentialServiceAccountNamespace(namespace string) (string, error) {
+	// Empty namespace is the original credential model's default namespace,
+	// not permission to search for the same name in another namespace.
+	if namespace == "" {
+		namespace = "default"
 	}
+	if len(validation.IsDNS1123Label(namespace)) != 0 {
+		return "", fmt.Errorf("凭据命名空间无效")
+	}
+	return namespace, nil
+}
 
-	return ""
+const externalUserKubeConfigTokenSeconds int64 = 86400
+
+func (s *ClusterService) generateKubeConfigForServiceAccount(ctx context.Context, clientset kubernetes.Interface, cluster *models.Cluster, namespace, saName string) (string, error) {
+	return s.issueServiceAccountKubeConfig(ctx, clientset, cluster, namespace, saName, externalUserKubeConfigTokenSeconds, true)
+}
+
+const internalServiceAccountTokenSeconds int64 = 3600
+
+func (s *ClusterService) issueServiceAccountKubeConfig(ctx context.Context, clientset kubernetes.Interface, cluster *models.Cluster, namespace, saName string, expiration int64, allowLegacy bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	namespace, err := credentialServiceAccountNamespace(namespace)
+	if err != nil {
+		return "", err
+	}
+	if len(validation.IsDNS1123Subdomain(saName)) != 0 {
+		return "", fmt.Errorf("凭据 ServiceAccount 名称无效")
+	}
+	account, err := clientset.CoreV1().ServiceAccounts(namespace).Get(ctx, saName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("读取凭据绑定的 ServiceAccount 失败: %w", err)
+	}
+	token, err := clientset.CoreV1().ServiceAccounts(namespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
+		Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: &expiration},
+	}, metav1.CreateOptions{})
+	if err == nil {
+		if token == nil || token.Status.Token == "" {
+			return "", fmt.Errorf("TokenRequest 未返回有效凭据")
+		}
+		return s.generateKubeConfigContent(ctx, clientset, cluster, saName, token.Status.Token)
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	// Legacy Secret tokens are supported only when TokenRequest itself is not
+	// supported. Forbidden or failed requests must not trigger a credential fallback.
+	if !allowLegacy || (!k8serrors.IsNotFound(err) && !k8serrors.IsMethodNotSupported(err)) {
+		return "", fmt.Errorf("为指定 ServiceAccount 生成 Token 失败: %w", err)
+	}
+	if account.UID == "" {
+		return "", fmt.Errorf("ServiceAccount 身份无效")
+	}
+	secrets, err := clientset.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", fmt.Errorf("查询旧版 ServiceAccount Token 失败: %w", err)
+	}
+	for _, secret := range secrets.Items {
+		if secret.Type != v1.SecretTypeServiceAccountToken || secret.Annotations[v1.ServiceAccountNameKey] != saName || secret.Annotations[v1.ServiceAccountUIDKey] != string(account.UID) || len(secret.Data[v1.ServiceAccountTokenKey]) == 0 {
+			continue
+		}
+		return s.generateKubeConfigContent(ctx, clientset, cluster, saName, string(secret.Data[v1.ServiceAccountTokenKey]))
+	}
+	return "", fmt.Errorf("未找到与指定 ServiceAccount UID 匹配的旧版 Token")
 }
 
 // RevokeUserKubeConfig 吊销用户的 KubeConfig 凭据
-func (s *ClusterService) RevokeUserKubeConfig(ctx context.Context, clusterID uint, username string) error {
-	// 获取集群的 clientset
-	clientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
+func (s *ClusterService) RevokeUserKubeConfig(ctx context.Context, clusterID uint, serviceAccount string) error {
+	records := []model.UserKubeConfig{}
+	if err := s.db.WithContext(ctx).Where("cluster_id = ? AND service_account = ? AND is_active = 1 AND revoked_at IS NULL", clusterID, serviceAccount).Find(&records).Error; err != nil {
+		return err
+	}
+	if len(records) != 1 {
+		return fmt.Errorf("凭据不存在或身份记录不唯一，拒绝猜测 ServiceAccount 作用域")
+	}
+	return s.revokeExactUserCredential(ctx, &records[0])
+}
+
+func deleteCredentialServiceAccount(ctx context.Context, client kubernetes.Interface, namespace, name string) error {
+	namespace, err := credentialServiceAccountNamespace(namespace)
 	if err != nil {
 		return err
 	}
-
-	// 删除 ClusterRoleBinding (如果有的话，例如 admin 用户)
-	crbName := username + "-binding"
-	err = clientset.RbacV1().ClusterRoleBindings().Delete(ctx, crbName, metav1.DeleteOptions{})
-	if err != nil && !k8serrors.IsNotFound(err) {
-		// ClusterRoleBinding 可能不存在（普通用户没有），继续删除 ServiceAccount
+	account, err := client.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
 	}
-
-	// 删除 ServiceAccount - 在 opshub-auth namespace 中
-	err = clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).Delete(ctx, username, metav1.DeleteOptions{})
 	if err != nil {
-		return fmt.Errorf("删除 ServiceAccount 失败: %w", err)
+		return err
 	}
+	if account.UID == "" {
+		return fmt.Errorf("ServiceAccount 身份无效，拒绝删除")
+	}
+	uid := account.UID
+	err = client.CoreV1().ServiceAccounts(namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
 
-	// 更新数据库记录为已吊销（而不是删除）
-	// 这样可以保留审计日志，并且GetClusterCredentialUsers会过滤这些记录
-	now := time.Now()
-	err = s.db.Where("cluster_id = ? AND service_account = ?", clusterID, username).
-		Updates(map[string]interface{}{
-			"is_active":  false,
-			"revoked_at": now,
-		}).Error
+func (s *ClusterService) revokeExactUserCredential(ctx context.Context, record *model.UserKubeConfig) error {
+	client, err := s.clusterBiz.GetClusterClientset(ctx, uint(record.ClusterID))
 	if err != nil {
-		// 记录错误但不影响整体流程（K8s资源已删除）
+		return err
 	}
-
-	// 清除缓存
-	s.clearClientsetCache(clusterID)
-
+	if err := deleteCredentialServiceAccount(ctx, client, record.Namespace, record.ServiceAccount); err != nil {
+		return fmt.Errorf("撤销指定 ServiceAccount 失败: %w", err)
+	}
+	result := s.db.WithContext(ctx).Model(&model.UserKubeConfig{}).Where("id = ? AND cluster_id = ? AND user_id = ? AND service_account = ?", record.ID, record.ClusterID, record.UserID, record.ServiceAccount).
+		Updates(map[string]interface{}{"is_active": false, "revoked_at": time.Now()})
+	if result.Error != nil {
+		return fmt.Errorf("ServiceAccount 已撤销，凭据状态保存失败，请重试: %w", result.Error)
+	}
+	s.clearClientsetCache(uint(record.ClusterID))
 	return nil
 }
 
 // createKubeConfigForUser 创建用户专用的 KubeConfig
-func (s *ClusterService) createKubeConfigForUser(clientset *kubernetes.Clientset, cluster *models.Cluster, username string) (string, string, error) {
-	ctx := context.TODO()
+func (s *ClusterService) createKubeConfigForUser(ctx context.Context, clientset *kubernetes.Clientset, cluster *models.Cluster, username string) (string, string, error) {
 
 	// 确保 OpsHub 认证命名空间存在
 	if err := s.ensureOpsHubAuthNamespace(ctx, clientset); err != nil {
@@ -1019,164 +923,69 @@ func (s *ClusterService) createKubeConfigForUser(clientset *kubernetes.Clientset
 	// ServiceAccount名称直接使用 opshub-{username}
 	saName := fmt.Sprintf("opshub-%s", username)
 
-	// 检查ServiceAccount是否已存在
-	_, err := clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).Get(ctx, saName, metav1.GetOptions{})
-	if err != nil {
-		// ServiceAccount不存在，创建新的
-		if k8serrors.IsNotFound(err) {
-			sa := &v1.ServiceAccount{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: saName,
-					Labels: map[string]string{
-						"opshub.ydcloud-dy.com/created-by": "opshub",
-						"opshub.ydcloud-dy.com/username":  username,
-					},
-				},
-			}
-			_, err = clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).Create(ctx, sa, metav1.CreateOptions{})
-			if err != nil {
-				return "", "", fmt.Errorf("创建 ServiceAccount 失败: %w", err)
-			}
-
-			// 不再自动创建任何权限绑定
-			// 所有用户（包括 admin）都需要通过"角色授权"功能来分配权限
-		} else {
-			return "", "", fmt.Errorf("查询 ServiceAccount 失败: %w", err)
-		}
-	}
-	// 如果ServiceAccount已存在，直接使用，不需要重新创建权限绑定
-
-	// 使用 ServiceAccount 的 Token 创建请求
-	// 通过创建 TokenRequest API 获取临时 token
-	expiration := int64(86400 * 365) // 1年有效期
-	tr, err := clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
-		Spec: authenticationv1.TokenRequestSpec{
-			ExpirationSeconds: &expiration,
-		},
-	}, metav1.CreateOptions{})
-
-	if err != nil {
-		// 如果 TokenRequest 失败，尝试查找现有的 Secret
-		var secretName string
-		secrets, err := clientset.CoreV1().Secrets(OpsHubAuthNamespace).List(ctx, metav1.ListOptions{})
-		if err == nil {
-			for _, secret := range secrets.Items {
-				if strings.HasPrefix(secret.Name, saName+"-token") {
-					secretName = secret.Name
-					break
-				}
-			}
-		}
-
-		if secretName == "" {
-			return "", "", fmt.Errorf("获取 Token 失败且未找到现有 Secret: %w", err)
-		}
-
-		secret, err := clientset.CoreV1().Secrets(OpsHubAuthNamespace).Get(ctx, secretName, metav1.GetOptions{})
-		if err != nil {
-			return "", "", fmt.Errorf("获取 Secret 失败: %w", err)
-		}
-
-		token, ok := secret.Data["token"]
-		if !ok {
-			return "", "", fmt.Errorf("Secret 中缺少 Token")
-		}
-
-		kubeConfig, err := s.generateKubeConfigContent(clientset, cluster, saName, string(token))
-		if err != nil {
-			return "", "", err
-		}
-		return kubeConfig, saName, nil
+	if err := ensureMemberServiceAccount(ctx, clientset, saName, OpsHubAuthNamespace, false); err != nil {
+		return "", "", err
 	}
 
-	// 使用 TokenRequest 返回的 token
-	token := tr.Status.Token
-	kubeConfig, err := s.generateKubeConfigContent(clientset, cluster, saName, token)
+	kubeConfig, err := s.generateKubeConfigForServiceAccount(ctx, clientset, cluster, OpsHubAuthNamespace, saName)
 	if err != nil {
 		return "", "", err
 	}
 	return kubeConfig, saName, nil
 }
 
-// generateKubeConfigContent 生成 kubeconfig 内容
-func (s *ClusterService) generateKubeConfigContent(clientset *kubernetes.Clientset, cluster *models.Cluster, username, token string) (string, error) {
-	// 优先从集群获取 CA 证书
-	caCert, err := s.getClusterCACert(clientset)
-	if err != nil {
-		// 如果从集群获取失败，尝试从原始 kubeconfig 中提取
-		originalKubeConfig, decryptErr := biz.DecryptKubeConfig(cluster.KubeConfig)
-		if decryptErr == nil {
-			caCert = extractCAFromKubeconfig(originalKubeConfig)
-			if caCert == "" {
-				return "", fmt.Errorf("无法从原始 kubeconfig 中提取 CA 证书")
-			}
-		} else {
-			return "", fmt.Errorf("解密集群 kubeconfig 失败: %w", decryptErr)
+// generateKubeConfigContent copies cluster transport settings, never the
+// registered administrator's auth-info, into a new single-user kubeconfig.
+func (s *ClusterService) generateKubeConfigContent(ctx context.Context, clientset kubernetes.Interface, cluster *models.Cluster, username, token string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	target := &clientcmdapi.Cluster{Server: cluster.APIEndpoint}
+	if cluster.KubeConfig != "" {
+		source := cluster.KubeConfig
+		if decrypted, err := biz.DecryptKubeConfig(source); err == nil {
+			source = decrypted
 		}
-	}
-
-	// 验证 CA 证书不为空
-	if caCert == "" {
-		return "", fmt.Errorf("CA 证书为空")
-	}
-
-	// 解密集群的原始 kubeconfig 获取 server 地址
-	serverURL := cluster.APIEndpoint
-	if serverURL == "" {
-		originalKubeConfig, err := biz.DecryptKubeConfig(cluster.KubeConfig)
+		registered, err := clientcmd.Load([]byte(source))
 		if err != nil {
-			return "", fmt.Errorf("解密集群 kubeconfig 失败: %w", err)
+			return "", fmt.Errorf("集群注册的连接配置无效")
 		}
-
-		lines := strings.Split(originalKubeConfig, "\n")
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "server:") {
-				serverURL = strings.TrimPrefix(line, "server:")
-				serverURL = strings.TrimSpace(serverURL)
-				serverURL = strings.Trim(serverURL, "\"")
-				serverURL = strings.Trim(serverURL, "'")
-				break
-			}
+		active := registered.Contexts[registered.CurrentContext]
+		if active == nil || registered.Clusters[active.Cluster] == nil {
+			return "", fmt.Errorf("集群注册的当前上下文无效")
 		}
+		target = registered.Clusters[active.Cluster].DeepCopy()
+		if cluster.APIEndpoint != "" {
+			target.Server = cluster.APIEndpoint
+		}
+	} else {
+		// Legacy callers without registered transport data may use public CA
+		// metadata. This does not enumerate Secret contents with an admin client.
+		certificate, err := s.getClusterCACert(ctx, clientset)
+		if err != nil {
+			return "", err
+		}
+		target.CertificateAuthorityData = certificate
 	}
-
-	if serverURL == "" {
-		return "", fmt.Errorf("无法确定集群的 API Server 地址")
+	if target.Server == "" {
+		return "", fmt.Errorf("无法确定集群 API Server 地址")
 	}
-
-	// 生成 KubeConfig 内容（使用标准的 kubectl 格式）
-	kubeConfigContent := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-  - name: %s
-    cluster:
-      certificate-authority-data: %s
-      server: %s
-contexts:
-  - name: %s
-    context:
-      cluster: %s
-      user: %s
-current-context: %s
-preferences: {}
-users:
-  - name: %s
-    user:
-      token: %s
-`,
-		cluster.Name,
-		caCert,
-		serverURL,
-		cluster.Name+"-context",
-		cluster.Name,
-		username,
-		cluster.Name+"-context",
-		username,
-		token,
-	)
-
-	return kubeConfigContent, nil
+	result := clientcmdapi.NewConfig()
+	result.Clusters["opshub-cluster"] = target
+	result.AuthInfos[username] = &clientcmdapi.AuthInfo{Token: token}
+	result.Contexts["opshub-context"] = &clientcmdapi.Context{Cluster: "opshub-cluster", AuthInfo: username}
+	result.CurrentContext = "opshub-context"
+	if err := clientcmdapi.FlattenConfig(result); err != nil {
+		return "", fmt.Errorf("读取集群 CA 证书失败")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	content, err := clientcmd.Write(*result)
+	if err != nil {
+		return "", fmt.Errorf("生成用户连接配置失败")
+	}
+	return string(content), nil
 }
 
 // extractCAFromKubeconfig 从 kubeconfig 内容中提取 CA 证书
@@ -1213,159 +1022,73 @@ func extractCAFromKubeconfig(kubeconfig string) string {
 	return ""
 }
 
-// getClusterCACert 获取集群的 CA 证书
-func (s *ClusterService) getClusterCACert(clientset *kubernetes.Clientset) (string, error) {
-	// 尝试从 kube-system 命名空间的 ServiceAccount Secret 获取
-	secrets, err := clientset.CoreV1().Secrets("kube-system").List(context.TODO(), metav1.ListOptions{})
-	if err == nil {
-		for _, secret := range secrets.Items {
-			if strings.HasPrefix(secret.Name, "default-token-") || strings.HasPrefix(secret.Name, "coredns-token-") {
-				if caCert, ok := secret.Data["ca.crt"]; ok {
-					// CA 证书已经是 DER 格式，需要 base64 编码
-					// k8s 存储的 ca.crt 已经是 PEM 格式，需要转换为 base64
-					return base64.StdEncoding.EncodeToString(caCert), nil
-				}
-			}
+// getClusterCACert reads only the public cluster-info ConfigMap. Normal user
+// clients obtain transport data directly from the registered kubeconfig.
+func (s *ClusterService) getClusterCACert(ctx context.Context, clientset kubernetes.Interface) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cm, err := clientset.CoreV1().ConfigMaps("kube-public").Get(ctx, "cluster-info", metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("读取集群公开 CA 配置失败: %w", err)
+	}
+	config, err := clientcmd.Load([]byte(cm.Data["kubeconfig"]))
+	if err != nil {
+		return nil, fmt.Errorf("公开集群 CA 配置无效")
+	}
+	// cluster-info commonly has one cluster and no current-context.
+	if len(config.Clusters) != 1 {
+		return nil, fmt.Errorf("公开集群 CA 配置不唯一")
+	}
+	for _, cluster := range config.Clusters {
+		if len(cluster.CertificateAuthorityData) > 0 {
+			return append([]byte(nil), cluster.CertificateAuthorityData...), nil
 		}
 	}
-
-	// 如果 kube-system 中没找到，尝试从所有命名空间查找任何包含 ca.crt 的 Secret
-	allSecrets, err := clientset.CoreV1().Secrets("").List(context.TODO(), metav1.ListOptions{})
-	if err == nil {
-		for _, secret := range allSecrets.Items {
-			if caCert, ok := secret.Data["ca.crt"]; ok && len(caCert) > 0 {
-				return base64.StdEncoding.EncodeToString(caCert), nil
-			}
-		}
-	}
-
-	// 如果还没找到，尝试从 ConfigMap 获取
-	cm, err := clientset.CoreV1().ConfigMaps("kube-public").Get(context.TODO(), "cluster-info", metav1.GetOptions{})
-	if err == nil {
-		if kubeconfig, ok := cm.Data["kubeconfig"]; ok {
-			// 从 kubeconfig 中提取 CA 证书
-			lines := strings.Split(kubeconfig, "\n")
-			inCA := false
-			var caData strings.Builder
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "certificate-authority-data:") {
-					inCA = true
-					// 尝试获取同一行的数据
-					parts := strings.SplitN(line, ":", 2)
-					if len(parts) == 2 {
-						data := strings.TrimSpace(parts[1])
-						if data != "" && !strings.HasPrefix(data, "server:") {
-							return data, nil
-						}
-					}
-					continue
-				}
-				if inCA {
-					// 如果遇到新的字段（包含冒号且不是续行），说明 CA 数据结束
-					if strings.Contains(line, ":") {
-						break
-					}
-					if line != "" {
-						caData.WriteString(line)
-					}
-				}
-			}
-			if caData.String() != "" {
-				return caData.String(), nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("无法获取集群 CA 证书")
+	return nil, fmt.Errorf("公开集群配置缺少 CA 证书")
 }
 
 // RevokeCredentialFully 完全吊销用户凭据（删除 SA、RoleBinding 和数据库记录）
 func (s *ClusterService) RevokeCredentialFully(ctx context.Context, clusterID uint, serviceAccount, username string) error {
-	// 获取集群的 clientset
-	clientset, err := s.clusterBiz.GetClusterClientset(ctx, clusterID)
-	if err != nil {
-		return fmt.Errorf("获取K8s客户端失败: %w", err)
+	var user struct{ ID uint64 }
+	if err := s.db.WithContext(ctx).Table("sys_user").Select("id").Where("username = ?", username).Take(&user).Error; err != nil {
+		return fmt.Errorf("无法确定凭据所属用户: %w", err)
 	}
-
-	// 1. 删除所有相关的 ClusterRoleBindings（检查两个命名空间）
-	crbs, err := clientset.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, crb := range crbs.Items {
-			// 检查是否有 Subject 引用了这个 ServiceAccount（支持两个命名空间）
-			for _, subject := range crb.Subjects {
-				if subject.Kind == "ServiceAccount" && subject.Name == serviceAccount &&
-					(subject.Namespace == OpsHubAuthNamespace || subject.Namespace == "default") {
-					_ = clientset.RbacV1().ClusterRoleBindings().Delete(ctx, crb.Name, metav1.DeleteOptions{})
-					break
-				}
+	records := []model.UserKubeConfig{}
+	if err := s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ? AND service_account = ?", clusterID, user.ID, serviceAccount).Find(&records).Error; err != nil {
+		return err
+	}
+	if len(records) != 1 {
+		return fmt.Errorf("凭据所属用户或作用域不唯一，拒绝删除")
+	}
+	// Revoke the exact SA first, so rejected cleanup cannot leave usable tokens.
+	if err := s.revokeExactUserCredential(ctx, &records[0]); err != nil {
+		return err
+	}
+	return withMemberBindingTransaction(ctx, s.db, func(tx *gorm.DB, changes *memberBindingChanges) error {
+		var bindings []model.K8sUserRoleBinding
+		if err := tx.Where("cluster_id = ? AND user_id = ?", clusterID, user.ID).Order("id").Find(&bindings).Error; err != nil {
+			return fmt.Errorf("凭据已停用，读取待清理授权失败: %w", err)
+		}
+		namespace, err := credentialServiceAccountNamespace(records[0].Namespace)
+		if err != nil {
+			return fmt.Errorf("凭据已停用，但作用域无效，无法认定完全撤销: %w", err)
+		}
+		manager := NewRoleBindingService(tx)
+		for i := range bindings {
+			binding := &bindings[i]
+			if binding.SubjectName == "" && namespace != OpsHubAuthNamespace {
+				return fmt.Errorf("凭据已停用，但历史授权 %d 无法确认 ServiceAccount 所属命名空间，未清理；请管理员核对", binding.ID)
+			}
+			if binding.SubjectName != "" && (binding.SubjectName != serviceAccount || binding.SubjectNamespace != namespace) {
+				return fmt.Errorf("凭据已停用，但授权 %d 的身份不一致，未清理该绑定；请管理员核对", binding.ID)
+			}
+			if err := manager.deleteRoleReference(ctx, binding, changes); err != nil {
+				return fmt.Errorf("凭据已停用，但授权 %d 未能安全清理，不能认定完全撤销: %w", binding.ID, err)
 			}
 		}
-	}
-
-	// 2. 删除所有命名空间中的 RoleBindings（检查两个命名空间）
-	namespaces, err := clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, ns := range namespaces.Items {
-			rbs, err := clientset.RbacV1().RoleBindings(ns.Name).List(ctx, metav1.ListOptions{})
-			if err != nil {
-				continue
-			}
-			for _, rb := range rbs.Items {
-				// 检查是否有 Subject 引用了这个 ServiceAccount（支持两个命名空间）
-				for _, subject := range rb.Subjects {
-					if subject.Kind == "ServiceAccount" && subject.Name == serviceAccount &&
-						(subject.Namespace == OpsHubAuthNamespace || subject.Namespace == "default") {
-						_ = clientset.RbacV1().RoleBindings(ns.Name).Delete(ctx, rb.Name, metav1.DeleteOptions{})
-						break
-					}
-				}
-			}
-		}
-	}
-
-	// 3. 删除 ServiceAccount（先尝试新命名空间，再尝试旧命名空间）
-	deleted := false
-	err = clientset.CoreV1().ServiceAccounts(OpsHubAuthNamespace).Delete(ctx, serviceAccount, metav1.DeleteOptions{})
-	if err == nil {
-		deleted = true
-	} else if !k8serrors.IsNotFound(err) {
-		return fmt.Errorf("删除 ServiceAccount 失败: %w", err)
-	}
-
-	// 如果新命名空间没找到，尝试从旧命名空间删除
-	if !deleted {
-		err = clientset.CoreV1().ServiceAccounts("default").Delete(ctx, serviceAccount, metav1.DeleteOptions{})
-		if err != nil && !k8serrors.IsNotFound(err) {
-			return fmt.Errorf("删除 ServiceAccount 失败: %w", err)
-		}
-	}
-
-	// 4. 获取用户ID
-	var user struct {
-		ID uint64
-	}
-	err = s.db.Table("sys_user").Select("id").Where("username = ?", username).First(&user).Error
-	if err != nil {
-		// 如果找不到用户，只删除SA即可
 		return nil
-	}
-
-	// 5. 标记凭据记录为已吊销（而不是删除）
-	// 这样可以保留审计日志，并且GetClusterCredentialUsers会过滤这些记录
-	now := time.Now()
-	s.db.Where("cluster_id = ? AND user_id = ? AND service_account = ?", clusterID, user.ID, serviceAccount).
-		Updates(map[string]interface{}{
-			"is_active":  false,
-			"revoked_at": now,
-		})
-
-	// 6. 删除数据库记录 - k8s_user_role_bindings（角色绑定可以删除，因为凭据本身已吊销）
-	s.db.Table("k8s_user_role_bindings").
-		Where("cluster_id = ? AND user_id = ?", clusterID, user.ID).
-		Delete(&model.K8sUserRoleBinding{})
-
-	return nil
+	})
 }
 
 // ensureOpsHubAuthNamespace 确保 OpsHub 认证命名空间存在
@@ -1407,123 +1130,37 @@ func (s *ClusterService) ensureOpsHubAuthNamespace(ctx context.Context, clientse
 	return nil
 }
 
-// SyncClusterStatus 同步单个集群的状态信息
-func (s *ClusterService) SyncClusterStatus(ctx context.Context, clusterID uint) error {
-	// 获取 clientset
-	clientset, err := s.GetCachedClientset(ctx, clusterID)
-	if err != nil {
-		// 连接失败，更新状态
-		s.db.Model(&models.Cluster{}).Where("id = ?", clusterID).Update("status", models.ClusterStatusFailed)
-		return fmt.Errorf("连接集群失败: %w", err)
-	}
-
-	// 获取节点列表
-	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("获取节点列表失败: %w", err)
-	}
-	nodeCount := len(nodes.Items)
-
-	// 获取 Pod 列表
-	pods, err := clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("获取 Pod 列表失败: %w", err)
-	}
-	podCount := len(pods.Items)
-
-	// 获取版本信息
-	version, err := s.clusterBiz.TestClusterConnection(ctx, clusterID)
-	if err != nil {
-		// 无法获取版本，但已经连接成功，更新为正常状态
-		s.db.Model(&models.Cluster{}).Where("id = ?", clusterID).Update("status", models.ClusterStatusNormal)
-	} else {
-		// 更新版本和状态
-		s.db.Model(&models.Cluster{}).Where("id = ?", clusterID).Updates(map[string]interface{}{
-			"version": version,
-			"status":  models.ClusterStatusNormal,
-		})
-	}
-
-	// 更新节点数和 Pod 数到数据库
-	now := time.Now()
-	err = s.db.Model(&models.Cluster{}).
-		Where("id = ?", clusterID).
-		Updates(map[string]interface{}{
-			"node_count":       nodeCount,
-			"pod_count":        podCount,
-			"status_synced_at": &now,
-		}).Error
-	if err != nil {
-		return fmt.Errorf("更新集群状态失败: %w", err)
-	}
-
-	return nil
-}
-
-// SyncAllClustersStatus 同步所有集群的状态信息（用于定时任务）
-func (s *ClusterService) SyncAllClustersStatus(ctx context.Context) error {
-	clusters, err := s.clusterBiz.ListClusters(ctx)
-	if err != nil {
-		return fmt.Errorf("获取集群列表失败: %w", err)
-	}
-
-	// 并发同步所有集群状态
-	var wg sync.WaitGroup
-	errChan := make(chan error, len(clusters))
-
-	for _, cluster := range clusters {
-		wg.Add(1)
-		go func(id uint) {
-			defer wg.Done()
-			if err := s.SyncClusterStatus(ctx, id); err != nil {
-				// 记录错误但继续处理其他集群
-				errChan <- err
-			}
-		}(cluster.ID)
-	}
-
-	wg.Wait()
-	close(errChan)
-
-	// 收集错误（如果有）
-	var errors []error
-	for err := range errChan {
-		errors = append(errors, err)
-	}
-
-	if len(errors) > 0 {
-		return fmt.Errorf("部分集群同步失败，共 %d 个错误", len(errors))
-	}
-
-	return nil
-}
-
 // GetRESTConfig 获取用户的 REST Config（用于 WebSocket shell 等）
 func (s *ClusterService) GetRESTConfig(clusterID uint, userID uint) (*rest.Config, error) {
-	ctx := context.Background()
+	return s.GetRESTConfigForUser(context.Background(), clusterID, userID)
+}
 
-	// 检查用户是否是平台管理员
+// GetRESTConfigForUser returns a REST config with the same privilege selection as GetClientsetForUser.
+func (s *ClusterService) GetRESTConfigForUser(ctx context.Context, clusterID uint, userID uint) (*rest.Config, error) {
 	isPlatformAdmin, err := s.isPlatformAdmin(ctx, userID)
 	if err != nil {
-		// 如果检查角色失败，继续使用普通用户逻辑
-	} else if isPlatformAdmin {
+		return nil, err
+	}
+	if isPlatformAdmin {
 		return s.clusterBiz.GetClusterRESTConfig(ctx, clusterID)
 	}
 
-	// 非平台管理员，使用用户个人的 ServiceAccount 凭据
-
-	// 查询用户的 ServiceAccount 凭据
+	// Even a delegated cluster owner needs a current credential. A stale role
+	// row must not revive a revoked principal through the registered kubeconfig.
 	var config model.UserKubeConfig
-	err = s.db.Where("cluster_id = ? AND user_id = ? AND is_active = 1", clusterID, userID).
-		Order("created_at DESC").
-		First(&config).Error
-
+	err = s.db.WithContext(ctx).Where("cluster_id = ? AND user_id = ? AND is_active = 1 AND revoked_at IS NULL", clusterID, userID).
+		Order("created_at DESC").First(&config).Error
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("用户尚未申请该集群的访问凭据")
+			return nil, ErrClusterAccessDenied
 		}
 		return nil, fmt.Errorf("查询用户凭据失败: %w", err)
 	}
+	if strings.TrimSpace(config.ServiceAccount) == "" {
+		return nil, ErrClusterAccessDenied
+	}
+	// Delegated administrators use their own SA too. A database role name must
+	// not bypass Kubernetes RBAC or hide the identity from the cluster audit log.
 
 	// 获取集群信息
 	cluster, err := s.clusterBiz.GetCluster(ctx, clusterID)
@@ -1538,7 +1175,7 @@ func (s *ClusterService) GetRESTConfig(clusterID uint, userID uint) (*rest.Confi
 	}
 
 	// 为用户的 ServiceAccount 生成 kubeconfig
-	kubeConfigContent, err := s.generateKubeConfigForServiceAccount(adminClientset, cluster, config.ServiceAccount)
+	kubeConfigContent, err := s.issueServiceAccountKubeConfig(ctx, adminClientset, cluster, config.Namespace, config.ServiceAccount, internalServiceAccountTokenSeconds, false)
 	if err != nil {
 		return nil, fmt.Errorf("生成用户 kubeconfig 失败: %w", err)
 	}
@@ -1548,7 +1185,25 @@ func (s *ClusterService) GetRESTConfig(clusterID uint, userID uint) (*rest.Confi
 	if err != nil {
 		return nil, fmt.Errorf("创建 REST config 失败: %w", err)
 	}
+	previousWrap := restConfig.WrapTransport
+	restConfig.WrapTransport = func(base http.RoundTripper) http.RoundTripper {
+		if previousWrap != nil {
+			base = previousWrap(base)
+		}
+		return &userNamespaceTransport{
+			base: base,
+			check: func(requestCtx context.Context) error {
+				return s.CheckUserResourceMembership(requestCtx, clusterID, userID)
+			},
+			namespaces: func(requestCtx context.Context) ([]string, error) {
+				grants, err := s.userAccessGrants(requestCtx, clusterID, userID)
+				if err != nil {
+					return nil, err
+				}
+				return namespaceGrantCandidates(grants), nil
+			},
+		}
+	}
 
 	return restConfig, nil
 }
-

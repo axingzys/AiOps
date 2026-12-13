@@ -1,0 +1,21 @@
+[Unit]
+Description=OpsHub read-only NFS directory accounting
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/opshub/storage-nfs-directory-collector.py --config /etc/opshub/nfs-directory.json
+TimeoutStartSec=660
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/opshub/nfs-directory /var/lib/node_exporter/textfile_collector
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+

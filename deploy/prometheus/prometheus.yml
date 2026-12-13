@@ -2,13 +2,24 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
-scrape_configs:
-  - job_name: opshub_backend
-    static_configs:
-      - targets:
-          - backend:9876
+scrape_config_files: ['/etc/prometheus/file_sd/apm-jobs/*.yml']
 
+scrape_configs:
+  # The backend has no /metrics endpoint; retain Agent service discovery.
   - job_name: opshub_agent
     file_sd_configs:
       - files:
           - /etc/prometheus/file_sd/*.json
+
+  - job_name: opshub_site_agent_reports
+    honor_labels: true
+    honor_timestamps: true
+    track_timestamps_staleness: true
+    static_configs:
+      - targets: ['backend:9192']
+
+  # Pilot identities supply independent targets under a subdirectory. The Agent
+  # discovery file pattern above matches only the top-level directory.
+  - job_name: opshub_apm_spans
+    file_sd_configs:
+      - files: ['/etc/prometheus/file_sd/apm/*.json']

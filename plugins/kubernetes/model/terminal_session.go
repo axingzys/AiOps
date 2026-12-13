@@ -25,13 +25,16 @@ import (
 
 // TerminalSession 终端会话录制记录
 type TerminalSession struct {
-	ID           uint      `gorm:"primaryKey" json:"id"`
-	CreatedAt    time.Time `gorm:"type:datetime" json:"createdAt"`
-	UpdatedAt    time.Time `gorm:"type:datetime" json:"updatedAt"`
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	CreatedAt time.Time `gorm:"type:datetime" json:"createdAt"`
+	UpdatedAt time.Time `gorm:"type:datetime" json:"updatedAt"`
 
 	// 集群信息
 	ClusterID   uint   `gorm:"not null;index:idx_cluster_id" json:"clusterId"`
 	ClusterName string `gorm:"size:100" json:"clusterName"`
+
+	TargetType string `gorm:"size:10;not null;default:'pod'" json:"targetType"`
+	NodeName   string `gorm:"size:253" json:"nodeName"`
 
 	// Pod 信息
 	Namespace     string `gorm:"size:100;not null;index:idx_namespace" json:"namespace"`
@@ -43,9 +46,9 @@ type TerminalSession struct {
 	Username string `gorm:"size:100" json:"username"`
 
 	// 录制文件信息
-	RecordingPath string `gorm:"size:500;not null" json:"recordingPath"` // asciinema录制文件路径
-	Duration      int    `json:"duration"`                              // 会话时长（秒）
-	FileSize      int64  `json:"fileSize"`                              // 文件大小（字节）
+	RecordingPath string `gorm:"size:500;not null" json:"-"` // asciinema录制文件路径
+	Duration      int    `json:"duration"`                   // 会话时长（秒）
+	FileSize      int64  `json:"fileSize"`                   // 文件大小（字节）
 
 	// 状态
 	Status string `gorm:"size:20;default:'completed'" json:"status"` // recording, completed, failed
@@ -61,4 +64,9 @@ const (
 	SessionStatusRecording = "recording" // 录制中
 	SessionStatusCompleted = "completed" // 已完成
 	SessionStatusFailed    = "failed"    // 失败
+)
+
+const (
+	TerminalTargetPod  = "pod"
+	TerminalTargetNode = "node"
 )

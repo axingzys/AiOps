@@ -61,8 +61,8 @@ type AlertChannel struct {
 	ChannelType string `gorm:"type:varchar(20);not null" json:"channelType"` // 通道类型: email, webhook, wechat, dingtalk, feishu
 	Enabled     bool   `gorm:"type:tinyint(1);default:1" json:"enabled"`     // 是否启用
 
-	// 通道配置（JSON格式存储）
-	Config string `gorm:"type:text" json:"config"` // 通道配置
+	// 通道配置为加密信封，兼容读取旧版 JSON。
+	Config string `gorm:"type:longtext" json:"config"`
 
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -124,10 +124,11 @@ func (AlertReceiverChannel) TableName() string {
 type AlertLog struct {
 	ID              uint      `gorm:"primarykey" json:"id"`
 	AlertType       string    `gorm:"type:varchar(50);not null;index" json:"alertType"` // 告警类型
-	ResourceType    string    `gorm:"type:varchar(20);not null;default:'domain';index" json:"resourceType"`
+	ResourceType    string    `gorm:"type:varchar(50);not null;default:'domain';index" json:"resourceType"`
 	ResourceID      uint      `gorm:"index" json:"resourceId"`
 	ResourceName    string    `gorm:"type:varchar(255)" json:"resourceName"`
 	ResourceTarget  string    `gorm:"type:varchar(255)" json:"resourceTarget"`
+	DetailPath      string    `gorm:"size:255" json:"detailPath,omitempty"`
 	Metric          string    `gorm:"type:varchar(50);index" json:"metric"`
 	Severity        string    `gorm:"type:varchar(20)" json:"severity"`
 	CurrentValue    *float64  `gorm:"type:double" json:"currentValue"`
@@ -137,7 +138,7 @@ type AlertLog struct {
 	Domain          string    `gorm:"type:varchar(255);not null" json:"domain"` // 域名
 	Status          string    `gorm:"type:varchar(20);not null" json:"status"`  // 状态: success, failed
 	Message         string    `gorm:"type:text" json:"message"`                 // 告警消息内容
-	ChannelType     string    `gorm:"type:varchar(20)" json:"channelType"`      // 发送通道
+	ChannelType     string    `gorm:"type:varchar(100)" json:"channelType"`     // 发送通道
 	ErrorMsg        string    `gorm:"type:text" json:"errorMsg"`                // 错误信息
 	SentAt          time.Time `gorm:"index" json:"sentAt"`                      // 发送时间
 	CreatedAt       time.Time `json:"createdAt"`

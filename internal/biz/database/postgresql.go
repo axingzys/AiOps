@@ -5,76 +5,80 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
-	"net/url"
 	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/ydcloud-dy/opshub/pkg/agentdb"
 )
 
-func testPostgreSQLConnection(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, error) {
+func testPostgreSQLConnection(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, error) {
 	db, err := openPostgreSQLDB(item, credential)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer db.Close()
 
 	testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(testCtx); err != nil {
-		return "", fmt.Errorf("连接数据库失败: %w", err)
+		return "", "", fmt.Errorf("连接数据库失败: %w", err)
 	}
 
-	return readPostgreSQLCompatibleVersion(testCtx, db, item.DBType)
+	return readPostgreSQLVersionInfo(testCtx, db, item.DBType)
 }
 
-func collectPostgreSQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
-	db, err := openPostgreSQLDB(item, credential)
+func collectPostgreSQLMetadata(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential) (string, string, []*DatabaseSchema, []*DatabaseTable, []*DatabaseColumn, []*DatabaseIndex, []*DatabaseTableRelation, error) {
+	db, release, err := acquirePostgreSQLDB(ctx, item, credential)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
-	defer db.Close()
+	defer release()
 
 	queryCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := db.PingContext(queryCtx); err != nil {
-		return "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
+		return "", "", nil, nil, nil, nil, nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
 
-	version, err := readPostgreSQLCompatibleVersion(queryCtx, db, item.DBType)
+	version, versionDetail, err := readPostgreSQLVersionInfo(queryCtx, db, item.DBType)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
 
+	metadataProgress(ctx, 15)
 	schemas, err := collectPostgreSQLSchemas(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
+	metadataProgress(ctx, 30)
 	tables, err := collectPostgreSQLTables(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
+	metadataProgress(ctx, 50)
 	columns, err := collectPostgreSQLColumns(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
+	metadataProgress(ctx, 70)
 	indexes, err := collectPostgreSQLIndexes(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
+	metadataProgress(ctx, 85)
 	relations, err := collectPostgreSQLRelations(queryCtx, db)
 	if err != nil {
-		return "", nil, nil, nil, nil, nil, err
+		return "", "", nil, nil, nil, nil, nil, err
 	}
-	return version, schemas, tables, columns, indexes, relations, nil
+	return version, versionDetail, schemas, tables, columns, indexes, relations, nil
 }
 
 func executePostgreSQLQuery(ctx context.Context, item *DatabaseInstance, credential *ConnectionCredential, schemaName, sqlType, sqlText string, limit, timeoutSeconds int) (*DatabaseQueryResultVO, error) {
-	db, err := openPostgreSQLDB(item, credential)
+	db, release, err := acquirePostgreSQLDB(ctx, item, credential)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer release()
 
 	queryCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
@@ -117,126 +121,48 @@ func openPostgreSQLDB(item *DatabaseInstance, credential *ConnectionCredential) 
 		return nil, fmt.Errorf("凭据密码不能为空")
 	}
 
-	dbName := strings.TrimSpace(item.DefaultDatabase)
+	dbName := item.ConnectionDatabase
+	if dbName == "" {
+		dbName = strings.TrimSpace(item.DefaultDatabase)
+	}
 	if dbName == "" {
 		dbName = strings.TrimSpace(credential.Username)
 	}
-	sslMode := "disable"
-	if item.TLSEnabled {
-		sslMode = "require"
-	}
-
-	dsn := url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(strings.TrimSpace(credential.Username), credential.Password),
-		Host:   net.JoinHostPort(strings.TrimSpace(item.Host), fmt.Sprintf("%d", item.Port)),
-		Path:   dbName,
-	}
-	query := dsn.Query()
-	query.Set("sslmode", sslMode)
-	query.Set("connect_timeout", "5")
-	dsn.RawQuery = query.Encode()
-
-	db, err := sql.Open("pgx", dsn.String())
+	db, err := agentdb.OpenPostgreSQL(net.JoinHostPort(strings.TrimSpace(item.Host), fmt.Sprintf("%d", item.Port)),
+		dbName, strings.TrimSpace(credential.Username), credential.Password, item.TLSEnabled)
 	if err != nil {
 		return nil, fmt.Errorf("创建数据库连接失败: %w", err)
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(time.Minute)
 	return db, nil
 }
 
 func collectPostgreSQLSchemas(ctx context.Context, db *sql.DB) ([]*DatabaseSchema, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT
-	n.nspname,
-	COALESCE(pg_encoding_to_char(d.encoding), ''),
-	COALESCE(d.datcollate, ''),
-	COALESCE(SUM(CASE WHEN c.oid IS NULL THEN 0 ELSE pg_total_relation_size(c.oid) END), 0)::bigint,
-	COUNT(c.oid)::bigint
-FROM pg_namespace n
-CROSS JOIN pg_database d
-LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-WHERE d.datname = current_database()
-	AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-	AND n.nspname NOT LIKE 'pg_toast%'
-GROUP BY n.nspname, d.encoding, d.datcollate
-ORDER BY n.nspname`)
+	rows, err := agentdb.ReadPostgreSQLSchemas(ctx, db, -1)
 	if err != nil {
-		return nil, fmt.Errorf("读取 Schema 元数据失败: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-
-	items := make([]*DatabaseSchema, 0)
-	for rows.Next() {
-		var (
-			item       DatabaseSchema
-			sizeBytes  int64
-			tableCount int64
-		)
-		if err := rows.Scan(&item.SchemaName, &item.Charset, &item.Collation, &sizeBytes, &tableCount); err != nil {
-			return nil, fmt.Errorf("解析 Schema 元数据失败: %w", err)
-		}
-		item.SizeBytes = sizeBytes
-		item.TableCount = int(tableCount)
-		items = append(items, &item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 Schema 元数据失败: %w", err)
+	items := make([]*DatabaseSchema, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, &DatabaseSchema{
+			SchemaName: row.SchemaName, Charset: row.Charset, Collation: row.Collation,
+			SizeBytes: row.SizeBytes, TableCount: row.TableCount,
+		})
 	}
 	return items, nil
 }
 
 func collectPostgreSQLTables(ctx context.Context, db *sql.DB) ([]*DatabaseTable, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT
-	n.nspname,
-	c.relname,
-	CASE c.relkind
-		WHEN 'r' THEN 'BASE TABLE'
-		WHEN 'p' THEN 'PARTITIONED TABLE'
-		WHEN 'v' THEN 'VIEW'
-		WHEN 'm' THEN 'MATERIALIZED VIEW'
-		WHEN 'f' THEN 'FOREIGN TABLE'
-		ELSE c.relkind::text
-	END,
-	'',
-	COALESCE(GREATEST(c.reltuples, 0)::bigint, 0),
-	COALESCE(pg_relation_size(c.oid), 0),
-	COALESCE(pg_indexes_size(c.oid), 0),
-	COALESCE(obj_description(c.oid), '')
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-	AND n.nspname NOT LIKE 'pg_toast%'
-	AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-ORDER BY n.nspname, c.relname`)
+	rows, err := agentdb.ReadPostgreSQLTables(ctx, db, -1)
 	if err != nil {
-		return nil, fmt.Errorf("读取表元数据失败: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-
-	items := make([]*DatabaseTable, 0)
-	for rows.Next() {
-		var item DatabaseTable
-		if err := rows.Scan(
-			&item.SchemaName,
-			&item.Name,
-			&item.TableType,
-			&item.Engine,
-			&item.RowCount,
-			&item.DataSizeBytes,
-			&item.IndexSizeBytes,
-			&item.Comment,
-		); err != nil {
-			return nil, fmt.Errorf("解析表元数据失败: %w", err)
-		}
-		item.Comment = trimText(item.Comment, 500)
-		items = append(items, &item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历表元数据失败: %w", err)
+	items := make([]*DatabaseTable, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, &DatabaseTable{
+			SchemaName: row.SchemaName, Name: row.Name, TableType: row.TableType, Engine: row.Engine,
+			RowCount: row.RowCount, DataSizeBytes: row.DataSizeBytes, IndexSizeBytes: row.IndexSizeBytes,
+			Comment: trimText(row.Comment, 500),
+		})
 	}
 	return items, nil
 }

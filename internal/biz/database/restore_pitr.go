@@ -23,6 +23,8 @@ const (
 type DatabaseRestorePlanRunRequest struct {
 	RunnerHostID          uint                                 `json:"runnerHostId" binding:"required"`
 	ContainerImage        string                               `json:"containerImage" binding:"omitempty,max=255"`
+	RuntimeProfileID      uint                                 `json:"runtimeProfileId"`
+	RuntimeConfig         *DatabaseRestoreRuntimeConfig        `json:"runtimeConfig,omitempty"`
 	ListenPort            int                                  `json:"listenPort" binding:"omitempty,min=0,max=65535"`
 	ExpiresInHours        int                                  `json:"expiresInHours" binding:"omitempty,min=1,max=168"`
 	ValidationSQL         []string                             `json:"validationSql" binding:"omitempty,max=20"`
@@ -68,6 +70,7 @@ type physicalRestoreScriptInput struct {
 	Logs             []physicalRestoreArtifact
 	ValidationChecks []restoreValidationCheck
 	CleanupOnFailure bool
+	RuntimeConfig    DatabaseRestoreRuntimeConfig
 }
 
 type restoreValidationCheck struct {
@@ -126,27 +129,30 @@ type physicalRestoreRunnerResult struct {
 }
 
 type barmanRestoreScriptInput struct {
-	RestoreJobID     uint
-	RestorePlanID    uint
-	RunnerHostID     uint
-	WorkRoot         string
-	ContainerName    string
-	ContainerImage   string
-	ListenPort       int
-	DatabaseName     string
-	DBUsername       string
-	DBPassword       string
-	BarmanServerName string
-	ConfigPath       string
-	BackupID         string
-	TargetType       string
-	TargetValue      string
-	TargetTimelineID string
-	TargetAction     string
-	GetWAL           bool
-	StartInstance    bool
-	ValidationChecks []restoreValidationCheck
-	CleanupOnFailure bool
+	RestoreJobID      uint
+	RestorePlanID     uint
+	RunnerHostID      uint
+	WorkRoot          string
+	ContainerName     string
+	ContainerImage    string
+	ListenPort        int
+	DatabaseName      string
+	DBUsername        string
+	DBPassword        string
+	BarmanServerName  string
+	ConfigPath        string
+	BackupID          string
+	TargetType        string
+	TargetValue       string
+	BarmanTargetValue string
+	TargetTimelineID  string
+	TargetAction      string
+	WALSegmentSize    int64
+	GetWAL            bool
+	StartInstance     bool
+	ValidationChecks  []restoreValidationCheck
+	CleanupOnFailure  bool
+	RuntimeConfig     DatabaseRestoreRuntimeConfig
 }
 
 type barmanRestoreRunnerResult struct {
@@ -279,8 +285,12 @@ func (uc *UseCase) RunRestorePlan(ctx context.Context, planID uint, req *Databas
 		expiresHours = maxRestoreJobExpiresHours
 	}
 	expiresAt := time.Now().Add(time.Duration(expiresHours) * time.Hour)
+	runtimeConfig, runtimeProfileID, runtimeMatch, err := uc.resolveRestoreRuntimeForRun(ctx, source, req)
+	if err != nil {
+		return nil, err
+	}
 	listenPort := normalizeRestoreListenPort(req.ListenPort)
-	containerImage := defaultRestoreContainerImage(source, req.ContainerImage)
+	containerImage := runtimeConfig.ContainerImage
 	containerName := fmt.Sprintf("opshub-restore-%d-%d", plan.ID, time.Now().Unix())
 	workRoot := firstNonEmpty(host.StorageMountPath, host.WorkDir, defaultRunnerWorkDir)
 
@@ -300,6 +310,9 @@ func (uc *UseCase) RunRestorePlan(ctx context.Context, planID uint, req *Databas
 		WorkDir:            filepath.Join(workRoot, "restore", fmt.Sprintf("job-%d", time.Now().UnixNano())),
 		ContainerName:      containerName,
 		ContainerImage:     containerImage,
+		RuntimeProfileID:   runtimeProfileID,
+		RuntimeConfigJSON:  restoreRuntimeConfigJSON(runtimeConfig),
+		RuntimeMatchJSON:   restoreRuntimeMatchJSON(runtimeMatch),
 		ListenHost:         "127.0.0.1",
 		ListenPort:         listenPort,
 		ExpiresAt:          &expiresAt,
@@ -418,6 +431,10 @@ func (uc *UseCase) runPostgreSQLBarmanRestorePlan(ctx context.Context, plan *Dat
 		expiresHours = maxRestoreJobExpiresHours
 	}
 	expiresAt := time.Now().Add(time.Duration(expiresHours) * time.Hour)
+	runtimeConfig, runtimeProfileID, runtimeMatch, err := uc.resolveRestoreRuntimeForRun(ctx, source, req)
+	if err != nil {
+		return nil, err
+	}
 	workRoot := firstNonEmpty(host.StorageMountPath, host.WorkDir, defaultRunnerWorkDir)
 	job := &DatabaseRestoreJob{
 		BackupRecordID:     base.ID,
@@ -435,6 +452,9 @@ func (uc *UseCase) runPostgreSQLBarmanRestorePlan(ctx context.Context, plan *Dat
 		WorkDir:            filepath.Join(workRoot, "restore", fmt.Sprintf("job-%d", time.Now().UnixNano())),
 		PreparedDatadir:    "",
 		LogPath:            "",
+		RuntimeProfileID:   runtimeProfileID,
+		RuntimeConfigJSON:  restoreRuntimeConfigJSON(runtimeConfig),
+		RuntimeMatchJSON:   restoreRuntimeMatchJSON(runtimeMatch),
 		ExpiresAt:          &expiresAt,
 		CleanupStatus:      "pending",
 		OperatorID:         operator.ID,
@@ -449,7 +469,7 @@ func (uc *UseCase) runPostgreSQLBarmanRestorePlan(ctx context.Context, plan *Dat
 	job.LogPath = filepath.Join(job.WorkDir, "restore.log")
 	if startInstance {
 		job.ContainerName = fmt.Sprintf("opshub-pg-restore-%d", job.ID)
-		job.ContainerImage = defaultPostgreSQLRestoreContainerImage(source, req.ContainerImage)
+		job.ContainerImage = runtimeConfig.ContainerImage
 		job.ListenHost = "127.0.0.1"
 		job.ListenPort = normalizeRestoreListenPort(req.ListenPort)
 	}
@@ -862,6 +882,7 @@ func (uc *UseCase) runPhysicalRestoreRunnerScript(ctx context.Context, plan *Dat
 		Logs:             logs,
 		ValidationChecks: validationChecks,
 		CleanupOnFailure: cleanupOnFailure,
+		RuntimeConfig:    parseRuntimeJSON[DatabaseRestoreRuntimeConfig](restoreJob.RuntimeConfigJSON),
 	}
 	script, err := buildPhysicalRestoreScript(input)
 	if err != nil {
@@ -947,28 +968,35 @@ func (uc *UseCase) runBarmanRestoreRunnerScript(ctx context.Context, plan *Datab
 	}
 	targetTimelineID = pgwal.NormalizeTimelineID(firstNonEmpty(targetTimelineID, extractTargetTimelineFromPlan(plan)))
 	targetAction = normalizeBarmanRestoreTargetAction(targetAction)
+	barmanTargetValue, err := postgreSQLBarmanRestoreTargetValue(plan.RestoreTargetType, plan.RestoreTargetValue)
+	if err != nil {
+		return result, 1, err
+	}
 	input := barmanRestoreScriptInput{
-		RestoreJobID:     restoreJob.ID,
-		RestorePlanID:    plan.ID,
-		RunnerHostID:     restoreJob.RunnerHostID,
-		WorkRoot:         filepath.Dir(filepath.Dir(restoreJob.WorkDir)),
-		ContainerName:    restoreJob.ContainerName,
-		ContainerImage:   restoreJob.ContainerImage,
-		ListenPort:       restoreJob.ListenPort,
-		DatabaseName:     databaseName,
-		DBUsername:       dbUsername,
-		DBPassword:       dbPassword,
-		BarmanServerName: server.BarmanServerName,
-		ConfigPath:       server.ConfigPath,
-		BackupID:         base.ExternalBackupID,
-		TargetType:       plan.RestoreTargetType,
-		TargetValue:      plan.RestoreTargetValue,
-		TargetTimelineID: targetTimelineID,
-		TargetAction:     targetAction,
-		GetWAL:           getWAL,
-		StartInstance:    startInstance,
-		ValidationChecks: validationChecks,
-		CleanupOnFailure: cleanupOnFailure,
+		RestoreJobID:      restoreJob.ID,
+		RestorePlanID:     plan.ID,
+		RunnerHostID:      restoreJob.RunnerHostID,
+		WorkRoot:          filepath.Dir(filepath.Dir(restoreJob.WorkDir)),
+		ContainerName:     restoreJob.ContainerName,
+		ContainerImage:    restoreJob.ContainerImage,
+		ListenPort:        restoreJob.ListenPort,
+		DatabaseName:      databaseName,
+		DBUsername:        dbUsername,
+		DBPassword:        dbPassword,
+		BarmanServerName:  server.BarmanServerName,
+		ConfigPath:        server.ConfigPath,
+		BackupID:          base.ExternalBackupID,
+		TargetType:        plan.RestoreTargetType,
+		TargetValue:       plan.RestoreTargetValue,
+		BarmanTargetValue: barmanTargetValue,
+		TargetTimelineID:  targetTimelineID,
+		TargetAction:      targetAction,
+		WALSegmentSize:    postgreSQLWALSegmentSize(base, server),
+		GetWAL:            getWAL,
+		StartInstance:     startInstance,
+		ValidationChecks:  validationChecks,
+		CleanupOnFailure:  cleanupOnFailure,
+		RuntimeConfig:     parseRuntimeJSON[DatabaseRestoreRuntimeConfig](restoreJob.RuntimeConfigJSON),
 	}
 	script, err := buildBarmanRestoreScript(input)
 	if err != nil {
@@ -1037,6 +1065,15 @@ func buildBarmanRestoreScript(input barmanRestoreScriptInput) (string, error) {
 		}
 		barmanTargetTimelineID = strconv.FormatUint(timelineNo, 10)
 	}
+	runtimeInput := input.RuntimeConfig
+	if strings.TrimSpace(runtimeInput.ContainerImage) == "" {
+		runtimeInput.ContainerImage = input.ContainerImage
+	}
+	runtimeConfig, err := normalizeRestoreRuntimeConfig(DBTypePostgreSQL, &runtimeInput)
+	if err != nil {
+		return "", err
+	}
+	input.ContainerImage = runtimeConfig.ContainerImage
 	if input.StartInstance {
 		if strings.TrimSpace(input.ContainerName) == "" || !isSafeRestoreContainerName(input.ContainerName) {
 			return "", fmt.Errorf("隔离 PostgreSQL 容器名称不合法")
@@ -1066,6 +1103,8 @@ func buildBarmanRestoreScript(input barmanRestoreScriptInput) (string, error) {
 		"CONTAINER_NAME=" + shellSingleQuote(input.ContainerName),
 		"CONTAINER_IMAGE=" + shellSingleQuote(input.ContainerImage),
 		fmt.Sprintf("LISTEN_PORT=%d", input.ListenPort),
+		"RESTORE_DATADIR_MOUNT=" + shellSingleQuote(runtimeConfig.DataDirMountPath),
+		fmt.Sprintf("RESTORE_CONTAINER_PORT=%d", runtimeConfig.ListenContainerPort),
 		"PGDATABASE_NAME=" + shellSingleQuote(input.DatabaseName),
 		"PGUSER_NAME=" + shellSingleQuote(input.DBUsername),
 		"PGPASSWORD_VALUE=" + shellSingleQuote(input.DBPassword),
@@ -1074,19 +1113,25 @@ func buildBarmanRestoreScript(input barmanRestoreScriptInput) (string, error) {
 		"CONFIG_PATH=" + shellSingleQuote(input.ConfigPath),
 		"TARGET_TYPE=" + shellSingleQuote(targetType),
 		"TARGET_VALUE=" + shellSingleQuote(input.TargetValue),
+		"BARMAN_TARGET_VALUE=" + shellSingleQuote(firstNonEmpty(input.BarmanTargetValue, input.TargetValue)),
 		"TARGET_TLI=" + shellSingleQuote(input.TargetTimelineID),
 		"BARMAN_TARGET_TLI=" + shellSingleQuote(barmanTargetTimelineID),
 		"TARGET_ACTION=" + shellSingleQuote(targetAction),
+		fmt.Sprintf("WAL_SEGMENT_SIZE=%d", firstNonZeroInt64(input.WALSegmentSize, pgwal.DefaultSegmentSize)),
 		"GET_WAL=" + boolShellValue(input.GetWAL),
 		"START_INSTANCE=" + boolShellValue(input.StartInstance),
 		"CLEANUP_ON_FAILURE=" + boolShellValue(input.CleanupOnFailure),
 		`mkdir -p "$WORK_DIR"`,
 		`: > "$LOG_FILE"`,
+		`WAL_SEGMENTS_PER_LOG=$((4294967296 / WAL_SEGMENT_SIZE)); if [ "$WAL_SEGMENTS_PER_LOG" -le 0 ]; then WAL_SEGMENTS_PER_LOG=256; fi`,
 		`step() { printf 'OPSHUB_RESTORE_STEP=%s|%s|%s\n' "$1" "$2" "$(date '+%Y-%m-%d %H:%M:%S')"; printf '%s %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" >> "$LOG_FILE"; }`,
 		`cleanup_failure() { code="$?"; if [ "$code" != "0" ] && [ "$CLEANUP_ON_FAILURE" = "1" ]; then DOCKER_BIN="$(command -v docker || true)"; if [ -n "$DOCKER_BIN" ] && [ -n "$CONTAINER_NAME" ]; then "$DOCKER_BIN" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; fi; rm -rf "$DEST_DIR" >> "$LOG_FILE" 2>&1 || true; printf '%s cleanup_on_failure restored_dir_removed\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE" || true; fi; exit "$code"; }`,
 		`trap cleanup_failure EXIT`,
 		`fail_step() { step "$1" "failed"; echo "$2" >> "$LOG_FILE"; exit 1; }`,
 		`run_barman() { if [ -n "$CONFIG_PATH" ]; then barman -c "$CONFIG_PATH" "$@"; else barman "$@"; fi; }`,
+		`is_pg_wal_name() { printf '%s' "$1" | grep -Eq '^[0-9A-Fa-f]{24}$'; }`,
+		`wal_index() { wal_name="$1"; wal_log_hex="$(printf '%s' "$wal_name" | cut -c9-16)"; wal_seg_hex="$(printf '%s' "$wal_name" | cut -c17-24)"; wal_log_dec="$(printf '%d' "0x$wal_log_hex")"; wal_seg_dec="$(printf '%d' "0x$wal_seg_hex")"; printf '%s\n' $((wal_log_dec * WAL_SEGMENTS_PER_LOG + wal_seg_dec)); }`,
+		`next_wal_name() { wal_name="$1"; wal_tli="$(printf '%s' "$wal_name" | cut -c1-8)"; wal_log_hex="$(printf '%s' "$wal_name" | cut -c9-16)"; wal_seg_hex="$(printf '%s' "$wal_name" | cut -c17-24)"; wal_log_dec="$(printf '%d' "0x$wal_log_hex")"; wal_seg_dec="$(printf '%d' "0x$wal_seg_hex")"; wal_seg_dec=$((wal_seg_dec + 1)); if [ "$wal_seg_dec" -ge "$WAL_SEGMENTS_PER_LOG" ]; then wal_seg_dec=0; wal_log_dec=$((wal_log_dec + 1)); fi; printf '%s%08X%08X\n' "$wal_tli" "$wal_log_dec" "$wal_seg_dec"; }`,
 		`run_pg_validation() { idx="$1"; sql="$2"; expected_rows_enabled="$3"; expected_rows="$4"; expected_contains_enabled="$5"; expected_contains="$6"; expected_scalar_enabled="$7"; expected_scalar="$8"; out="$WORK_DIR/validation-$idx.out"; step "validation_${idx}" "running"; set +e; PGPASSWORD="$PGPASSWORD_VALUE" "$PSQL_BIN" -h 127.0.0.1 -p "$LISTEN_PORT" -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -At -F "$(printf '\t')" -v ON_ERROR_STOP=1 -c "$sql" > "$out" 2>&1; code="$?"; set -e; sha="$(sha256sum "$out" | awk '{print $1}')"; preview="$(head -c 1200 "$out" | base64 | tr -d '\n')"; actual_rows="$(grep -v '^$' "$out" | wc -l | tr -d ' ')"; actual_scalar="$(grep -v '^$' "$out" | head -n 1 | awk -F '\t' '{print $1}')"; status="success"; assertion_status="not_configured"; assertion_message=""; if [ "$code" != "0" ]; then status="failed"; assertion_status="failed"; assertion_message="SQL execution failed"; else if [ "$expected_rows_enabled" = "1" ] || [ "$expected_contains_enabled" = "1" ] || [ "$expected_scalar_enabled" = "1" ]; then assertion_status="passed"; fi; if [ "$expected_rows_enabled" = "1" ] && [ "$actual_rows" != "$expected_rows" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedRows=$expected_rows actualRows=$actual_rows; "; fi; if [ "$expected_contains_enabled" = "1" ] && ! grep -F -- "$expected_contains" "$out" >/dev/null 2>&1; then assertion_status="failed"; assertion_message="${assertion_message}expectedContains not found; "; fi; if [ "$expected_scalar_enabled" = "1" ] && [ "$actual_scalar" != "$expected_scalar" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedScalar=$expected_scalar actualScalar=$actual_scalar; "; fi; if [ "$assertion_status" = "failed" ]; then status="failed"; fi; fi; actual_scalar_b64="$(printf '%s' "$actual_scalar" | base64 | tr -d '\n')"; assertion_message_b64="$(printf '%s' "$assertion_message" | base64 | tr -d '\n')"; if [ "$status" = "success" ]; then step "validation_${idx}" "success"; else step "validation_${idx}" "failed"; validation_failed=1; fi; printf 'OPSHUB_RESTORE_VALIDATION=%s|%s|%s|%s|%s|%s|%s|%s\n' "$idx" "$status" "$sha" "$preview" "$assertion_status" "$actual_rows" "$actual_scalar_b64" "$assertion_message_b64"; }`,
 		`printf 'OPSHUB_WORK_DIR=%s\n' "$WORK_DIR"`,
 		`printf 'OPSHUB_PREPARED_DATADIR=%s\n' "$DEST_DIR"`,
@@ -1106,16 +1151,19 @@ func buildBarmanRestoreScript(input barmanRestoreScriptInput) (string, error) {
 		`step "prepare_restore_directory" "running"`,
 		`case "$DEST_DIR" in "$WORK_ROOT"/restore/job-"$RESTORE_JOB_ID"/pgdata) ;; *) fail_step "prepare_restore_directory" "unsafe restore destination: $DEST_DIR";; esac`,
 		`rm -rf "$DEST_DIR"`,
-		`mkdir -p "$DEST_DIR"`,
+		`RESTORE_ROOT="$(dirname "$WORK_DIR")"`,
+		`DEST_PARENT="$(dirname "$DEST_DIR")"`,
+		`mkdir -p "$DEST_PARENT"`,
+		`if id barman >/dev/null 2>&1; then chgrp barman "$WORK_ROOT" "$RESTORE_ROOT" "$DEST_PARENT" || fail_step "prepare_restore_directory" "chgrp barman restore path failed"; chmod g+x "$WORK_ROOT" "$RESTORE_ROOT" || fail_step "prepare_restore_directory" "chmod restore path traversal failed"; chown barman:barman "$DEST_PARENT" || fail_step "prepare_restore_directory" "chown barman destination parent failed"; chmod 0755 "$DEST_PARENT" || fail_step "prepare_restore_directory" "chmod destination parent failed"; else chmod 0777 "$DEST_PARENT" || fail_step "prepare_restore_directory" "chmod destination parent failed"; fi`,
 		`step "prepare_restore_directory" "success"`,
 		`step "barman_restore" "running"`,
-		`set -- restore "$SERVER" "$BACKUP_ID" "$DEST_DIR"`,
-		`if [ "$TARGET_TYPE" = "time" ]; then set -- "$@" --target-time "$TARGET_VALUE"; else set -- "$@" --target-lsn "$TARGET_VALUE"; fi`,
+		`set -- recover "$SERVER" "$BACKUP_ID" "$DEST_DIR"`,
+		`if [ "$TARGET_TYPE" = "time" ]; then set -- "$@" --target-time "$BARMAN_TARGET_VALUE"; else set -- "$@" --target-lsn "$TARGET_VALUE"; fi`,
 		`if [ -n "$BARMAN_TARGET_TLI" ]; then set -- "$@" --target-tli "$BARMAN_TARGET_TLI"; fi`,
 		`if [ -n "$TARGET_ACTION" ]; then set -- "$@" --target-action "$TARGET_ACTION"; fi`,
 		`if [ "$GET_WAL" = "1" ]; then set -- "$@" --get-wal; else set -- "$@" --no-get-wal; fi`,
 		`printf '%s barman command: barman %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"`,
-		`run_barman "$@" >> "$LOG_FILE" 2>&1 || fail_step "barman_restore" "barman restore failed"`,
+		`run_barman "$@" >> "$LOG_FILE" 2>&1 || fail_step "barman_restore" "barman recover failed"`,
 		`step "barman_restore" "success"`,
 		`step "verify_pgdata" "running"`,
 		`test -f "$DEST_DIR/PG_VERSION" || fail_step "verify_pgdata" "PG_VERSION not found in restored PGDATA"`,
@@ -1129,10 +1177,21 @@ func buildBarmanRestoreScript(input barmanRestoreScriptInput) (string, error) {
 		`  PSQL_BIN="$(command -v psql || true)"`,
 		`  if [ -z "$DOCKER_BIN" ]; then fail_step "start_isolated_postgres" "docker not found"; fi`,
 		`  if [ -z "$PSQL_BIN" ]; then fail_step "start_isolated_postgres" "psql not found"; fi`,
-		`  if [ -f "$DEST_DIR/postgresql.auto.conf" ]; then escaped_dest="$(printf '%s' "$DEST_DIR" | sed 's/[\/&|]/\\&/g')"; sed -i "s|$escaped_dest/|/var/lib/postgresql/data/|g" "$DEST_DIR/postgresql.auto.conf" || fail_step "start_isolated_postgres" "rewrite restore_command path failed"; fi`,
+		`  step "stage_barman_wal" "running"`,
+		`  WAL_STAGE="$DEST_DIR/barman_wal"`,
+		`  WAL_LIST="$WORK_DIR/barman-wal-files.txt"`,
+		`  mkdir -p "$WAL_STAGE"`,
+		`  run_barman list-files "$SERVER" "$BACKUP_ID" --target wal > "$WAL_LIST" 2>>"$LOG_FILE" || fail_step "stage_barman_wal" "list barman WAL files failed"`,
+		`  staged_wal=0; last_wal=""; while IFS= read -r wal_file; do wal_name="$(basename "$wal_file")"; is_pg_wal_name "$wal_name" || continue; last_wal="$wal_name"; [ -f "$wal_file" ] || continue; cp "$wal_file" "$WAL_STAGE/$wal_name" || fail_step "stage_barman_wal" "copy WAL file failed"; staged_wal=$((staged_wal + 1)); done < "$WAL_LIST"`,
+		`  current_wal="$(run_barman status "$SERVER" 2>>"$LOG_FILE" | awk -F': ' '/Current WAL segment:/ {value=$2} END {print value}' | tr -d '[:space:]' || true)"`,
+		`  if [ -n "$last_wal" ] && is_pg_wal_name "$current_wal"; then last_tli="$(printf '%s' "$last_wal" | cut -c1-8)"; current_tli="$(printf '%s' "$current_wal" | cut -c1-8)"; if [ "$last_tli" = "$current_tli" ]; then last_idx="$(wal_index "$last_wal")"; current_idx="$(wal_index "$current_wal")"; wal_name="$last_wal"; while [ "$last_idx" -lt "$current_idx" ]; do wal_name="$(next_wal_name "$wal_name")"; if [ ! -f "$WAL_STAGE/$wal_name" ]; then run_barman get-wal -P "$SERVER" "$wal_name" > "$WAL_STAGE/$wal_name" 2>>"$LOG_FILE" || { rm -f "$WAL_STAGE/$wal_name"; fail_step "stage_barman_wal" "get barman WAL file failed: $wal_name"; }; staged_wal=$((staged_wal + 1)); fi; last_idx=$((last_idx + 1)); done; fi; fi`,
+		`  if [ "$staged_wal" = "0" ]; then fail_step "stage_barman_wal" "no barman WAL files staged"; fi`,
+		`  step "stage_barman_wal" "success"`,
+		fmt.Sprintf(`  RESTORE_COMMAND_LINE="restore_command = 'cp ''%s/barman_wal/%%f'' ''%%p'''"`, runtimeConfig.DataDirMountPath),
+		`  if [ -f "$DEST_DIR/postgresql.auto.conf" ]; then if grep -q '^restore_command =' "$DEST_DIR/postgresql.auto.conf"; then sed -i "s|^restore_command = .*|$RESTORE_COMMAND_LINE|" "$DEST_DIR/postgresql.auto.conf" || fail_step "start_isolated_postgres" "rewrite restore_command path failed"; else printf '%s\n' "$RESTORE_COMMAND_LINE" >> "$DEST_DIR/postgresql.auto.conf"; fi; fi`,
 		`  "$DOCKER_BIN" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true`,
 		`  chown -R 999:999 "$DEST_DIR" >> "$LOG_FILE" 2>&1 || true`,
-		`  "$DOCKER_BIN" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:5432" -v "$DEST_DIR:/var/lib/postgresql/data" "$CONTAINER_IMAGE" -c listen_addresses='*' -c port=5432 >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_postgres" "docker run failed"`,
+		`  "$DOCKER_BIN" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT" -v "$DEST_DIR:$RESTORE_DATADIR_MOUNT"` + restoreRuntimeDockerEnvArgs(runtimeConfig) + restoreRuntimeDockerVolumeArgs(runtimeConfig) + ` "$CONTAINER_IMAGE" -c listen_addresses='*' -c port="$RESTORE_CONTAINER_PORT"` + restoreRuntimeCommandArgs(runtimeConfig) + ` >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_postgres" "docker run failed"`,
 		`  ready=0; for i in $(seq 1 90); do if PGPASSWORD="$PGPASSWORD_VALUE" "$PSQL_BIN" -h 127.0.0.1 -p "$LISTEN_PORT" -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -At -v ON_ERROR_STOP=1 -c "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi; sleep 2; done`,
 		`  if [ "$ready" != "1" ]; then "$DOCKER_BIN" logs "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; fail_step "start_isolated_postgres" "isolated postgres not ready"; fi`,
 		`  recovery_summary="$(PGPASSWORD="$PGPASSWORD_VALUE" "$PSQL_BIN" -h 127.0.0.1 -p "$LISTEN_PORT" -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -At -F '|' -c "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn()" 2>/dev/null || true)"`,
@@ -1236,6 +1295,17 @@ func normalizeBarmanRestoreTargetAction(value string) string {
 	}
 }
 
+func postgreSQLBarmanRestoreTargetValue(targetType, value string) (string, error) {
+	if strings.ToLower(strings.TrimSpace(targetType)) != "time" {
+		return strings.TrimSpace(value), nil
+	}
+	targetTime, err := parseDatabaseTime(value)
+	if err != nil || targetTime == nil {
+		return "", fmt.Errorf("PostgreSQL 恢复目标时间格式不正确")
+	}
+	return formatDatabaseTimeValueWithOffset(targetTime.UTC()), nil
+}
+
 func extractTargetTimelineFromPlan(plan *DatabaseRestorePlan) string {
 	if plan == nil || strings.TrimSpace(plan.PlanJSON) == "" {
 		return ""
@@ -1268,6 +1338,15 @@ func buildPhysicalRestoreScript(input physicalRestoreScriptInput) (string, error
 	if input.ListenPort <= 0 || input.ListenPort > 65535 {
 		return "", fmt.Errorf("隔离实例端口不合法")
 	}
+	runtimeInput := input.RuntimeConfig
+	if strings.TrimSpace(runtimeInput.ContainerImage) == "" {
+		runtimeInput.ContainerImage = input.ContainerImage
+	}
+	runtimeConfig, err := normalizeRestoreRuntimeConfig(DBTypeMySQL, &runtimeInput)
+	if err != nil {
+		return "", err
+	}
+	input.ContainerImage = runtimeConfig.ContainerImage
 	if strings.TrimSpace(input.ContainerImage) == "" || !isSafeRestoreContainerImage(input.ContainerImage) {
 		return "", fmt.Errorf("隔离容器镜像不合法")
 	}
@@ -1302,6 +1381,8 @@ func buildPhysicalRestoreScript(input physicalRestoreScriptInput) (string, error
 		"CONTAINER_NAME=" + shellSingleQuote(input.ContainerName),
 		"CONTAINER_IMAGE=" + shellSingleQuote(input.ContainerImage),
 		fmt.Sprintf("LISTEN_PORT=%d", input.ListenPort),
+		"RESTORE_DATADIR_MOUNT=" + shellSingleQuote(runtimeConfig.DataDirMountPath),
+		fmt.Sprintf("RESTORE_CONTAINER_PORT=%d", runtimeConfig.ListenContainerPort),
 		"TARGET_TIME=" + shellSingleQuote(input.TargetTime),
 		fmt.Sprintf("BACKUP_BINLOG_POS=%d", input.BackupBinlogPos),
 		"PREPARE_TOOL_NAME=" + shellSingleQuote(input.ToolName),
@@ -1313,7 +1394,8 @@ func buildPhysicalRestoreScript(input physicalRestoreScriptInput) (string, error
 		`trap cleanup_failure EXIT`,
 		`fail_step() { step "$1" "failed"; echo "$2" >> "$LOG_FILE"; exit 1; }`,
 		`copy_artifact() { label="$1"; src="$2"; dest="$3"; expected_sha="$4"; expected_size="$5"; step "fetch_${label}" "running"; if [ ! -f "$src" ]; then fail_step "fetch_${label}" "artifact not found: $src"; fi; cp "$src" "$dest"; actual_size="$(wc -c < "$dest" | tr -d ' ')"; if [ "$expected_size" != "0" ] && [ "$actual_size" != "$expected_size" ]; then fail_step "fetch_${label}" "size mismatch: $actual_size != $expected_size"; fi; if [ -n "$expected_sha" ]; then actual_sha="$(sha256sum "$dest" | awk '{print $1}')"; if [ "$actual_sha" != "$expected_sha" ]; then fail_step "fetch_${label}" "sha256 mismatch"; fi; fi; step "fetch_${label}" "success"; }`,
-		`run_validation() { idx="$1"; sql="$2"; expected_rows_enabled="$3"; expected_rows="$4"; expected_contains_enabled="$5"; expected_contains="$6"; expected_scalar_enabled="$7"; expected_scalar="$8"; out="$WORK_DIR/validation-$idx.out"; clean="$WORK_DIR/validation-$idx.data"; step "validation_${idx}" "running"; set +e; if command -v timeout >/dev/null 2>&1; then timeout 30 "$MYSQL_CLI" -h127.0.0.1 -P "$LISTEN_PORT" -uroot --batch --raw -e "$sql" < /dev/null > "$out" 2>&1; else "$MYSQL_CLI" -h127.0.0.1 -P "$LISTEN_PORT" -uroot --batch --raw -e "$sql" < /dev/null > "$out" 2>&1; fi; code="$?"; set -e; grep -v '^WARNING:' "$out" > "$clean" || true; sha="$(sha256sum "$out" | awk '{print $1}')"; preview="$(head -c 1200 "$out" | base64 | tr -d '\n')"; actual_rows="$(awk 'NR>1 {count++} END {print count+0}' "$clean")"; actual_scalar="$(awk 'NR>1 {print; exit}' "$clean" | awk -F '\t' '{print $1}')"; status="success"; assertion_status="not_configured"; assertion_message=""; if [ "$code" != "0" ]; then status="failed"; assertion_status="failed"; assertion_message="SQL execution failed"; else if [ "$expected_rows_enabled" = "1" ] || [ "$expected_contains_enabled" = "1" ] || [ "$expected_scalar_enabled" = "1" ]; then assertion_status="passed"; fi; if [ "$expected_rows_enabled" = "1" ] && [ "$actual_rows" != "$expected_rows" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedRows=$expected_rows actualRows=$actual_rows; "; fi; if [ "$expected_contains_enabled" = "1" ] && ! grep -F -- "$expected_contains" "$clean" >/dev/null 2>&1; then assertion_status="failed"; assertion_message="${assertion_message}expectedContains not found; "; fi; if [ "$expected_scalar_enabled" = "1" ] && [ "$actual_scalar" != "$expected_scalar" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedScalar=$expected_scalar actualScalar=$actual_scalar; "; fi; if [ "$assertion_status" = "failed" ]; then status="failed"; fi; fi; actual_scalar_b64="$(printf '%s' "$actual_scalar" | base64 | tr -d '\n')"; assertion_message_b64="$(printf '%s' "$assertion_message" | base64 | tr -d '\n')"; if [ "$status" = "success" ]; then step "validation_${idx}" "success"; else step "validation_${idx}" "failed"; validation_failed=1; fi; printf 'OPSHUB_RESTORE_VALIDATION=%s|%s|%s|%s|%s|%s|%s|%s\n' "$idx" "$status" "$sha" "$preview" "$assertion_status" "$actual_rows" "$actual_scalar_b64" "$assertion_message_b64"; }`,
+		`diagnose_mysql_container() { echo "---- isolated mysql diagnostics ----" >> "$LOG_FILE"; "$DOCKER" ps -a --filter "name=$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; "$DOCKER" inspect "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; "$DOCKER" logs "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; "$DOCKER" exec "$CONTAINER_NAME" sh -lc 'command -v ss >/dev/null 2>&1 && ss -ltnp || netstat -ltnp 2>/dev/null || true' >> "$LOG_FILE" 2>&1 || true; "$DOCKER" exec "$CONTAINER_NAME" sh -lc 'mysqladmin --protocol=socket -uroot variables 2>/dev/null | grep -E "port|skip_networking|bind_address" || true' >> "$LOG_FILE" 2>&1 || true; echo "---- end isolated mysql diagnostics ----" >> "$LOG_FILE"; }`,
+		`run_validation() { idx="$1"; sql="$2"; expected_rows_enabled="$3"; expected_rows="$4"; expected_contains_enabled="$5"; expected_contains="$6"; expected_scalar_enabled="$7"; expected_scalar="$8"; out="$WORK_DIR/validation-$idx.out"; clean="$WORK_DIR/validation-$idx.data"; step "validation_${idx}" "running"; set +e; if command -v timeout >/dev/null 2>&1; then printf '%s\n' "$sql" | timeout 30 "$DOCKER" exec -i "$CONTAINER_NAME" sh -lc 'mysql --protocol=socket -uroot --batch --raw' > "$out" 2>&1; else printf '%s\n' "$sql" | "$DOCKER" exec -i "$CONTAINER_NAME" sh -lc 'mysql --protocol=socket -uroot --batch --raw' > "$out" 2>&1; fi; code="$?"; set -e; grep -v '^WARNING:' "$out" > "$clean" || true; sha="$(sha256sum "$out" | awk '{print $1}')"; preview="$(head -c 1200 "$out" | base64 | tr -d '\n')"; actual_rows="$(awk 'NR>1 {count++} END {print count+0}' "$clean")"; actual_scalar="$(awk 'NR>1 {print; exit}' "$clean" | awk -F '\t' '{print $1}')"; status="success"; assertion_status="not_configured"; assertion_message=""; if [ "$code" != "0" ]; then status="failed"; assertion_status="failed"; assertion_message="SQL execution failed"; else if [ "$expected_rows_enabled" = "1" ] || [ "$expected_contains_enabled" = "1" ] || [ "$expected_scalar_enabled" = "1" ]; then assertion_status="passed"; fi; if [ "$expected_rows_enabled" = "1" ] && [ "$actual_rows" != "$expected_rows" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedRows=$expected_rows actualRows=$actual_rows; "; fi; if [ "$expected_contains_enabled" = "1" ] && ! grep -F -- "$expected_contains" "$clean" >/dev/null 2>&1; then assertion_status="failed"; assertion_message="${assertion_message}expectedContains not found; "; fi; if [ "$expected_scalar_enabled" = "1" ] && [ "$actual_scalar" != "$expected_scalar" ]; then assertion_status="failed"; assertion_message="${assertion_message}expectedScalar=$expected_scalar actualScalar=$actual_scalar; "; fi; if [ "$assertion_status" = "failed" ]; then status="failed"; fi; fi; actual_scalar_b64="$(printf '%s' "$actual_scalar" | base64 | tr -d '\n')"; assertion_message_b64="$(printf '%s' "$assertion_message" | base64 | tr -d '\n')"; if [ "$status" = "success" ]; then step "validation_${idx}" "success"; else step "validation_${idx}" "failed"; validation_failed=1; fi; printf 'OPSHUB_RESTORE_VALIDATION=%s|%s|%s|%s|%s|%s|%s|%s\n' "$idx" "$status" "$sha" "$preview" "$assertion_status" "$actual_rows" "$actual_scalar_b64" "$assertion_message_b64"; }`,
 		`printf 'OPSHUB_WORK_DIR=%s\n' "$WORK_DIR"`,
 		`printf 'OPSHUB_PREPARED_DATADIR=%s\n' "$BASE_DIR"`,
 		`printf 'OPSHUB_CONTAINER_NAME=%s\n' "$CONTAINER_NAME"`,
@@ -1378,8 +1460,8 @@ func buildPhysicalRestoreScript(input physicalRestoreScriptInput) (string, error
 		`if [ -z "$MYSQLBINLOG" ]; then fail_step "start_isolated_instance" "mysqlbinlog/mariadb-binlog not found"; fi`,
 		`"$DOCKER" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true`,
 		`chown -R 999:999 "$BASE_DIR" >> "$LOG_FILE" 2>&1 || true`,
-		`"$DOCKER" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:3306" -v "$BASE_DIR:/var/lib/mysql" "$CONTAINER_IMAGE" --skip-grant-tables --skip-networking=0 >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_instance" "docker run failed"`,
-		`ready=0; for i in $(seq 1 60); do if "$MYSQL_CLI" -h127.0.0.1 -P "$LISTEN_PORT" -uroot -e "SELECT 1" < /dev/null >/dev/null 2>&1; then ready=1; break; fi; sleep 2; done; if [ "$ready" != "1" ]; then "$DOCKER" logs "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true; fail_step "start_isolated_instance" "isolated mysql not ready"; fi`,
+		`"$DOCKER" run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$LISTEN_PORT:$RESTORE_CONTAINER_PORT" -v "$BASE_DIR:$RESTORE_DATADIR_MOUNT"`+restoreRuntimeDockerEnvArgs(runtimeConfig)+restoreRuntimeDockerVolumeArgs(runtimeConfig)+` "$CONTAINER_IMAGE" --skip-grant-tables --skip-networking=OFF --port=`+strconv.Itoa(runtimeConfig.ListenContainerPort)+` --bind-address=0.0.0.0`+restoreRuntimeCommandArgs(runtimeConfig)+` >> "$LOG_FILE" 2>&1 || fail_step "start_isolated_instance" "docker run failed"`,
+		`socket_ready=0; tcp_ready=0; for i in $(seq 1 90); do state="$("$DOCKER" inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"; if [ "$state" = "exited" ] || [ "$state" = "dead" ]; then diagnose_mysql_container; fail_step "start_isolated_instance" "isolated mysql container exited"; fi; if "$DOCKER" exec "$CONTAINER_NAME" sh -lc 'mysql --protocol=socket -uroot -e "SELECT 1" >/dev/null 2>&1 || mariadb --protocol=socket -uroot -e "SELECT 1" >/dev/null 2>&1' >/dev/null 2>&1; then socket_ready=1; if "$MYSQL_CLI" -h127.0.0.1 -P "$LISTEN_PORT" -uroot -e "SELECT 1" < /dev/null >/dev/null 2>&1; then tcp_ready=1; fi; break; fi; sleep 2; done; if [ "$socket_ready" != "1" ]; then diagnose_mysql_container; fail_step "start_isolated_instance" "isolated mysql not ready"; fi; if [ "$tcp_ready" != "1" ]; then echo "isolated mysql socket ready; tcp not reachable, continuing with container socket" >> "$LOG_FILE"; fi`,
 		`step "start_isolated_instance" "success"`,
 	)
 	if len(input.Logs) > 0 {
@@ -1394,7 +1476,7 @@ func buildPhysicalRestoreScript(input physicalRestoreScriptInput) (string, error
 		lines = append(lines,
 			`step "apply_binlog_to_target" "running"`,
 			`set +e`,
-			fmt.Sprintf(`"$MYSQLBINLOG" %s--stop-datetime="$TARGET_TIME" %s | "$MYSQL_CLI" -h127.0.0.1 -P "$LISTEN_PORT" -uroot >> "$LOG_FILE" 2>&1`, startPositionArg, strings.Join(logFiles, " ")),
+			fmt.Sprintf(`"$MYSQLBINLOG" %s--stop-datetime="$TARGET_TIME" %s | "$DOCKER" exec -i "$CONTAINER_NAME" sh -lc 'mysql --protocol=socket -uroot' >> "$LOG_FILE" 2>&1`, startPositionArg, strings.Join(logFiles, " ")),
 			`apply_code="$?"`,
 			`set -e`,
 			`if [ "$apply_code" != "0" ]; then fail_step "apply_binlog_to_target" "mysqlbinlog replay failed"; fi`,
@@ -1925,6 +2007,9 @@ func buildPhysicalRestoreProofJSON(plan *DatabaseRestorePlan, job *DatabaseResto
 		"preparedDatadir":         result.PreparedDatadir,
 		"containerName":           result.ContainerName,
 		"containerImage":          result.ContainerImage,
+		"runtimeProfileId":        job.RuntimeProfileID,
+		"runtimeConfig":           parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":            parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":              result.ListenHost,
 		"listenPort":              result.ListenPort,
 		"logPath":                 result.LogPath,
@@ -1968,6 +2053,9 @@ func buildBarmanRestoreProofJSON(plan *DatabaseRestorePlan, job *DatabaseRestore
 		"preparedDatadir":    result.PreparedDatadir,
 		"containerName":      result.ContainerName,
 		"containerImage":     result.ContainerImage,
+		"runtimeProfileId":   job.RuntimeProfileID,
+		"runtimeConfig":      parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":       parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":         result.ListenHost,
 		"listenPort":         result.ListenPort,
 		"logPath":            result.LogPath,
@@ -1996,6 +2084,9 @@ func physicalRestoreRequestJSON(plan *DatabaseRestorePlan, job *DatabaseRestoreJ
 		"runnerType":       host.RunnerType,
 		"allowedCommand":   DatabaseRunnerAllowedCommandPhysicalRestore,
 		"containerImage":   job.ContainerImage,
+		"runtimeProfileId": job.RuntimeProfileID,
+		"runtimeConfig":    parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":     parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":       job.ListenHost,
 		"listenPort":       job.ListenPort,
 		"workDir":          job.WorkDir,
@@ -2046,6 +2137,9 @@ func barmanRestoreRequestJSON(plan *DatabaseRestorePlan, job *DatabaseRestoreJob
 		"destinationDir":       job.PreparedDatadir,
 		"containerName":        job.ContainerName,
 		"containerImage":       job.ContainerImage,
+		"runtimeProfileId":     job.RuntimeProfileID,
+		"runtimeConfig":        parseRuntimeJSON[DatabaseRestoreRuntimeConfig](job.RuntimeConfigJSON),
+		"runtimeMatch":         parseRuntimeJSON[DatabaseRestoreRuntimeMatchResult](job.RuntimeMatchJSON),
 		"listenHost":           job.ListenHost,
 		"listenPort":           job.ListenPort,
 		"targetType":           job.RestoreTargetType,

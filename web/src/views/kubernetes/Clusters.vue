@@ -1,5 +1,19 @@
 <template>
   <div class="clusters-container">
+    <!-- 页面头部 -->
+    <KubernetesPageHeader title="集群管理" description="管理您的 Kubernetes 集群，支持多云平台统一管理" :icon="Platform">
+      <template #actions>
+        <el-button v-if="isAdmin" class="sync-button" @click="handleSyncAll" :loading="syncing">
+          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
+          同步状态
+        </el-button>
+        <el-button v-if="isAdmin" class="black-button" @click="handleRegister">
+          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
+          注册集群
+        </el-button>
+      </template>
+    </KubernetesPageHeader>
+
     <!-- 统计卡片 -->
     <div class="stats-grid">
       <div class="stat-card">
@@ -41,30 +55,8 @@
     </div>
 
     <!-- 页面标题和操作按钮 -->
-    <div class="page-header">
-      <div class="page-title-group">
-        <div class="page-title-icon">
-          <el-icon><Platform /></el-icon>
-        </div>
-        <div>
-          <h2 class="page-title">集群管理</h2>
-          <p class="page-subtitle">管理您的 Kubernetes 集群，支持多云平台统一管理</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <el-button class="sync-button" @click="handleSyncAll" :loading="syncing">
-          <el-icon style="margin-right: 6px;"><Refresh /></el-icon>
-          同步状态
-        </el-button>
-        <el-button v-if="isAdmin" class="black-button" @click="handleRegister">
-          <el-icon style="margin-right: 6px;"><Plus /></el-icon>
-          注册集群
-        </el-button>
-      </div>
-    </div>
-
     <!-- 搜索和筛选 -->
-    <div class="search-bar">
+    <div class="search-bar k8s-page-toolbar">
       <div class="search-inputs">
         <el-input
           v-model="searchForm.keyword"
@@ -134,7 +126,7 @@
           </el-checkbox>
         </div>
         <div class="batch-actions-right">
-          <el-button type="primary" :icon="Refresh" @click="handleBatchSync" plain>
+          <el-button v-if="isAdmin" type="primary" :icon="Refresh" @click="handleBatchSync" :loading="batchSyncing" plain>
             批量同步
           </el-button>
           <el-button type="danger" :icon="Delete" @click="handleBatchDelete" plain>
@@ -199,21 +191,23 @@
       </el-table-column>
       <el-table-column prop="description" label="备注" min-width="150" show-overflow-tooltip />
       <el-table-column prop="createdAt" label="创建时间" width="180" />
-      <el-table-column label="操作" width="220" fixed="right">
+      <el-table-column label="操作" width="330" fixed="right">
         <template #default="{ row }">
           <div class="action-buttons">
+            <el-button v-if="permissions.has('kubernetes:member:manage')" link class="action-btn" @click="openMemberAccess(row, 'members')">成员授权</el-button>
+            <el-button v-if="permissions.has('kubernetes:datasource:manage')" link class="action-btn" @click="datasourceCluster = row; datasourceVisible = true">数据源</el-button>
             <el-tooltip content="凭证" placement="top">
               <el-button v-if="isAdmin" link class="action-btn" @click="handleViewConfig(row)">
                 <el-icon><Key /></el-icon>
               </el-button>
             </el-tooltip>
-            <el-tooltip content="授权" placement="top">
+            <el-tooltip content="连接与凭据" placement="top">
               <el-button link class="action-btn action-auth" @click="handleAuthorize(row)">
                 <el-icon><Lock /></el-icon>
               </el-button>
             </el-tooltip>
-            <el-tooltip content="同步" placement="top">
-              <el-button link class="action-btn action-sync" @click="handleSync(row)">
+            <el-tooltip v-if="isAdmin" content="同步" placement="top">
+              <el-button link class="action-btn action-sync" @click="handleSync(row)" :loading="syncingClusterIds.has(row.id)">
                 <el-icon><Refresh /></el-icon>
               </el-button>
             </el-tooltip>
@@ -246,6 +240,7 @@
       </div>
     </div>
 
+    <ClusterDatasourceDialog v-model="datasourceVisible" :cluster-id="datasourceCluster?.id" :cluster-name="datasourceCluster?.name" />
     <!-- 注册/编辑集群对话框 -->
     <el-dialog
       v-model="dialogVisible"
@@ -472,7 +467,7 @@
     <!-- 授权对话框 -->
     <el-dialog
       v-model="authorizeDialogVisible"
-      title="集群授权"
+      title="集群连接与凭据"
       width="900px"
     >
       <el-tabs v-model="activeAuthTab" type="border-card">
@@ -557,38 +552,29 @@
         </el-tab-pane>
 
         <!-- 用户 -->
-        <el-tab-pane v-if="isAdmin" name="users">
+        <el-tab-pane v-if="permissions.has('kubernetes:member:manage')" name="users">
           <template #label>
             <span class="tab-label">
               <el-icon class="tab-icon"><User /></el-icon>
-              用户
+              平台成员授权
             </span>
           </template>
           <div class="tab-content">
-            <ClusterAuthDialog
-              v-if="currentCluster"
-              :cluster="currentCluster"
-              :model-value="true"
-              :credential-users="clusterCredentialUsers"
-              @refresh="loadClusterCredentials"
-            />
+            <el-result v-if="currentCluster" icon="info" title="成员授权已整合到访问控制" sub-title="直接选择平台用户，分配集群或命名空间角色，无需先申请凭据。"><template #extra><el-button type="primary" @click="openMemberAccess(currentCluster, 'members')">前往平台成员授权</el-button></template></el-result>
             <el-empty v-else description="请先选择集群" />
           </div>
         </el-tab-pane>
 
         <!-- 角色 -->
-        <el-tab-pane v-if="isAdmin" name="roles">
+        <el-tab-pane v-if="permissions.has('kubernetes:member:manage')" name="roles">
           <template #label>
             <span class="tab-label">
               <el-icon class="tab-icon"><Key /></el-icon>
-              角色
+              角色模板
             </span>
           </template>
           <div class="tab-content">
-            <UserRoleBinding
-              v-if="currentCluster"
-              :cluster="currentCluster"
-            />
+            <el-result v-if="currentCluster" icon="info" title="角色模板已整合到访问控制" sub-title="查看集群、命名空间与敏感能力角色。原生角色编辑位于高级 RBAC。"><template #extra><el-button type="primary" @click="openMemberAccess(currentCluster, 'templates')">前往角色模板</el-button></template></el-result>
             <el-empty v-else description="请先选择集群" />
           </div>
         </el-tab-pane>
@@ -604,7 +590,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
+import KubernetesPageHeader from './components/KubernetesPageHeader.vue'
+import { preferenceField, useKubernetesPreferences } from './composables/useKubernetesPreferences'
+import { toRef, ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance } from 'element-plus'
@@ -638,36 +626,22 @@ import {
   getClusterConfig,
   generateKubeConfig,
   revokeKubeConfig,
-  getClusterCredentialUsers,
   getExistingKubeConfig,
   syncClusterStatus,
   syncAllClustersStatus,
   createDefaultClusterRoles,
   createDefaultNamespaceRoles,
-  type Cluster,
-  type CredentialUser
+  type Cluster
 } from '@/api/kubernetes'
-import ClusterAuthDialog from './components/ClusterAuthDialog.vue'
-import UserRoleBinding from './components/UserRoleBinding.vue'
-import { useUserStore } from '@/stores/user'
+import ClusterDatasourceDialog from './components/ClusterDatasourceDialog.vue'
+import { usePermissionStore } from '@/stores/permission'
 
-// 用户权限
-const userStore = useUserStore()
-const isAdmin = computed(() => {
-  if (!userStore.userInfo) {
-    return false
-  }
-
-  // 确保 roles 是数组，如果不是则返回 false
-  if (!Array.isArray(userStore.userInfo.roles)) {
-    return false
-  }
-
-  // 检查是否有 admin 角色
-  return userStore.userInfo.roles.some((role: any) => role.code === 'admin')
-})
+const permissions = usePermissionStore()
+const isAdmin = computed(() => permissions.has('kubernetes:cluster:manage'))
 
 const loading = ref(false)
+const datasourceVisible = ref(false)
+const datasourceCluster = ref<Cluster>()
 const dialogVisible = ref(false)
 const configDialogVisible = ref(false)
 const authorizeDialogVisible = ref(false)
@@ -691,10 +665,15 @@ const currentCluster = ref<Cluster>()
 const currentConfig = ref('')
 const configLineCount = ref(1)
 const router = useRouter()
+const openMemberAccess = (cluster: Cluster, tab: 'members' | 'templates') => {
+  authorizeDialogVisible.value = false
+  void router.push({ path: '/kubernetes/access', query: { clusterId: String(cluster.id), tab } })
+}
 const syncing = ref(false) // 同步状态
+const syncingClusterIds = ref(new Set<number>())
+const batchSyncing = ref(false)
 
 const clusterList = ref<Cluster[]>([])
-const clusterCredentialUsers = ref<CredentialUser[]>([])
 const selectedClusters = ref<Cluster[]>([]) // 选中的集群
 const clusterTableRef = ref() // 表格引用
 const selectAllCurrentPage = ref(false) // 全选当前页
@@ -703,7 +682,6 @@ const isIndeterminate = ref(false) // 半选状态
 // 分页状态
 const currentPage = ref(1)
 const pageSize = ref(10)
-const paginationStorageKey = ref('cluster_list_pagination')
 
 // 搜索表单
 const searchForm = reactive({
@@ -711,6 +689,14 @@ const searchForm = reactive({
   status: undefined as number | undefined,
   version: ''
 })
+
+const pagePreferences = useKubernetesPreferences({ page: 'clusters', fields: {
+  pageSize: preferenceField(pageSize, { validate: value => Number.isInteger(value) && value >= 1 && value <= 1000 }),
+  currentPage: preferenceField(currentPage, { session: true, validate: value => Number.isInteger(value) && value > 0 }),
+  keyword: preferenceField(toRef(searchForm, 'keyword'), { session: true }),
+  status: preferenceField(toRef(searchForm, 'status'), { values: [undefined, 1, 2, 3] }),
+  version: toRef(searchForm, 'version')
+}, onReset: () => { currentPage.value = 1 } })
 
 const clusterForm = reactive({
   name: '',
@@ -819,8 +805,6 @@ const loadClusters = async () => {
     const data = await getClusterList()
     // 强制刷新：使用新数组替换旧数组
     clusterList.value = [...(data || [])]
-    // 恢复分页状态
-    restorePaginationState()
   } catch (error) {
     ElMessage.error('获取集群列表失败')
   } finally {
@@ -828,37 +812,9 @@ const loadClusters = async () => {
   }
 }
 
-// 保存分页状态到 localStorage
-const savePaginationState = () => {
-  try {
-    localStorage.setItem(paginationStorageKey.value, JSON.stringify({
-      currentPage: currentPage.value,
-      pageSize: pageSize.value
-    }))
-  } catch (error) {
-    // 保存分页状态失败
-  }
-}
-
-// 从 localStorage 恢复分页状态
-const restorePaginationState = () => {
-  try {
-    const saved = localStorage.getItem(paginationStorageKey.value)
-    if (saved) {
-      const state = JSON.parse(saved)
-      currentPage.value = state.currentPage || 1
-      pageSize.value = state.pageSize || 10
-    }
-  } catch (error) {
-    currentPage.value = 1
-    pageSize.value = 10
-  }
-}
-
 // 处理页码变化
 const handlePageChange = (page: number) => {
   currentPage.value = page
-  savePaginationState()
 }
 
 // 处理每页数量变化
@@ -869,14 +825,12 @@ const handleSizeChange = (size: number) => {
   if (currentPage.value > maxPage) {
     currentPage.value = maxPage || 1
   }
-  savePaginationState()
 }
 
 // 搜索
 const handleSearch = () => {
   // 搜索时重置到第一页
   currentPage.value = 1
-  savePaginationState()
   // filteredClusterList 会自动更新
 }
 
@@ -943,6 +897,8 @@ const handleEdit = async (row: Cluster) => {
 
 // 同步集群信息
 const handleSync = async (row: Cluster) => {
+  if (syncingClusterIds.value.has(row.id)) return
+  syncingClusterIds.value.add(row.id)
   const loadingMsg = ElMessage.info({
     message: '正在同步集群信息...',
     duration: 0,
@@ -950,37 +906,29 @@ const handleSync = async (row: Cluster) => {
   })
 
   try {
-    // 调用新的同步状态 API
     await syncClusterStatus(row.id)
-
-    // 等待一小段时间让同步完成
-    await new Promise(resolve => setTimeout(resolve, 2000))
-
-    loadingMsg.close()
-
-    // 重新加载列表
     await loadClusters()
     ElMessage.success('同步成功')
   } catch (error: any) {
+    ElMessage.error(error.response?.data?.message || error.message || '同步失败')
+  } finally {
     loadingMsg.close()
-    ElMessage.error(error.response?.data?.message || '同步失败')
+    syncingClusterIds.value.delete(row.id)
   }
 }
 
 // 同步所有集群状态
 const handleSyncAll = async () => {
+  if (syncing.value) return
   syncing.value = true
   try {
     await syncAllClustersStatus()
-
-    // 等待一小段时间让同步完成
-    await new Promise(resolve => setTimeout(resolve, 3000))
-
-    // 重新加载列表
     await loadClusters()
-    ElMessage.success('批量同步任务已启动，请稍后刷新查看')
+    ElMessage.success('同步成功')
   } catch (error: any) {
-    ElMessage.error(error.response?.data?.message || '同步失败')
+    // Successful clusters have already been updated even if another failed.
+    await loadClusters()
+    ElMessage.error(error.response?.data?.message || error.message || '同步失败')
   } finally {
     syncing.value = false
   }
@@ -1052,6 +1000,9 @@ const clearSelection = () => {
 
 // 批量同步集群
 const handleBatchSync = async () => {
+  if (batchSyncing.value) return
+  batchSyncing.value = true
+  let loadingMsg: ReturnType<typeof ElMessage.info> | undefined
   try {
     await ElMessageBox.confirm(
       `确定要同步选中的 ${selectedClusters.value.length} 个集群吗？`,
@@ -1063,24 +1014,30 @@ const handleBatchSync = async () => {
       }
     )
 
-    const loadingMsg = ElMessage.info({
+    loadingMsg = ElMessage.info({
       message: `正在同步 ${selectedClusters.value.length} 个集群，请稍候...`,
       duration: 0,
       type: 'info'
     })
 
     // 并发同步所有选中的集群
-    const syncPromises = selectedClusters.value.map(cluster => syncClusterStatus(cluster.id))
-    await Promise.all(syncPromises)
-
-    loadingMsg.close()
-    clearSelection()
+    const results = await Promise.allSettled(selectedClusters.value.map(cluster => syncClusterStatus(cluster.id)))
     await loadClusters()
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failures.length) {
+      const error = failures[0].reason
+      ElMessage.error(`${failures.length} 个集群同步失败：${error.response?.data?.message || error.message || '请重试'}`)
+      return
+    }
+    clearSelection()
     ElMessage.success('同步成功')
   } catch (error: any) {
     if (error !== 'cancel') {
-      ElMessage.error(error.response?.data?.message || '同步失败')
+      ElMessage.error(error.response?.data?.message || error.message || '同步失败')
     }
+  } finally {
+    loadingMsg?.close()
+    batchSyncing.value = false
   }
 }
 
@@ -1417,18 +1374,6 @@ const handleDownloadConfig = () => {
 }
 
 // 加载集群凭据用户列表
-const loadClusterCredentials = async () => {
-  if (!currentCluster.value) return
-
-  try {
-    const users = await getClusterCredentialUsers(currentCluster.value.id)
-    clusterCredentialUsers.value = users
-    // 不再自动刷新当前用户凭据，避免误清空
-  } catch (error: any) {
-    ElMessage.error(error.response?.data?.message || '加载凭据用户失败')
-  }
-}
-
 // 刷新当前用户的凭据
 const refreshCurrentUserCredential = async () => {
   if (!currentCluster.value) return
@@ -1495,8 +1440,6 @@ const handleAuthorize = async (row: Cluster) => {
       }
     }
 
-    // 加载凭据用户列表（从后端API获取）
-    await loadClusterCredentials()
   } catch (error: any) {
     ElMessage.error(error.response?.data?.message || '获取集群信息失败')
   }
@@ -1643,27 +1586,15 @@ const getProviderText = (provider: string) => {
   return providerMap[provider] || provider || '未配置'
 }
 
-onMounted(async () => {
-  // 确保用户信息已加载
-  if (!userStore.userInfo) {
-    try {
-      await userStore.getProfile()
-    } catch (error) {
-      // 获取用户信息失败
-    }
-  }
-
+onMounted(() => {
   loadClusters()
 })
 
-// 监听标签页切换，当切换到用户标签时加载凭据用户列表，切换到连接信息标签时刷新当前用户凭据
+// 切换到连接信息标签时刷新当前用户凭据
 watch(activeAuthTab, async (newTab) => {
   if (!currentCluster.value) return
 
-  if (newTab === 'users') {
-    // 切换到用户标签，加载凭据用户列表
-    await loadClusterCredentials()
-  } else if (newTab === 'connection') {
+  if (newTab === 'connection') {
     // 切换到连接信息标签，刷新当前用户的凭据
     await refreshCurrentUserCredential()
   }
@@ -1762,57 +1693,11 @@ watch(paginatedClusterList, () => {
 }
 
 /* 页面头部 */
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-}
 
-.page-title-group {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
 
-.page-title-icon {
-  width: 48px;
-  height: 48px;
-  background: linear-gradient(135deg, #000 0%, #1a1a1a 100%);
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #d4af37;
-  font-size: 22px;
-  flex-shrink: 0;
-  border: 1px solid #d4af37;
-}
 
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: #303133;
-  line-height: 1.3;
-}
 
-.page-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 13px;
-  color: #909399;
-  line-height: 1.4;
-}
 
-.header-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
 
 .sync-button {
   background: linear-gradient(135deg, #67C23A 0%, #85CE61 100%);

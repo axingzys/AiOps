@@ -17,6 +17,10 @@ func (uc *UseCase) ListTableRelations(ctx context.Context, req *DatabaseTableRel
 	if err != nil {
 		return nil, fmt.Errorf("数据库实例不存在")
 	}
+	ctx, instance, err = uc.resolveDatabaseInstance(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
 	if normalizeDBType(instance.DBType) == DBTypeRedis {
 		return &DatabaseTableRelationGraphVO{
 			Relations: []*DatabaseTableRelationVO{},
@@ -54,6 +58,7 @@ func (uc *UseCase) toTableRelationVO(item *DatabaseTableRelation, req *DatabaseT
 	return &DatabaseTableRelationVO{
 		ID:                   item.ID,
 		InstanceID:           item.InstanceID,
+		DatabaseName:         item.DatabaseName,
 		SchemaName:           item.SchemaName,
 		TableName:            item.Table,
 		ColumnName:           item.ColumnName,
@@ -456,7 +461,7 @@ func buildTableRelationKey(item *DatabaseTableRelation) string {
 		item.ReferencedTableName,
 		item.ReferencedColumnName,
 	) + "|" + normalizeRelationName(item.RelationType) + "|" + normalizeRelationName(item.RelationSource)
-	sum := sha256.Sum256([]byte(raw))
+	sum := sha256.Sum256([]byte(item.DatabaseName + "\x00" + raw))
 	return hex.EncodeToString(sum[:])
 }
 

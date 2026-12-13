@@ -18,10 +18,14 @@ import (
 
 const (
 	defaultBarmanCatalogMaxBackups = 200
+	defaultBarmanRetentionPolicy   = "RECOVERY WINDOW OF 30 DAYS"
+	defaultBarmanSwitchWALTimeout  = 60
+	defaultBarmanBackupWaitTimeout = 300
 )
 
 var (
 	barmanServerNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+	barmanSlotNamePattern    = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 	barmanBackupIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:+-]+$`)
 	barmanTimestampIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}([.][0-9]+)?$`)
 )
@@ -86,25 +90,28 @@ type DatabaseBarmanServerVO struct {
 }
 
 type barmanCheckRunnerResult struct {
-	RunnerHostID     uint   `json:"runnerHostId"`
-	RunnerID         string `json:"runnerId"`
-	BarmanServerID   uint   `json:"barmanServerId"`
-	BarmanServerName string `json:"barmanServerName"`
-	Stdout           string `json:"stdout"`
-	Stderr           string `json:"stderr"`
-	ExitCode         int    `json:"exitCode"`
-	StartedAt        string `json:"startedAt"`
-	FinishedAt       string `json:"finishedAt"`
-	DurationMs       int64  `json:"durationMs"`
-	Version          string `json:"version"`
-	CheckExitCode    int    `json:"checkExitCode"`
-	StatusExitCode   int    `json:"statusExitCode"`
-	CheckJSON        string `json:"checkJson"`
-	CheckOutput      string `json:"checkOutput"`
-	CheckError       string `json:"checkError"`
-	StatusJSON       string `json:"statusJson"`
-	StatusError      string `json:"statusError"`
-	DerivedStatus    string `json:"derivedStatus"`
+	RunnerHostID      uint   `json:"runnerHostId"`
+	RunnerID          string `json:"runnerId"`
+	BarmanServerID    uint   `json:"barmanServerId"`
+	BarmanServerName  string `json:"barmanServerName"`
+	Stdout            string `json:"stdout"`
+	Stderr            string `json:"stderr"`
+	ExitCode          int    `json:"exitCode"`
+	StartedAt         string `json:"startedAt"`
+	FinishedAt        string `json:"finishedAt"`
+	DurationMs        int64  `json:"durationMs"`
+	Version           string `json:"version"`
+	SwitchWALExitCode int    `json:"switchWalExitCode"`
+	SwitchWALOutput   string `json:"switchWalOutput"`
+	SwitchWALError    string `json:"switchWalError"`
+	CheckExitCode     int    `json:"checkExitCode"`
+	StatusExitCode    int    `json:"statusExitCode"`
+	CheckJSON         string `json:"checkJson"`
+	CheckOutput       string `json:"checkOutput"`
+	CheckError        string `json:"checkError"`
+	StatusJSON        string `json:"statusJson"`
+	StatusError       string `json:"statusError"`
+	DerivedStatus     string `json:"derivedStatus"`
 }
 
 type barmanCatalogSyncRunnerResult struct {
@@ -140,32 +147,38 @@ type barmanCatalogSyncRecordResult struct {
 type uintOrString string
 
 type barmanBackupRunnerResult struct {
-	RunnerHostID     uint   `json:"runnerHostId"`
-	RunnerID         string `json:"runnerId"`
-	BarmanServerID   uint   `json:"barmanServerId"`
-	BarmanServerName string `json:"barmanServerName"`
-	BackupRecordID   uint   `json:"backupRecordId,omitempty"`
-	BackupTaskID     uint   `json:"backupTaskId,omitempty"`
-	Stdout           string `json:"stdout"`
-	Stderr           string `json:"stderr"`
-	ExitCode         int    `json:"exitCode"`
-	StartedAt        string `json:"startedAt"`
-	FinishedAt       string `json:"finishedAt"`
-	DurationMs       int64  `json:"durationMs"`
-	BackupExitCode   int    `json:"backupExitCode"`
-	CheckExitCode    int    `json:"checkExitCode"`
-	ListExitCode     int    `json:"listExitCode"`
-	BackupID         string `json:"backupId"`
-	BackupOutput     string `json:"backupOutput"`
-	BackupError      string `json:"backupError"`
-	CheckOutput      string `json:"checkOutput"`
-	CheckError       string `json:"checkError"`
-	ListJSON         string `json:"listJson"`
-	ListOutput       string `json:"listOutput"`
-	ListError        string `json:"listError"`
-	ShowJSON         string `json:"showJson"`
-	ShowError        string `json:"showError"`
-	SyncedRecord     bool   `json:"syncedRecord"`
+	RunnerHostID                uint   `json:"runnerHostId"`
+	RunnerID                    string `json:"runnerId"`
+	BarmanServerID              uint   `json:"barmanServerId"`
+	BarmanServerName            string `json:"barmanServerName"`
+	BackupRecordID              uint   `json:"backupRecordId,omitempty"`
+	BackupTaskID                uint   `json:"backupTaskId,omitempty"`
+	Stdout                      string `json:"stdout"`
+	Stderr                      string `json:"stderr"`
+	ExitCode                    int    `json:"exitCode"`
+	StartedAt                   string `json:"startedAt"`
+	FinishedAt                  string `json:"finishedAt"`
+	DurationMs                  int64  `json:"durationMs"`
+	SwitchWALExitCode           int    `json:"switchWalExitCode"`
+	SwitchWALOutput             string `json:"switchWalOutput"`
+	SwitchWALError              string `json:"switchWalError"`
+	PostBackupSwitchWALExitCode int    `json:"postBackupSwitchWalExitCode"`
+	PostBackupSwitchWALOutput   string `json:"postBackupSwitchWalOutput"`
+	PostBackupSwitchWALError    string `json:"postBackupSwitchWalError"`
+	BackupExitCode              int    `json:"backupExitCode"`
+	CheckExitCode               int    `json:"checkExitCode"`
+	ListExitCode                int    `json:"listExitCode"`
+	BackupID                    string `json:"backupId"`
+	BackupOutput                string `json:"backupOutput"`
+	BackupError                 string `json:"backupError"`
+	CheckOutput                 string `json:"checkOutput"`
+	CheckError                  string `json:"checkError"`
+	ListJSON                    string `json:"listJson"`
+	ListOutput                  string `json:"listOutput"`
+	ListError                   string `json:"listError"`
+	ShowJSON                    string `json:"showJson"`
+	ShowError                   string `json:"showError"`
+	SyncedRecord                bool   `json:"syncedRecord"`
 }
 
 type barmanWALSyncRunnerResult struct {
@@ -180,6 +193,9 @@ type barmanWALSyncRunnerResult struct {
 	StartedAt             string                      `json:"startedAt"`
 	FinishedAt            string                      `json:"finishedAt"`
 	DurationMs            int64                       `json:"durationMs"`
+	SwitchWALExitCode     int                         `json:"switchWalExitCode"`
+	SwitchWALOutput       string                      `json:"switchWalOutput"`
+	SwitchWALError        string                      `json:"switchWalError"`
 	ListExitCode          int                         `json:"listExitCode"`
 	ListJSON              string                      `json:"listJson"`
 	ListOutput            string                      `json:"listOutput"`
@@ -200,6 +216,19 @@ type barmanWALSyncRecordResult struct {
 	Status   string `json:"status"`
 	Action   string `json:"action"`
 	Message  string `json:"message"`
+}
+
+type barmanRuntimeConfig struct {
+	SourceHost       string
+	SourcePort       int
+	DatabaseName     string
+	Username         string
+	Password         string
+	SSLMode          string
+	PostgreSQLMajor  string
+	ArchiveMode      string
+	ManagedConfig    bool
+	ManagedConfigURI string
 }
 
 type barmanBackupShowOutput struct {
@@ -637,9 +666,16 @@ func barmanServerIDFromBackupTask(task *DatabaseBackupTask) (uint, error) {
 	if task == nil {
 		return 0, fmt.Errorf("备份任务不能为空")
 	}
+	scopeConfig := strings.TrimSpace(task.ScopeConfig)
+	if scopeConfig == "" {
+		return 0, fmt.Errorf("PostgreSQL Barman 物理备份缺少范围配置，请选择 Barman Server")
+	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(task.ScopeConfig)), &payload); err != nil {
-		return 0, fmt.Errorf("PostgreSQL Barman 物理备份需要在范围配置中提供 {\"barmanServerId\": 1}")
+	if err := json.Unmarshal([]byte(scopeConfig), &payload); err != nil {
+		return 0, fmt.Errorf("PostgreSQL Barman 范围配置不是合法 JSON: %w", err)
+	}
+	if _, ok := payload["barmanServerId"]; !ok {
+		return 0, fmt.Errorf("PostgreSQL Barman 范围配置缺少 barmanServerId")
 	}
 	switch value := payload["barmanServerId"].(type) {
 	case float64:
@@ -652,7 +688,7 @@ func barmanServerIDFromBackupTask(task *DatabaseBackupTask) (uint, error) {
 			return uint(parsed), nil
 		}
 	}
-	return 0, fmt.Errorf("PostgreSQL Barman 物理备份需要有效的 barmanServerId")
+	return 0, fmt.Errorf("PostgreSQL Barman 范围配置中的 barmanServerId 必须是正整数")
 }
 
 func (uc *UseCase) buildBarmanServerFromRequest(ctx context.Context, item *DatabaseBarmanServer, req *DatabaseBarmanServerRequest) (*DatabaseBarmanServer, error) {
@@ -707,7 +743,11 @@ func (uc *UseCase) buildBarmanServerFromRequest(ctx context.Context, item *Datab
 	item.BackupMethod = trimText(strings.TrimSpace(req.BackupMethod), 60)
 	item.StreamingArchiverEnabled = req.StreamingArchiverEnabled
 	item.ArchiverEnabled = req.ArchiverEnabled
-	item.SlotName = trimText(strings.TrimSpace(req.SlotName), 120)
+	slotName := strings.TrimSpace(req.SlotName)
+	if slotName != "" && !validBarmanSlotName(slotName) {
+		return nil, fmt.Errorf("replication slot 只能使用小写字母、数字和下划线，且不能以数字开头")
+	}
+	item.SlotName = trimText(slotName, 120)
 	item.ConfigJSON = trimText(strings.TrimSpace(req.ConfigJSON), maxRunnerJSONLength)
 	if status := normalizeBarmanServerStatus(req.Status); status != "" {
 		item.Status = status
@@ -734,6 +774,87 @@ func validateBarmanRunnerHost(host *DatabaseRunnerHost) error {
 		return fmt.Errorf("SSH Runner 必须配置连接凭据")
 	}
 	return nil
+}
+
+func (uc *UseCase) resolveBarmanRuntimeConfig(ctx context.Context, server *DatabaseBarmanServer) (*barmanRuntimeConfig, error) {
+	if server == nil {
+		return nil, fmt.Errorf("Barman Server 不能为空")
+	}
+	if uc.instanceRepo == nil || uc.credentialResolver == nil {
+		return nil, fmt.Errorf("Barman 自动配置依赖实例仓库和凭据解析器")
+	}
+	instance, err := uc.instanceRepo.GetByID(ctx, server.SourceInstanceID)
+	if err != nil || instance == nil {
+		return nil, fmt.Errorf("PostgreSQL 实例不存在")
+	}
+	if normalizeDBType(instance.DBType) != DBTypePostgreSQL {
+		return nil, fmt.Errorf("Barman 自动配置仅支持 PostgreSQL 实例")
+	}
+	credential, err := uc.credentialResolver(ctx, instance.CredentialID)
+	if err != nil {
+		return nil, fmt.Errorf("解析 PostgreSQL 凭据失败: %w", err)
+	}
+	sslMode := "disable"
+	if instance.TLSEnabled {
+		sslMode = "require"
+	}
+	archiveMode := collectPostgreSQLArchiveMode(ctx, instance, credential)
+	configPath := strings.TrimSpace(server.ConfigPath)
+	return &barmanRuntimeConfig{
+		SourceHost:       strings.TrimSpace(instance.Host),
+		SourcePort:       instance.Port,
+		DatabaseName:     firstNonEmpty(strings.TrimSpace(instance.DefaultDatabase), "postgres"),
+		Username:         strings.TrimSpace(credential.Username),
+		Password:         credential.Password,
+		SSLMode:          sslMode,
+		PostgreSQLMajor:  postgresMajorVersion(instance.Version),
+		ArchiveMode:      archiveMode,
+		ManagedConfig:    configPath == "" || configPath == "/etc/barman.conf",
+		ManagedConfigURI: fmt.Sprintf("/etc/barman.d/%s.conf", server.BarmanServerName),
+	}, nil
+}
+
+func collectPostgreSQLArchiveMode(ctx context.Context, instance *DatabaseInstance, credential *ConnectionCredential) string {
+	db, err := openPostgreSQLDB(instance, credential)
+	if err != nil {
+		return ""
+	}
+	defer db.Close()
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var archiveMode string
+	if err := db.QueryRowContext(queryCtx, "SHOW archive_mode").Scan(&archiveMode); err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(archiveMode))
+}
+
+func postgresMajorVersion(version string) string {
+	version = strings.TrimSpace(version)
+	var b strings.Builder
+	for _, r := range version {
+		if r < '0' || r > '9' {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func defaultBarmanSlotName(server *DatabaseBarmanServer) string {
+	if server == nil {
+		return ""
+	}
+	if slot := strings.TrimSpace(server.SlotName); slot != "" {
+		if validBarmanSlotName(slot) {
+			return slot
+		}
+	}
+	return fmt.Sprintf("barman_pg_%d", server.SourceInstanceID)
+}
+
+func validBarmanSlotName(value string) bool {
+	return barmanSlotNamePattern.MatchString(strings.TrimSpace(value))
 }
 
 func (uc *UseCase) executeBarmanCheckJob(ctx context.Context, serverID, jobID uint) {
@@ -772,7 +893,11 @@ func (uc *UseCase) runBarmanCheckCommand(ctx context.Context, server *DatabaseBa
 	if err != nil {
 		return "", "", 1, fmt.Errorf("解析 Runner 凭据失败: %w", err)
 	}
-	script := buildBarmanCheckScript(server)
+	runtime, err := uc.resolveBarmanRuntimeConfig(ctx, server)
+	if err != nil {
+		return "", "", 1, err
+	}
+	script := buildBarmanCheckScript(server, runtime)
 	return executeSSHRunnerScript(ctx, host.Host, host.Port, credential, script, time.Duration(normalizeRunnerTimeoutMinutes(host.TimeoutMinutes))*time.Minute)
 }
 
@@ -790,16 +915,24 @@ func (uc *UseCase) applyBarmanCheckResult(ctx context.Context, server *DatabaseB
 	server.LastCheckAt = &now
 	server.LastCheckStatus = result.DerivedStatus
 	server.BarmanVersion = trimText(result.Version, 120)
+	if rawRetention := strings.TrimSpace(server.RetentionPolicy); rawRetention != "" && normalizeBarmanRetentionPolicy(rawRetention) == "" {
+		server.RetentionPolicy = defaultBarmanRetentionPolicy
+	}
+	if slot := strings.TrimSpace(server.SlotName); slot != "" && !validBarmanSlotName(slot) {
+		server.SlotName = ""
+	}
 	if result.StatusJSON != "" {
 		metadata := parseBarmanServerMetadata(result.StatusJSON, server.BarmanServerName)
-		if metadata.RetentionPolicy != "" {
-			server.RetentionPolicy = trimText(metadata.RetentionPolicy, 255)
+		if retention := normalizeBarmanRetentionPolicy(metadata.RetentionPolicy); retention != "" {
+			server.RetentionPolicy = trimText(retention, 255)
 		}
 		if metadata.BackupMethod != "" {
 			server.BackupMethod = trimText(metadata.BackupMethod, 60)
 		}
 		if metadata.SlotName != "" {
-			server.SlotName = trimText(metadata.SlotName, 120)
+			if validBarmanSlotName(metadata.SlotName) {
+				server.SlotName = trimText(metadata.SlotName, 120)
+			}
 		}
 		if metadata.PGVersion != "" {
 			server.PGVersion = trimText(metadata.PGVersion, 120)
@@ -817,12 +950,13 @@ func (uc *UseCase) applyBarmanCheckResult(ctx context.Context, server *DatabaseB
 			server.ArchiverEnabled = metadata.ArchiverEnabled
 		}
 	}
+	uc.normalizeBarmanArchiverFlag(ctx, server)
 	if runErr != nil {
 		job.Status = DatabaseRunnerJobStatusFailed
 		job.ErrorMessage = trimText(runErr.Error(), 1000)
 		server.Status = DatabaseBarmanServerStatusFailed
 		server.LastError = job.ErrorMessage
-	} else if result.CheckExitCode != 0 {
+	} else if result.CheckExitCode != 0 && result.DerivedStatus != DatabaseBarmanServerStatusHealthy {
 		job.Status = DatabaseRunnerJobStatusFailed
 		message := strings.TrimSpace(result.CheckError)
 		if message == "" {
@@ -880,7 +1014,11 @@ func (uc *UseCase) runBarmanCatalogSyncCommand(ctx context.Context, server *Data
 	if err != nil {
 		return "", "", 1, fmt.Errorf("解析 Runner 凭据失败: %w", err)
 	}
-	script := buildBarmanCatalogSyncScript(server, defaultBarmanCatalogMaxBackups)
+	runtime, err := uc.resolveBarmanRuntimeConfig(ctx, server)
+	if err != nil {
+		return "", "", 1, err
+	}
+	script := buildBarmanCatalogSyncScript(server, defaultBarmanCatalogMaxBackups, runtime)
 	return executeSSHRunnerScript(ctx, host.Host, host.Port, credential, script, time.Duration(normalizeRunnerTimeoutMinutes(host.TimeoutMinutes))*time.Minute)
 }
 
@@ -902,6 +1040,15 @@ func (uc *UseCase) applyBarmanCatalogSyncResult(ctx context.Context, server *Dat
 			continue
 		}
 		catalog := parseBarmanBackupCatalog(show.BackupID, server.BarmanServerName, show.ShowJSON)
+		if !shouldSyncBarmanBackupCatalog(catalog) {
+			result.RecordResults = append(result.RecordResults, barmanCatalogSyncRecordResult{
+				BackupID: uintOrString(show.BackupID),
+				Status:   DatabaseRunnerJobStatusSuccess,
+				Action:   "skip_unusable",
+				Message:  fmt.Sprintf("Barman backup 状态为 %s，不进入可恢复备份记录", firstNonEmpty(catalog.Status, "unknown")),
+			})
+			continue
+		}
 		created, err := uc.upsertBarmanBackupRecord(ctx, server, catalog)
 		if err != nil {
 			result.FailedRecords++
@@ -1003,7 +1150,11 @@ func (uc *UseCase) runBarmanWALSyncCommand(ctx context.Context, server *Database
 	if err != nil {
 		return "", "", 1, fmt.Errorf("解析 Runner 凭据失败: %w", err)
 	}
-	script := buildBarmanWALSyncScript(server, defaultBarmanCatalogMaxBackups)
+	runtime, err := uc.resolveBarmanRuntimeConfig(ctx, server)
+	if err != nil {
+		return "", "", 1, err
+	}
+	script := buildBarmanWALSyncScript(server, defaultBarmanCatalogMaxBackups, runtime)
 	return executeSSHRunnerScript(ctx, host.Host, host.Port, credential, script, time.Duration(normalizeRunnerTimeoutMinutes(host.TimeoutMinutes))*time.Minute)
 }
 
@@ -1047,7 +1198,17 @@ func (uc *UseCase) applyBarmanWALSyncResult(ctx context.Context, server *Databas
 				Message:  "已同步到 WAL 归档记录",
 			})
 		}
-		result.LogChainStatus, result.TimelineHistoryStatus = classifyBarmanWALCatalog(walRecords)
+		if len(result.BackupIDs) == 0 && len(walRecords) == 0 && result.FailedArchives == 0 {
+			result.LogChainStatus = DatabaseLogChainStatusWaitingBaseBackup
+			result.TimelineHistoryStatus = DatabaseLogChainStatusComplete
+			result.ArchiveResults = append(result.ArchiveResults, barmanWALSyncRecordResult{
+				Status:  DatabaseRunnerJobStatusSuccess,
+				Action:  "waiting_base_backup",
+				Message: "Barman 已就绪，但尚未执行首次 full backup；完成首次备份后再同步 WAL catalog",
+			})
+		} else {
+			result.LogChainStatus, result.TimelineHistoryStatus = classifyBarmanWALCatalog(walRecords)
+		}
 		updateBarmanWALStreamAfterSync(ctx, uc, stream, result, now)
 	} else if streamErr != nil {
 		result.FailedArchives++
@@ -1082,6 +1243,13 @@ func (uc *UseCase) applyBarmanWALSyncResult(ctx context.Context, server *Databas
 		job.ErrorMessage = trimText(message, 1000)
 		server.Status = DatabaseBarmanServerStatusFailed
 		server.LastError = job.ErrorMessage
+	} else if result.LogChainStatus == DatabaseLogChainStatusWaitingBaseBackup {
+		job.Status = DatabaseRunnerJobStatusSuccess
+		job.ErrorMessage = ""
+		if server.Status != DatabaseBarmanServerStatusFailed {
+			server.Status = DatabaseBarmanServerStatusHealthy
+		}
+		server.LastError = ""
 	} else if result.FailedArchives > 0 || result.LogChainStatus == DatabaseLogChainStatusMissingWAL || result.TimelineHistoryStatus == DatabaseLogChainStatusTimelineGap {
 		job.Status = DatabaseRunnerJobStatusFailed
 		job.ErrorMessage = trimText(fmt.Sprintf("Barman WAL 同步异常：成功 %d，失败 %d，链路状态 %s", result.SyncedArchives, result.FailedArchives, result.LogChainStatus), 1000)
@@ -1149,7 +1317,11 @@ func (uc *UseCase) runBarmanBackupCommand(ctx context.Context, server *DatabaseB
 	if err != nil {
 		return "", "", 1, fmt.Errorf("解析 Runner 凭据失败: %w", err)
 	}
-	script := buildBarmanBackupScript(server)
+	runtime, err := uc.resolveBarmanRuntimeConfig(ctx, server)
+	if err != nil {
+		return "", "", 1, err
+	}
+	script := buildBarmanBackupScript(server, runtime)
 	return executeSSHRunnerScript(ctx, host.Host, host.Port, credential, script, time.Duration(normalizeRunnerTimeoutMinutes(host.TimeoutMinutes))*time.Minute)
 }
 
@@ -1260,6 +1432,15 @@ func (uc *UseCase) upsertBarmanBackupRecord(ctx context.Context, server *Databas
 		return true, uc.backupRecordRepo.Create(ctx, record)
 	}
 	return false, uc.backupRecordRepo.Update(ctx, record)
+}
+
+func shouldSyncBarmanBackupCatalog(catalog barmanBackupCatalogRecord) bool {
+	switch strings.TrimSpace(catalog.Status) {
+	case "", DatabaseBackupStatusSuccess:
+		return true
+	default:
+		return false
+	}
 }
 
 func applyBarmanCatalogToBackupRecord(server *DatabaseBarmanServer, record *DatabaseBackupRecord, catalog barmanBackupCatalogRecord) {
@@ -1438,14 +1619,21 @@ func updateBarmanWALStreamAfterSync(ctx context.Context, uc *UseCase, stream *Da
 	if uc == nil || uc.logArchiveStreamRepo == nil || stream == nil {
 		return
 	}
-	stream.LastArchivedAt = &now
 	stream.LastHeartbeatAt = &now
-	stream.LastArchiveName = trimText(result.LastArchiveName, 255)
-	stream.CursorFile = stream.LastArchiveName
 	stream.LastEventTime = &now
 	stream.ArchiveLagSeconds = 0
+	if result.SyncedArchives > 0 {
+		stream.LastArchivedAt = &now
+		stream.LastArchiveName = trimText(result.LastArchiveName, 255)
+		stream.CursorFile = stream.LastArchiveName
+	}
 	if result.SyncedArchives > 0 && result.FailedArchives == 0 && result.LogChainStatus == DatabaseLogChainStatusComplete && result.TimelineHistoryStatus != DatabaseLogChainStatusTimelineGap {
 		stream.Status = DatabaseLogArchiveStreamStatusRunning
+		stream.DaemonStatus = DatabaseLogArchiveDaemonStatusStopped
+		stream.ConsecutiveFailures = 0
+		stream.LastError = ""
+	} else if result.FailedArchives == 0 && result.LogChainStatus == DatabaseLogChainStatusWaitingBaseBackup {
+		stream.Status = DatabaseLogArchiveStreamStatusPending
 		stream.DaemonStatus = DatabaseLogArchiveDaemonStatusStopped
 		stream.ConsecutiveFailures = 0
 		stream.LastError = ""
@@ -1483,7 +1671,147 @@ func finishBarmanBackupRecordAndTask(ctx context.Context, uc *UseCase, record *D
 	}
 }
 
-func buildBarmanCheckScript(server *DatabaseBarmanServer) string {
+func firstBarmanRuntimeConfig(configs []*barmanRuntimeConfig) *barmanRuntimeConfig {
+	for _, cfg := range configs {
+		if cfg != nil {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func buildBarmanManagedConfig(server *DatabaseBarmanServer, runtime *barmanRuntimeConfig) string {
+	if server == nil || runtime == nil {
+		return ""
+	}
+	lines := []string{
+		fmt.Sprintf("[%s]", server.BarmanServerName),
+		fmt.Sprintf("description = %s managed by OpsHub", firstNonEmpty(strings.TrimSpace(server.Name), server.BarmanServerName)),
+		fmt.Sprintf("conninfo = host=%s port=%d user=%s dbname=%s sslmode=%s", runtime.SourceHost, runtime.SourcePort, runtime.Username, runtime.DatabaseName, firstNonEmpty(runtime.SSLMode, "disable")),
+		fmt.Sprintf("streaming_conninfo = host=%s port=%d user=%s dbname=%s sslmode=%s", runtime.SourceHost, runtime.SourcePort, runtime.Username, runtime.DatabaseName, firstNonEmpty(runtime.SSLMode, "disable")),
+		fmt.Sprintf("backup_method = %s", firstNonEmpty(strings.TrimSpace(server.BackupMethod), "postgres")),
+		fmt.Sprintf("streaming_archiver = %s", onOff(server.StreamingArchiverEnabled)),
+		fmt.Sprintf("archiver = %s", onOff(barmanArchiverEnabled(server, runtime))),
+		fmt.Sprintf("slot_name = %s", defaultBarmanSlotName(server)),
+		"create_slot = auto",
+	}
+	if retention := normalizeBarmanRetentionPolicy(server.RetentionPolicy); retention != "" {
+		lines = append(lines, "retention_policy = "+retention)
+	} else if strings.TrimSpace(server.RetentionPolicy) != "" {
+		lines = append(lines, "retention_policy = "+defaultBarmanRetentionPolicy)
+	}
+	if runtime.PostgreSQLMajor != "" {
+		lines = append(lines, "path_prefix = /usr/lib/postgresql/"+runtime.PostgreSQLMajor+"/bin")
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func normalizeBarmanRetentionPolicy(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[") {
+		return ""
+	}
+	upper := strings.ToUpper(value)
+	if upper == "NONE" || strings.HasPrefix(upper, "REDUNDANCY ") || strings.HasPrefix(upper, "RECOVERY WINDOW OF ") {
+		return value
+	}
+	return ""
+}
+
+func onOff(value bool) string {
+	if value {
+		return "on"
+	}
+	return "off"
+}
+
+func barmanArchiverEnabled(server *DatabaseBarmanServer, runtime *barmanRuntimeConfig) bool {
+	if server == nil || !server.ArchiverEnabled {
+		return false
+	}
+	if runtime != nil {
+		switch strings.ToLower(strings.TrimSpace(runtime.ArchiveMode)) {
+		case "on", "always":
+			return true
+		case "off":
+			return false
+		}
+	}
+	return !server.StreamingArchiverEnabled
+}
+
+func (uc *UseCase) normalizeBarmanArchiverFlag(ctx context.Context, server *DatabaseBarmanServer) {
+	if uc == nil || server == nil || !server.ArchiverEnabled {
+		return
+	}
+	runtime, err := uc.resolveBarmanRuntimeConfig(ctx, server)
+	if err != nil {
+		return
+	}
+	server.ArchiverEnabled = barmanArchiverEnabled(server, runtime)
+}
+
+func buildBarmanEnsureConfigLines(server *DatabaseBarmanServer, runtime *barmanRuntimeConfig) []string {
+	if server == nil || runtime == nil || strings.TrimSpace(runtime.SourceHost) == "" || runtime.SourcePort <= 0 || strings.TrimSpace(runtime.Username) == "" {
+		return []string{`ensure_barman_config() { :; }`, `ensure_barman_config`}
+	}
+	configB64 := ""
+	if runtime.ManagedConfig {
+		configB64 = base64.StdEncoding.EncodeToString([]byte(buildBarmanManagedConfig(server, runtime)))
+	}
+	lines := []string{
+		"PGHOST_VALUE=" + shellSingleQuote(runtime.SourceHost),
+		"PGPORT_VALUE=" + shellSingleQuote(strconv.Itoa(runtime.SourcePort)),
+		"PGDATABASE_VALUE=" + shellSingleQuote(firstNonEmpty(runtime.DatabaseName, "postgres")),
+		"PGUSER_VALUE=" + shellSingleQuote(runtime.Username),
+		"PGPASSWORD_VALUE=" + shellSingleQuote(runtime.Password),
+		"MANAGED_BARMAN_CONFIG=" + shellSingleQuote(runtime.ManagedConfigURI),
+		"MANAGED_BARMAN_CONFIG_B64=" + shellSingleQuote(configB64),
+		`escape_pgpass() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/:/\\:/g'; }`,
+		`update_pgpass() { target="$1"; owner="$2"; dir="$(dirname "$target")"; [ -d "$dir" ] || return 0; touch "$target" 2>/dev/null || return 0; chmod 600 "$target" 2>/dev/null || true; pgpass_tmp="${target}.opshub.$$"; awk -F: -v h="$PGHOST_VALUE" -v p="$PGPORT_VALUE" -v u="$PGUSER_VALUE" '!(($1==h || $1=="*") && ($2==p || $2=="*") && $4==u)' "$target" > "$pgpass_tmp" 2>/dev/null || true; printf '%s:%s:*:%s:%s\n' "$(escape_pgpass "$PGHOST_VALUE")" "$PGPORT_VALUE" "$(escape_pgpass "$PGUSER_VALUE")" "$(escape_pgpass "$PGPASSWORD_VALUE")" >> "$pgpass_tmp"; mv "$pgpass_tmp" "$target" 2>/dev/null || return 0; chmod 600 "$target" 2>/dev/null || true; chown "$owner:$owner" "$target" 2>/dev/null || true; }`,
+		`ensure_barman_config() { command -v barman >/dev/null 2>&1 || return 127; command -v psql >/dev/null 2>&1 || true; command -v pg_basebackup >/dev/null 2>&1 || true; update_pgpass /root/.pgpass root; update_pgpass /var/lib/barman/.pgpass barman; if [ -n "$MANAGED_BARMAN_CONFIG_B64" ] && [ -n "$MANAGED_BARMAN_CONFIG" ]; then mkdir -p "$(dirname "$MANAGED_BARMAN_CONFIG")" || return 0; tmp_conf="${MANAGED_BARMAN_CONFIG}.opshub.$$"; printf '%s' "$MANAGED_BARMAN_CONFIG_B64" | base64 -d > "$tmp_conf" || return 0; if [ -f "$MANAGED_BARMAN_CONFIG" ] && cmp -s "$tmp_conf" "$MANAGED_BARMAN_CONFIG"; then rm -f "$tmp_conf"; else mv "$tmp_conf" "$MANAGED_BARMAN_CONFIG"; chmod 644 "$MANAGED_BARMAN_CONFIG" 2>/dev/null || true; fi; fi; }`,
+		`ensure_barman_config`,
+	}
+	return lines
+}
+
+func buildBarmanStreamingBootstrapLines(switchWAL bool) []string {
+	lines := []string{
+		`run_barman receive-wal --create-slot "$SERVER" > "$tmp/receive_wal_slot.txt" 2> "$tmp/receive_wal_slot.err"`,
+		`receive_wal_slot_exit="$?"`,
+		`run_barman cron > "$tmp/cron.txt" 2> "$tmp/cron.err"`,
+		`cron_exit="$?"`,
+	}
+	if switchWAL {
+		lines = append(lines,
+			"SWITCH_WAL_TIMEOUT_SECONDS="+shellSingleQuote(strconv.Itoa(defaultBarmanSwitchWALTimeout)),
+			`run_barman switch-wal --archive --archive-timeout "$SWITCH_WAL_TIMEOUT_SECONDS" "$SERVER" > "$tmp/switch_wal.txt" 2> "$tmp/switch_wal.err"`,
+			`switch_wal_exit="$?"`,
+		)
+	}
+	lines = append(lines,
+		`run_barman archive-wal "$SERVER" > "$tmp/archive_wal.txt" 2> "$tmp/archive_wal.err"`,
+		`archive_wal_exit="$?"`,
+		`printf 'OPSHUB_BARMAN_RECEIVE_WAL_SLOT_EXIT=%s\n' "$receive_wal_slot_exit"`,
+		`printf 'OPSHUB_BARMAN_RECEIVE_WAL_SLOT_OUTPUT_B64=%s\n' "$(b64 "$tmp/receive_wal_slot.txt")"`,
+		`printf 'OPSHUB_BARMAN_RECEIVE_WAL_SLOT_ERROR_B64=%s\n' "$(b64 "$tmp/receive_wal_slot.err")"`,
+		`printf 'OPSHUB_BARMAN_CRON_EXIT=%s\n' "$cron_exit"`,
+	)
+	if switchWAL {
+		lines = append(lines,
+			`printf 'OPSHUB_BARMAN_SWITCH_WAL_EXIT=%s\n' "$switch_wal_exit"`,
+			`printf 'OPSHUB_BARMAN_SWITCH_WAL_OUTPUT_B64=%s\n' "$(b64 "$tmp/switch_wal.txt")"`,
+			`printf 'OPSHUB_BARMAN_SWITCH_WAL_ERROR_B64=%s\n' "$(b64 "$tmp/switch_wal.err")"`,
+		)
+	}
+	lines = append(lines,
+		`printf 'OPSHUB_BARMAN_ARCHIVE_WAL_EXIT=%s\n' "$archive_wal_exit"`,
+	)
+	return lines
+}
+
+func buildBarmanCheckScript(server *DatabaseBarmanServer, runtimeConfig ...*barmanRuntimeConfig) string {
+	runtime := firstBarmanRuntimeConfig(runtimeConfig)
 	return strings.Join([]string{
 		"set -u",
 		"SERVER=" + shellSingleQuote(server.BarmanServerName),
@@ -1491,10 +1819,12 @@ func buildBarmanCheckScript(server *DatabaseBarmanServer) string {
 		`tmp="$(mktemp -d "${TMPDIR:-/tmp}/opshub-barman-check.XXXXXX")"`,
 		`trap 'rm -rf "$tmp"' EXIT`,
 		`b64() { if [ -f "$1" ]; then base64 "$1" | tr -d '\n'; fi; }`,
+		strings.Join(buildBarmanEnsureConfigLines(server, runtime), "\n"),
 		`run_barman() { if [ -n "$CONFIG_PATH" ]; then barman -c "$CONFIG_PATH" "$@"; else barman "$@"; fi; }`,
 		"set +e",
 		`run_barman --version > "$tmp/version.txt" 2>&1`,
 		`version_exit="$?"`,
+		strings.Join(buildBarmanStreamingBootstrapLines(true), "\n"),
 		`run_barman -f json check "$SERVER" > "$tmp/check.json" 2> "$tmp/check.err"`,
 		`check_exit="$?"`,
 		`run_barman check "$SERVER" > "$tmp/check.txt" 2>&1`,
@@ -1513,10 +1843,11 @@ func buildBarmanCheckScript(server *DatabaseBarmanServer) string {
 	}, "\n")
 }
 
-func buildBarmanCatalogSyncScript(server *DatabaseBarmanServer, maxBackups int) string {
+func buildBarmanCatalogSyncScript(server *DatabaseBarmanServer, maxBackups int, runtimeConfig ...*barmanRuntimeConfig) string {
 	if maxBackups <= 0 {
 		maxBackups = defaultBarmanCatalogMaxBackups
 	}
+	runtime := firstBarmanRuntimeConfig(runtimeConfig)
 	return strings.Join([]string{
 		"set -u",
 		"SERVER=" + shellSingleQuote(server.BarmanServerName),
@@ -1525,6 +1856,7 @@ func buildBarmanCatalogSyncScript(server *DatabaseBarmanServer, maxBackups int) 
 		`tmp="$(mktemp -d "${TMPDIR:-/tmp}/opshub-barman-catalog.XXXXXX")"`,
 		`trap 'rm -rf "$tmp"' EXIT`,
 		`b64() { if [ -f "$1" ]; then base64 "$1" | tr -d '\n'; fi; }`,
+		strings.Join(buildBarmanEnsureConfigLines(server, runtime), "\n"),
 		`run_barman() { if [ -n "$CONFIG_PATH" ]; then barman -c "$CONFIG_PATH" "$@"; else barman "$@"; fi; }`,
 		`run_list_json() { run_barman -f json list-backup "$SERVER" > "$tmp/list.json" 2> "$tmp/list.err"; code="$?"; if [ "$code" != "0" ]; then run_barman -f json list-backups "$SERVER" > "$tmp/list.json" 2>> "$tmp/list.err"; code="$?"; fi; return "$code"; }`,
 		`run_list_text() { run_barman list-backup "$SERVER" > "$tmp/list.txt" 2> "$tmp/list-text.err"; code="$?"; if [ "$code" != "0" ]; then run_barman list-backups "$SERVER" > "$tmp/list.txt" 2>> "$tmp/list-text.err"; code="$?"; fi; return "$code"; }`,
@@ -1554,10 +1886,11 @@ func buildBarmanCatalogSyncScript(server *DatabaseBarmanServer, maxBackups int) 
 	}, "\n")
 }
 
-func buildBarmanWALSyncScript(server *DatabaseBarmanServer, maxBackups int) string {
+func buildBarmanWALSyncScript(server *DatabaseBarmanServer, maxBackups int, runtimeConfig ...*barmanRuntimeConfig) string {
 	if maxBackups <= 0 {
 		maxBackups = defaultBarmanCatalogMaxBackups
 	}
+	runtime := firstBarmanRuntimeConfig(runtimeConfig)
 	return strings.Join([]string{
 		"set -u",
 		"SERVER=" + shellSingleQuote(server.BarmanServerName),
@@ -1566,11 +1899,14 @@ func buildBarmanWALSyncScript(server *DatabaseBarmanServer, maxBackups int) stri
 		`tmp="$(mktemp -d "${TMPDIR:-/tmp}/opshub-barman-wal.XXXXXX")"`,
 		`trap 'rm -rf "$tmp"' EXIT`,
 		`b64() { if [ -f "$1" ]; then base64 "$1" | tr -d '\n'; fi; }`,
+		strings.Join(buildBarmanEnsureConfigLines(server, runtime), "\n"),
 		`run_barman() { if [ -n "$CONFIG_PATH" ]; then barman -c "$CONFIG_PATH" "$@"; else barman "$@"; fi; }`,
 		`run_list_json() { run_barman -f json list-backup "$SERVER" > "$tmp/list.json" 2> "$tmp/list.err"; code="$?"; if [ "$code" != "0" ]; then run_barman -f json list-backups "$SERVER" > "$tmp/list.json" 2>> "$tmp/list.err"; code="$?"; fi; return "$code"; }`,
 		`run_list_text() { run_barman list-backup "$SERVER" > "$tmp/list.txt" 2> "$tmp/list-text.err"; code="$?"; if [ "$code" != "0" ]; then run_barman list-backups "$SERVER" > "$tmp/list.txt" 2>> "$tmp/list-text.err"; code="$?"; fi; return "$code"; }`,
 		`extract_backup_ids() { awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]([.][0-9]+)?$/) {print $i; break}}' "$tmp/list.txt"; }`,
+		`extract_show_status() { awk 'match($0, /"status"[[:space:]]*:[[:space:]]*"[^"]+"/) { v=substr($0,RSTART,RLENGTH); sub(/.*"status"[[:space:]]*:[[:space:]]*"/, "", v); sub(/".*/, "", v); print v; exit }' "$1" 2>/dev/null; }`,
 		"set +e",
+		strings.Join(buildBarmanStreamingBootstrapLines(false), "\n"),
 		`run_list_json`,
 		`list_exit="$?"`,
 		`run_list_text`,
@@ -1592,6 +1928,8 @@ func buildBarmanWALSyncScript(server *DatabaseBarmanServer, maxBackups int) stri
 		`  run_barman -f json show-backup "$SERVER" "$backup_id" > "$show_json" 2> "$show_err"`,
 		`  show_exit="$?"`,
 		`  printf 'OPSHUB_BARMAN_SHOW_BACKUP=%s|%s|%s|%s\n' "$backup_id" "$show_exit" "$(b64 "$show_json")" "$(b64 "$show_err")"`,
+		`  backup_status="$(extract_show_status "$show_json")"`,
+		`  case "$backup_status" in DONE|WAITING_FOR_WALS) ;; *) continue ;; esac`,
 		`  run_barman list-files "$SERVER" "$backup_id" > "$files_txt" 2> "$files_err"`,
 		`  files_exit="$?"`,
 		`  printf 'OPSHUB_BARMAN_LIST_FILES=%s|%s|%s|%s\n' "$backup_id" "$files_exit" "$(b64 "$files_txt")" "$(b64 "$files_err")"`,
@@ -1600,7 +1938,8 @@ func buildBarmanWALSyncScript(server *DatabaseBarmanServer, maxBackups int) stri
 	}, "\n")
 }
 
-func buildBarmanBackupScript(server *DatabaseBarmanServer) string {
+func buildBarmanBackupScript(server *DatabaseBarmanServer, runtimeConfig ...*barmanRuntimeConfig) string {
+	runtime := firstBarmanRuntimeConfig(runtimeConfig)
 	return strings.Join([]string{
 		"set -u",
 		"SERVER=" + shellSingleQuote(server.BarmanServerName),
@@ -1608,13 +1947,20 @@ func buildBarmanBackupScript(server *DatabaseBarmanServer) string {
 		`tmp="$(mktemp -d "${TMPDIR:-/tmp}/opshub-barman-backup.XXXXXX")"`,
 		`trap 'rm -rf "$tmp"' EXIT`,
 		`b64() { if [ -f "$1" ]; then base64 "$1" | tr -d '\n'; fi; }`,
+		strings.Join(buildBarmanEnsureConfigLines(server, runtime), "\n"),
 		`run_barman() { if [ -n "$CONFIG_PATH" ]; then barman -c "$CONFIG_PATH" "$@"; else barman "$@"; fi; }`,
 		`run_list_json() { run_barman -f json list-backup "$SERVER" > "$tmp/list.json" 2> "$tmp/list.err"; code="$?"; if [ "$code" != "0" ]; then run_barman -f json list-backups "$SERVER" > "$tmp/list.json" 2>> "$tmp/list.err"; code="$?"; fi; return "$code"; }`,
 		`run_list_text() { run_barman list-backup "$SERVER" > "$tmp/list.txt" 2> "$tmp/list-text.err"; code="$?"; if [ "$code" != "0" ]; then run_barman list-backups "$SERVER" > "$tmp/list.txt" 2>> "$tmp/list-text.err"; code="$?"; fi; return "$code"; }`,
 		`extract_backup_ids() { awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]([.][0-9]+)?$/) {print $i; break}}' "$tmp/list.txt"; }`,
 		"set +e",
-		`run_barman backup "$SERVER" > "$tmp/backup.txt" 2> "$tmp/backup.err"`,
+		strings.Join(buildBarmanStreamingBootstrapLines(true), "\n"),
+		"BACKUP_WAIT_TIMEOUT_SECONDS=" + shellSingleQuote(strconv.Itoa(defaultBarmanBackupWaitTimeout)),
+		`run_barman backup --wait --wait-timeout "$BACKUP_WAIT_TIMEOUT_SECONDS" "$SERVER" > "$tmp/backup.txt" 2> "$tmp/backup.err"`,
 		`backup_exit="$?"`,
+		`run_barman switch-wal --archive --archive-timeout "$SWITCH_WAL_TIMEOUT_SECONDS" "$SERVER" > "$tmp/post_backup_switch_wal.txt" 2> "$tmp/post_backup_switch_wal.err"`,
+		`post_backup_switch_wal_exit="$?"`,
+		`run_barman archive-wal "$SERVER" > "$tmp/post_backup_archive_wal.txt" 2> "$tmp/post_backup_archive_wal.err"`,
+		`post_backup_archive_wal_exit="$?"`,
 		`run_list_json`,
 		`list_exit="$?"`,
 		`run_list_text`,
@@ -1623,6 +1969,10 @@ func buildBarmanBackupScript(server *DatabaseBarmanServer) string {
 		`printf 'OPSHUB_BARMAN_BACKUP_EXIT=%s\n' "$backup_exit"`,
 		`printf 'OPSHUB_BARMAN_BACKUP_OUTPUT_B64=%s\n' "$(b64 "$tmp/backup.txt")"`,
 		`printf 'OPSHUB_BARMAN_BACKUP_ERROR_B64=%s\n' "$(b64 "$tmp/backup.err")"`,
+		`printf 'OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_EXIT=%s\n' "$post_backup_switch_wal_exit"`,
+		`printf 'OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_OUTPUT_B64=%s\n' "$(b64 "$tmp/post_backup_switch_wal.txt")"`,
+		`printf 'OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_ERROR_B64=%s\n' "$(b64 "$tmp/post_backup_switch_wal.err")"`,
+		`printf 'OPSHUB_BARMAN_POST_BACKUP_ARCHIVE_WAL_EXIT=%s\n' "$post_backup_archive_wal_exit"`,
 		`printf 'OPSHUB_BARMAN_LIST_EXIT=%s\n' "$list_exit"`,
 		`printf 'OPSHUB_BARMAN_LIST_TEXT_EXIT=%s\n' "$list_text_exit"`,
 		`printf 'OPSHUB_BARMAN_LIST_JSON_B64=%s\n' "$(b64 "$tmp/list.json")"`,
@@ -1653,30 +2003,31 @@ func parseBarmanCheckRunnerResult(server *DatabaseBarmanServer, host *DatabaseRu
 	statusExit := markerInt(markers, "OPSHUB_BARMAN_STATUS_EXIT", 0)
 	version := trimBarmanVersion(markerString(markers, "OPSHUB_BARMAN_VERSION_B64"))
 	result := barmanCheckRunnerResult{
-		RunnerHostID:     host.ID,
-		RunnerID:         runnerIDForHost(host),
-		BarmanServerID:   server.ID,
-		BarmanServerName: server.BarmanServerName,
-		Stdout:           trimText(stdout, maxRunnerOutputLength),
-		Stderr:           trimText(stderr, maxRunnerOutputLength),
-		ExitCode:         exitCode,
-		StartedAt:        started.Format("2006-01-02 15:04:05"),
-		FinishedAt:       finished.Format("2006-01-02 15:04:05"),
-		DurationMs:       finished.Sub(started).Milliseconds(),
-		Version:          version,
-		CheckExitCode:    checkExit,
-		StatusExitCode:   statusExit,
-		CheckJSON:        trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_JSON_B64"), 60000),
-		CheckOutput:      trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_OUTPUT_B64"), maxRunnerOutputLength),
-		CheckError:       trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_ERROR_B64"), maxRunnerOutputLength),
-		StatusJSON:       trimText(markerString(markers, "OPSHUB_BARMAN_STATUS_JSON_B64"), 60000),
-		StatusError:      trimText(markerString(markers, "OPSHUB_BARMAN_STATUS_ERROR_B64"), maxRunnerOutputLength),
-		DerivedStatus:    DatabaseBarmanServerStatusHealthy,
+		RunnerHostID:      host.ID,
+		RunnerID:          runnerIDForHost(host),
+		BarmanServerID:    server.ID,
+		BarmanServerName:  server.BarmanServerName,
+		Stdout:            trimText(stdout, maxRunnerOutputLength),
+		Stderr:            trimText(stderr, maxRunnerOutputLength),
+		ExitCode:          exitCode,
+		StartedAt:         started.Format("2006-01-02 15:04:05"),
+		FinishedAt:        finished.Format("2006-01-02 15:04:05"),
+		DurationMs:        finished.Sub(started).Milliseconds(),
+		Version:           version,
+		SwitchWALExitCode: markerInt(markers, "OPSHUB_BARMAN_SWITCH_WAL_EXIT", 0),
+		SwitchWALOutput:   trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_OUTPUT_B64"), maxRunnerOutputLength),
+		SwitchWALError:    trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_ERROR_B64"), maxRunnerOutputLength),
+		CheckExitCode:     checkExit,
+		StatusExitCode:    statusExit,
+		CheckJSON:         trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_JSON_B64"), 60000),
+		CheckOutput:       trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_OUTPUT_B64"), maxRunnerOutputLength),
+		CheckError:        trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_ERROR_B64"), maxRunnerOutputLength),
+		StatusJSON:        trimText(markerString(markers, "OPSHUB_BARMAN_STATUS_JSON_B64"), 60000),
+		StatusError:       trimText(markerString(markers, "OPSHUB_BARMAN_STATUS_ERROR_B64"), maxRunnerOutputLength),
+		DerivedStatus:     deriveBarmanCheckStatus(checkExit, markerString(markers, "OPSHUB_BARMAN_CHECK_JSON_B64"), server.BarmanServerName),
 	}
 	if runErr != nil {
 		result.DerivedStatus = DatabaseBarmanServerStatusFailed
-	} else if checkExit != 0 {
-		result.DerivedStatus = DatabaseBarmanServerStatusDegraded
 	}
 	return result
 }
@@ -1713,22 +2064,25 @@ func parseBarmanWALSyncRunnerResult(server *DatabaseBarmanServer, host *Database
 	listJSON := markerString(markers, "OPSHUB_BARMAN_LIST_JSON_B64")
 	listOutput := markerString(markers, "OPSHUB_BARMAN_LIST_OUTPUT_B64")
 	result := barmanWALSyncRunnerResult{
-		RunnerHostID:     host.ID,
-		RunnerID:         runnerIDForHost(host),
-		BarmanServerID:   server.ID,
-		BarmanServerName: server.BarmanServerName,
-		Stdout:           trimText(stdout, maxRunnerOutputLength),
-		Stderr:           trimText(stderr, maxRunnerOutputLength),
-		ExitCode:         exitCode,
-		StartedAt:        started.Format("2006-01-02 15:04:05"),
-		FinishedAt:       finished.Format("2006-01-02 15:04:05"),
-		DurationMs:       finished.Sub(started).Milliseconds(),
-		ListExitCode:     markerInt(markers, "OPSHUB_BARMAN_LIST_EXIT", exitCode),
-		ListJSON:         trimText(listJSON, 60000),
-		ListOutput:       trimText(listOutput, maxRunnerOutputLength),
-		ListError:        trimText(markerString(markers, "OPSHUB_BARMAN_LIST_ERROR_B64"), maxRunnerOutputLength),
-		BackupIDs:        extractBarmanBackupIDs(listJSON, listOutput),
-		LogChainStatus:   DatabaseLogChainStatusComplete,
+		RunnerHostID:      host.ID,
+		RunnerID:          runnerIDForHost(host),
+		BarmanServerID:    server.ID,
+		BarmanServerName:  server.BarmanServerName,
+		Stdout:            trimText(stdout, maxRunnerOutputLength),
+		Stderr:            trimText(stderr, maxRunnerOutputLength),
+		ExitCode:          exitCode,
+		StartedAt:         started.Format("2006-01-02 15:04:05"),
+		FinishedAt:        finished.Format("2006-01-02 15:04:05"),
+		DurationMs:        finished.Sub(started).Milliseconds(),
+		SwitchWALExitCode: markerInt(markers, "OPSHUB_BARMAN_SWITCH_WAL_EXIT", 0),
+		SwitchWALOutput:   trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_OUTPUT_B64"), maxRunnerOutputLength),
+		SwitchWALError:    trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_ERROR_B64"), maxRunnerOutputLength),
+		ListExitCode:      markerInt(markers, "OPSHUB_BARMAN_LIST_EXIT", exitCode),
+		ListJSON:          trimText(listJSON, 60000),
+		ListOutput:        trimText(listOutput, maxRunnerOutputLength),
+		ListError:         trimText(markerString(markers, "OPSHUB_BARMAN_LIST_ERROR_B64"), maxRunnerOutputLength),
+		BackupIDs:         extractBarmanBackupIDs(listJSON, listOutput),
+		LogChainStatus:    DatabaseLogChainStatusComplete,
 	}
 	if runErr != nil && result.ListExitCode == 0 {
 		result.ListExitCode = exitCode
@@ -1749,27 +2103,33 @@ func parseBarmanBackupRunnerResult(server *DatabaseBarmanServer, host *DatabaseR
 		}
 	}
 	result := barmanBackupRunnerResult{
-		RunnerHostID:     host.ID,
-		RunnerID:         runnerIDForHost(host),
-		BarmanServerID:   server.ID,
-		BarmanServerName: server.BarmanServerName,
-		Stdout:           trimText(stdout, maxRunnerOutputLength),
-		Stderr:           trimText(stderr, maxRunnerOutputLength),
-		ExitCode:         exitCode,
-		StartedAt:        started.Format("2006-01-02 15:04:05"),
-		FinishedAt:       finished.Format("2006-01-02 15:04:05"),
-		DurationMs:       finished.Sub(started).Milliseconds(),
-		BackupExitCode:   markerInt(markers, "OPSHUB_BARMAN_BACKUP_EXIT", exitCode),
-		CheckExitCode:    markerInt(markers, "OPSHUB_BARMAN_CHECK_BACKUP_EXIT", 0),
-		ListExitCode:     markerInt(markers, "OPSHUB_BARMAN_LIST_EXIT", 0),
-		BackupID:         trimText(backupID, 120),
-		BackupOutput:     trimText(markerString(markers, "OPSHUB_BARMAN_BACKUP_OUTPUT_B64"), maxRunnerOutputLength),
-		BackupError:      trimText(markerString(markers, "OPSHUB_BARMAN_BACKUP_ERROR_B64"), maxRunnerOutputLength),
-		CheckOutput:      trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_BACKUP_OUTPUT_B64"), maxRunnerOutputLength),
-		CheckError:       trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_BACKUP_ERROR_B64"), maxRunnerOutputLength),
-		ListJSON:         trimText(listJSON, 60000),
-		ListOutput:       trimText(listOutput, maxRunnerOutputLength),
-		ListError:        trimText(markerString(markers, "OPSHUB_BARMAN_LIST_ERROR_B64"), maxRunnerOutputLength),
+		RunnerHostID:                host.ID,
+		RunnerID:                    runnerIDForHost(host),
+		BarmanServerID:              server.ID,
+		BarmanServerName:            server.BarmanServerName,
+		Stdout:                      trimText(stdout, maxRunnerOutputLength),
+		Stderr:                      trimText(stderr, maxRunnerOutputLength),
+		ExitCode:                    exitCode,
+		StartedAt:                   started.Format("2006-01-02 15:04:05"),
+		FinishedAt:                  finished.Format("2006-01-02 15:04:05"),
+		DurationMs:                  finished.Sub(started).Milliseconds(),
+		SwitchWALExitCode:           markerInt(markers, "OPSHUB_BARMAN_SWITCH_WAL_EXIT", 0),
+		SwitchWALOutput:             trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_OUTPUT_B64"), maxRunnerOutputLength),
+		SwitchWALError:              trimText(markerString(markers, "OPSHUB_BARMAN_SWITCH_WAL_ERROR_B64"), maxRunnerOutputLength),
+		PostBackupSwitchWALExitCode: markerInt(markers, "OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_EXIT", 0),
+		PostBackupSwitchWALOutput:   trimText(markerString(markers, "OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_OUTPUT_B64"), maxRunnerOutputLength),
+		PostBackupSwitchWALError:    trimText(markerString(markers, "OPSHUB_BARMAN_POST_BACKUP_SWITCH_WAL_ERROR_B64"), maxRunnerOutputLength),
+		BackupExitCode:              markerInt(markers, "OPSHUB_BARMAN_BACKUP_EXIT", exitCode),
+		CheckExitCode:               markerInt(markers, "OPSHUB_BARMAN_CHECK_BACKUP_EXIT", 0),
+		ListExitCode:                markerInt(markers, "OPSHUB_BARMAN_LIST_EXIT", 0),
+		BackupID:                    trimText(backupID, 120),
+		BackupOutput:                trimText(markerString(markers, "OPSHUB_BARMAN_BACKUP_OUTPUT_B64"), maxRunnerOutputLength),
+		BackupError:                 trimText(markerString(markers, "OPSHUB_BARMAN_BACKUP_ERROR_B64"), maxRunnerOutputLength),
+		CheckOutput:                 trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_BACKUP_OUTPUT_B64"), maxRunnerOutputLength),
+		CheckError:                  trimText(markerString(markers, "OPSHUB_BARMAN_CHECK_BACKUP_ERROR_B64"), maxRunnerOutputLength),
+		ListJSON:                    trimText(listJSON, 60000),
+		ListOutput:                  trimText(listOutput, maxRunnerOutputLength),
+		ListError:                   trimText(markerString(markers, "OPSHUB_BARMAN_LIST_ERROR_B64"), maxRunnerOutputLength),
 	}
 	for _, show := range showOutputs {
 		if show.BackupID == result.BackupID || result.ShowJSON == "" {
@@ -1782,6 +2142,53 @@ func parseBarmanBackupRunnerResult(server *DatabaseBarmanServer, host *DatabaseR
 		result.BackupExitCode = exitCode
 	}
 	return result
+}
+
+func deriveBarmanCheckStatus(checkExitCode int, checkJSON, serverName string) string {
+	if checkExitCode == 0 {
+		return DatabaseBarmanServerStatusHealthy
+	}
+	failedChecks := barmanFailedCheckKeys(checkJSON, serverName)
+	if len(failedChecks) == 0 {
+		return DatabaseBarmanServerStatusDegraded
+	}
+	for _, key := range failedChecks {
+		if !isSoftBarmanCheckFailure(key) {
+			return DatabaseBarmanServerStatusDegraded
+		}
+	}
+	return DatabaseBarmanServerStatusHealthy
+}
+
+func barmanFailedCheckKeys(checkJSON, serverName string) []string {
+	root := barmanJSONRoot(checkJSON, serverName)
+	obj, ok := root.(map[string]any)
+	if !ok {
+		return nil
+	}
+	keys := make([]string, 0)
+	for key, value := range obj {
+		child, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		status := strings.ToUpper(strings.TrimSpace(barmanValueToString(child["status"])))
+		if status == "" || status == "OK" {
+			continue
+		}
+		keys = append(keys, normalizeBarmanKey(key))
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func isSoftBarmanCheckFailure(key string) bool {
+	switch normalizeBarmanKey(key) {
+	case "failedbackups":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseBarmanMarkers(stdout string) map[string]string {
@@ -1893,7 +2300,7 @@ type barmanServerMetadata struct {
 func parseBarmanServerMetadata(raw, serverName string) barmanServerMetadata {
 	root := barmanJSONRoot(raw, serverName)
 	return barmanServerMetadata{
-		RetentionPolicy:          barmanLookupString(root, "retention_policy", "retentionPolicy", "minimum_redundancy", "retention"),
+		RetentionPolicy:          barmanLookupString(root, "retention_policy", "retentionPolicy"),
 		BackupMethod:             barmanLookupString(root, "backup_method", "backupMethod"),
 		SlotName:                 barmanLookupString(root, "slot_name", "slotName", "streaming_archiver_name"),
 		PGVersion:                barmanLookupString(root, "postgres_version", "postgresVersion", "pg_version", "pgVersion"),

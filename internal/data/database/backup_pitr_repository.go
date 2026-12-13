@@ -737,6 +737,9 @@ func (r *runnerJobRepo) List(ctx context.Context, req *dbbiz.DatabaseRunnerJobLi
 		if req.TargetInstanceID > 0 {
 			query = query.Where("target_instance_id = ?", req.TargetInstanceID)
 		}
+		if req.PolicyID > 0 {
+			query = query.Where("policy_id = ?", req.PolicyID)
+		}
 		if jobType := strings.TrimSpace(req.JobType); jobType != "" {
 			query = query.Where("job_type = ?", jobType)
 		}
@@ -847,6 +850,8 @@ func reqPage(req any) int {
 		return item.Page
 	case *dbbiz.DatabaseRunnerJobListRequest:
 		return item.Page
+	case *dbbiz.DatabaseProtectionBootstrapJobListRequest:
+		return item.Page
 	case *dbbiz.DatabaseRunnerToolOfflinePackageListRequest:
 		return item.Page
 	case *dbbiz.DatabaseBarmanServerListRequest:
@@ -883,6 +888,8 @@ func reqPageSize(req any) int {
 	case *dbbiz.DatabaseRunnerHostListRequest:
 		return item.PageSize
 	case *dbbiz.DatabaseRunnerJobListRequest:
+		return item.PageSize
+	case *dbbiz.DatabaseProtectionBootstrapJobListRequest:
 		return item.PageSize
 	case *dbbiz.DatabaseRunnerToolOfflinePackageListRequest:
 		return item.PageSize

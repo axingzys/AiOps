@@ -1,0 +1,19 @@
+# The glibc runtime runs inside the target application container, not the
+# Alpine OpsCenter backend. Pin the supplier image and ship all Attach modules.
+FROM eclipse-temurin:17-jdk-jammy@sha256:76751c16a2a07ec0960e659a2603491f8c79d95592173f6c0df8bf8ebab257cc AS toolkit
+COPY plugins/kubernetes/resources/arthas/arthas-bin.tar /tmp/arthas-bin.tar
+RUN mkdir -p /bundle/arthas /out && \
+    jlink --module-path /opt/java/openjdk/jmods --add-modules ALL-MODULE-PATH \
+      --strip-debug --compress=2 --no-man-pages --no-header-files --output /bundle/runtime && \
+    tar --exclude='._*' --exclude='*/._*' -xf /tmp/arthas-bin.tar --strip-components=1 -C /bundle/arthas && \
+    test -s /bundle/arthas/arthas-boot.jar && test -s /bundle/arthas/arthas-core.jar && \
+    /bundle/runtime/bin/java --list-modules | grep -q '^jdk.attach@' && \
+    cd /bundle && find runtime arthas -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && \
+    tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > /out/java17-linux-amd64.tar.gz && \
+    digest=$(sha256sum /out/java17-linux-amd64.tar.gz | cut -d' ' -f1) && \
+    size=$(du -sb /bundle | cut -f1) && \
+    version=$(sed -n 's/^JAVA_VERSION="\(.*\)"/\1/p' /opt/java/openjdk/release) && \
+    printf '{"schemaVersion":1,"javaMajor":17,"javaVersion":"%s","architecture":"amd64","os":"linux","libc":"glibc","archive":"java17-linux-amd64.tar.gz","sha256":"%s","unpackedBytes":%s,"arthasVersion":"4.0.2"}\n' "$version" "$digest" "$size" > /out/java17-linux-amd64.json
+
+FROM scratch AS artifacts
+COPY --from=toolkit /out/ /
