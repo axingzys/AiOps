@@ -1,0 +1,218 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" width="1280" height="800" role="img" aria-label="AiOps 平台系统架构图">
+  <defs>
+    <linearGradient id="canvasBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080D1A"/>
+      <stop offset="50%" stop-color="#0D1526"/>
+      <stop offset="100%" stop-color="#09101E"/>
+    </linearGradient>
+    <linearGradient id="aiopsCardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E1633"/>
+      <stop offset="55%" stop-color="#19162B"/>
+      <stop offset="100%" stop-color="#231A16"/>
+    </linearGradient>
+    <linearGradient id="aiopsStroke" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="coreCardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F1D35"/>
+      <stop offset="100%" stop-color="#111C2E"/>
+    </linearGradient>
+    <linearGradient id="gwCardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B2622"/>
+      <stop offset="100%" stop-color="#0D1F28"/>
+    </linearGradient>
+    <linearGradient id="busCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.15"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" stroke-opacity="0.45"/>
+    </pattern>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrGold" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10B981"/>
+    </marker>
+  </defs>
+
+  <!-- Background & Tech Grid -->
+  <rect x="2" y="2" width="1276" height="796" rx="18" fill="url(#canvasBg)" stroke="#1E293B" stroke-width="2"/>
+  <rect x="4" y="4" width="1272" height="792" rx="16" fill="url(#grid)"/>
+
+  <!-- ==================== HEADER BAR ==================== -->
+  <g transform="translate(32, 20)">
+    <rect x="0" y="2" width="48" height="24" rx="6" fill="#F59E0B"/>
+    <text x="24" y="19" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="900" fill="#0B0F19">AiOps</text>
+    <text x="60" y="21" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="800" fill="#F8FAFC">AiOps 平台 · 企业级全链路智能运维系统架构</text>
+    <text x="488" y="20" font-family="'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace" font-size="11.5" fill="#64748B">Go 1.25 · Vue 3.5 · 5-Layer AIOps Graph</text>
+
+    <!-- Legend -->
+    <circle cx="826" cy="15" r="4.5" fill="#38BDF8"/>
+    <text x="837" y="19" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#CBD5E1">控制与实时遥测总线</text>
+    <circle cx="968" cy="15" r="4.5" fill="#F59E0B"/>
+    <text x="979" y="19" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#CBD5E1">五层取证与多模型推理</text>
+    <circle cx="1122" cy="15" r="4.5" fill="#10B981"/>
+    <text x="1133" y="19" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#CBD5E1">专网主动回连隧道</text>
+  </g>
+
+  <!-- ==================== L1: ACCESS & COMMAND LAYER (y=58..178) ==================== -->
+  <rect x="28" y="58" width="1224" height="120" rx="12" fill="#0F172A" fill-opacity="0.72" stroke="#1E3A5F" stroke-width="1.4"/>
+  <rect x="42" y="48" width="248" height="20" rx="5" fill="#0C2D48" stroke="#38BDF8" stroke-width="1"/>
+  <text x="166" y="62" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#38BDF8">L1 · 接入与指挥展现层（Web &amp; Cockpit）</text>
+
+  <!-- L1 Card 1 -->
+  <rect x="44" y="76" width="384" height="88" rx="9" fill="#131E32" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="60" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">全息运维指挥舱 &amp; NOC 暗色值班大屏</text>
+  <text x="60" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• 晶透亮舱 / 全息暗舱切换 · Ctrl+K 全局指令面板</text>
+  <text x="60" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• 五大域健康脉冲 · 风险治理雷达 · 公开状态页 /status/:slug</text>
+
+  <!-- L1 Card 2 -->
+  <rect x="448" y="76" width="384" height="88" rx="9" fill="#131E32" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="464" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">云原生可观测 &amp; 数据库 SQL IDE 工作台</text>
+  <text x="464" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• 顶部 8 会话并行保活页签 · 紧凑型 Loki 日志 · 暗夜流光 APM</text>
+  <text x="464" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• 页内多标签 SQL IDE · 中间件深度诊断（Session Kill）</text>
+
+  <!-- L1 Card 3 -->
+  <rect x="852" y="76" width="384" height="88" rx="9" fill="#131E32" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="868" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">零信任交互连接工作台（免客户端）</text>
+  <text x="868" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• xterm.js 四宫格分屏 SSH · 同步输入广播 · 侧栏实时监控</text>
+  <text x="868" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94A3B8">• IronRDP Web/WASM 浏览器桌面 · 文件直粘续传 · 全程录像</text>
+
+  <!-- ==================== BUS 1: NGINX GATEWAY (y=184..216) ==================== -->
+  <line x1="236" y1="164" x2="236" y2="196" stroke="#38BDF8" stroke-width="1.6"/>
+  <line x1="640" y1="164" x2="640" y2="196" stroke="#38BDF8" stroke-width="1.6"/>
+  <line x1="1044" y1="164" x2="1044" y2="196" stroke="#38BDF8" stroke-width="1.6"/>
+  <rect x="200" y="186" width="880" height="26" rx="13" fill="url(#busCyan)" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.2"/>
+  <text x="640" y="203" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#E0F2FE">Nginx 统一安全接入网关（HTTPS 反向代理 · WebSocket 终端/桌面隧道 · SSE 流式推理推送）</text>
+  <line x1="330" y1="212" x2="330" y2="232" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="940" y1="212" x2="940" y2="232" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#arrGold)"/>
+
+  <!-- ==================== L2: CORE CONTROL PLANE & AIOPS ENGINE (y=232..468) ==================== -->
+  <rect x="28" y="232" width="1224" height="236" rx="12" fill="#0F172A" fill-opacity="0.78" stroke="#334155" stroke-width="1.5"/>
+  <rect x="42" y="222" width="312" height="20" rx="5" fill="#1E293B" stroke="#94A3B8" stroke-width="1"/>
+  <text x="198" y="236" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#F1F5F9">L2 · 核心控制平面 · 全链路 AIOps 引擎 · 五大插件</text>
+
+  <!-- Left Core: Unified Ops & Security Governance -->
+  <rect x="44" y="250" width="576" height="142" rx="10" fill="url(#coreCardBg)" stroke="#3B82F6" stroke-opacity="0.75" stroke-width="1.5"/>
+  <text x="62" y="274" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="800" fill="#93C5FD">统一资产、数据库治理与零信任安全底座（Go / Gin / GORM）</text>
+  <rect x="498" y="258" width="108" height="20" rx="5" fill="#1D4ED8" fill-opacity="0.35" stroke="#60A5FA" stroke-width="0.8"/>
+  <text x="552" y="272" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace" font-size="11" font-weight="600" fill="#BFDBFE">Core Control</text>
+
+  <text x="62" y="299" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#E2E8F0">• <tspan font-weight="700" fill="#FFFFFF">全栈资产中心</tspan>：主机(15s 采样) · 防火墙 NAT/VPN · ESXi/PVE · 多云账单 · 自动巡检(DOCX)</text>
+  <text x="62" y="321" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#E2E8F0">• <tspan font-weight="700" fill="#FFFFFF">数据库治理</tspan>：15 类引擎纳管 · PG 多库浏览 · 多标签 SQL IDE · DML/DDL 影响行数门禁</text>
+  <text x="62" y="343" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#E2E8F0">• <tspan font-weight="700" fill="#FFFFFF">密钥环与认证</tspan>：仓库外 0600 AES-256-GCM 信封加密 · TOTP MFA · LDAP · 8h 滑动续期</text>
+  <text x="62" y="365" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#E2E8F0">• <tspan font-weight="700" fill="#FFFFFF">四维 RBAC 审计</tspan>：角色矩阵 + 临时授权 · 登录/SQL/SSH/桌面录像审计 · 保护证据留存清理</text>
+
+  <!-- Bidirectional internal coupling arrow between Core & AIOps -->
+  <line x1="620" y1="320" x2="644" y2="320" stroke="#F59E0B" stroke-width="2"/>
+
+  <!-- Right Core: Full-Chain AIOps Engine (Hero Highlight) -->
+  <rect x="644" y="250" width="592" height="142" rx="10" fill="url(#aiopsCardBg)" stroke="url(#aiopsStroke)" stroke-width="2"/>
+  <text x="662" y="274" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="800" fill="#FCD34D">全链路 AIOps 智能研判引擎（五层取证 + 自主排障闭环）</text>
+  <rect x="1086" y="258" width="136" height="20" rx="5" fill="#78350F" fill-opacity="0.6" stroke="#F59E0B" stroke-width="1"/>
+  <text x="1154" y="272" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700" fill="#FDE68A">纯离线亦可独立取证</text>
+
+  <text x="662" y="299" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#F1F5F9">• <tspan font-weight="700" fill="#FDE68A">五层并发穿透</tspan>：L1 第一现场快照 → L2 变更审计 → L3 日志/APM → L4 宿主机 → L5 下游依赖</text>
+  <text x="662" y="321" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#F1F5F9">• <tspan font-weight="700" fill="#FDE68A">四维排他研判</tspan>：变更 / 资源 / 网络依赖 / 运行时交叉核验，自动引入零报错正常对照组</text>
+  <text x="662" y="343" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#F1F5F9">• <tspan font-weight="700" fill="#FDE68A">10 大自主工具链</tspan>：2s 进程/FD 增量探针 · AST 白名单只读 SSH · APM 爆炸半径 · K8s/DB 核查</text>
+  <text x="662" y="365" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.2" fill="#F1F5F9">• <tspan font-weight="700" fill="#FDE68A">环境分级治理</tspan>：生产严格只读 · 开发/测试受控修复 · 5 级功能权限 / 作用域隔离 / 每日配额</text>
+
+  <!-- Plugin Dock inside L2 -->
+  <rect x="44" y="402" width="1192" height="52" rx="8" fill="#131C2E" stroke="#334155" stroke-width="1.2"/>
+  <text x="60" y="433" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="800" fill="#38BDF8">五大可插拔插件：</text>
+
+  <rect x="174" y="411" width="214" height="34" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="281" y="432" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">Kubernetes 多集群 &amp; 离线 Arthas</text>
+
+  <rect x="398" y="411" width="244" height="34" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="520" y="432" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">统一监控 &amp; 中间件诊断 (Session Kill)</text>
+
+  <rect x="652" y="411" width="192" height="34" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="748" y="432" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">Nginx &amp; Ingress 访问分析</text>
+
+  <rect x="854" y="411" width="184" height="34" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="946" y="432" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">ACME SSL 证书自动续期部署</text>
+
+  <rect x="1048" y="411" width="174" height="34" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="1135" y="432" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">批量任务 &amp; Ansible 编排</text>
+
+  <!-- ==================== BUS 2: DATA / OBSERVABILITY / LLM (y=468..496) ==================== -->
+  <line x1="440" y1="468" x2="440" y2="494" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="1048" y1="468" x2="1048" y2="494" stroke="#F59E0B" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arrGold)"/>
+
+  <!-- ==================== L3: DATA, OBSERVABILITY & MULTI-LLM ROUTER (y=496..610) ==================== -->
+  <rect x="28" y="496" width="1224" height="112" rx="12" fill="#0F172A" fill-opacity="0.72" stroke="#1E293B" stroke-width="1.4"/>
+  <rect x="42" y="486" width="320" height="20" rx="5" fill="#1E293B" stroke="#64748B" stroke-width="1"/>
+  <text x="202" y="500" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#CBD5E1">L3 · 存储底座 · 可观测遥测 · 多模型智能路由</text>
+
+  <!-- 6 Infra Cards -->
+  <g transform="translate(44, 516)">
+    <rect x="0" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="64" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#60A5FA">MySQL 8.0+</text>
+    <text x="64" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">业务与全链路审计库</text>
+
+    <rect x="136" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="200" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#F87171">Redis 7+</text>
+    <text x="200" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">高速缓存与实时态势</text>
+
+    <rect x="272" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="336" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#FB923C">Prometheus</text>
+    <text x="336" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">时序指标与告警引擎</text>
+
+    <rect x="408" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="472" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#FBBF24">Grafana Loki</text>
+    <text x="472" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">容器与主机应用日志</text>
+
+    <rect x="544" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="608" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#38BDF8">Tempo / OTel</text>
+    <text x="608" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">分布式 APM 调用链</text>
+
+    <rect x="680" y="0" width="128" height="76" rx="8" fill="#131E32" stroke="#334155" stroke-width="1.2"/>
+    <text x="744" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#34D399">RDP Gateway</text>
+    <text x="744" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">Devolutions 桌面网关</text>
+  </g>
+
+  <!-- Multi-LLM Router Card -->
+  <rect x="864" y="516" width="372" height="76" rx="8" fill="#1B1530" stroke="#C084FC" stroke-dasharray="5,3" stroke-width="1.5"/>
+  <text x="880" y="540" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="800" fill="#E9D5FF">多模型智能代理路由（按供应商加密记忆 Key）</text>
+  <text x="880" y="561" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.8" fill="#CBD5E1">• Google Gemini 4 · DeepSeek · 通义千问 DashScope</text>
+  <text x="880" y="580" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.8" fill="#CBD5E1">• 内网私有 Ollama / vLLM · overseas_only 海外智能分流</text>
+
+  <!-- ==================== BUS 3: EDGE & SITE GATEWAY TUNNELS (y=608..636) ==================== -->
+  <line x1="456" y1="608" x2="456" y2="634" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <text x="468" y="625" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#7DD3FC">中心内网直连上报 / 分布式主动拨测</text>
+
+  <line x1="880" y1="634" x2="880" y2="608" stroke="#10B981" stroke-width="2" marker-end="url(#arrGreen)"/>
+  <text x="892" y="625" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#6EE7B7">隔离专网主动回连加密隧道（免公网 IP · 免跳板机）</text>
+
+  <!-- ==================== L4: EDGE AGENT, SITE GATEWAY & TARGETS (y=636..782) ==================== -->
+  <rect x="28" y="636" width="1224" height="146" rx="12" fill="#0F172A" fill-opacity="0.82" stroke="#065F46" stroke-width="1.5"/>
+  <rect x="42" y="626" width="348" height="20" rx="5" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="216" y="640" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#6EE7B7">L4 · 边缘探针 · 跨网段站点网关 · 受管全栈基础设施</text>
+
+  <!-- Edge Left: opshub-agent -->
+  <rect x="44" y="654" width="576" height="66" rx="8" fill="#111E2E" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="62" y="678" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="800" fill="#7DD3FC">跨平台采集探针 opshub-agent（Linux / Windows · amd64 / arm64）</text>
+  <text x="62" y="701" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#CBD5E1">15s 热更新高频采样 · 本机服务自动发现批量纳管 · 应用日志补传 · 普通 Agent 主动拨测</text>
+
+  <!-- Relay arrow from Site Gateway to Agent -->
+  <line x1="644" y1="687" x2="620" y2="687" stroke="#10B981" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+
+  <!-- Edge Right: opshub-site-gateway -->
+  <rect x="644" y="654" width="592" height="66" rx="8" fill="url(#gwCardBg)" stroke="#10B981" stroke-width="1.6"/>
+  <text x="662" y="678" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="800" fill="#6EE7B7">跨网段隔离专网站点网关 opshub-site-gateway（专网穿透核心）</text>
+  <text x="662" y="701" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#D1FAE5">部署于隔离客户专网主动回连中心 · 统一中继 SSH / IronRDP 桌面 / 文件上传 / Agent / Prometheus 指标</text>
+
+  <!-- Bottom Managed Infrastructure Bar -->
+  <rect x="44" y="730" width="1192" height="38" rx="7" fill="#131C2E" stroke="#334155" stroke-width="1"/>
+  <text x="640" y="754" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="12.3" font-weight="600" fill="#E2E8F0">
+    <tspan font-weight="800" fill="#FBBF24">受管全栈目标：</tspan>Linux / Windows 主机  ·  多 Kubernetes 集群  ·  15 类数据库与中间件 (MySQL / PG / Redis / ES / MQ / CK / Oracle…)  ·  防火墙 / 交换机 / SSL VPN  ·  ESXi / PVE  ·  多云账号
+  </text>
+</svg>
