@@ -405,8 +405,8 @@ flowchart TB
 首次部署前需在项目根目录创建 `.env` 文件，显式配置数据库、缓存、JWT 与初始管理员密码（切勿在生产环境使用弱密码）：
 
 ```bash
-git clone https://github.com/axingzys/opsCenter.git
-cd opsCenter
+git clone https://github.com/axingzys/AiOps.git
+cd AiOps
 
 cat > .env <<'EOF'
 MYSQL_ROOT_PASSWORD=<强密码>
@@ -448,8 +448,8 @@ bash scripts/compose.sh --profile monitoring up -d
 
 ```bash
 # 1. 克隆代码
-git clone https://github.com/axingzys/opsCenter.git
-cd opsCenter
+git clone https://github.com/axingzys/AiOps.git
+cd AiOps
 
 # 2. 初始化 MySQL 数据库
 mysql -u root -p -e "CREATE DATABASE opshub CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
@@ -487,7 +487,7 @@ npm run dev
 ## 项目结构
 
 ```text
-opsCenter/
+AiOps/
 ├── cmd/                            # 多二进制与 CLI 入口
 │   ├── server/                     # 主服务端启动、自动迁移与后台调度
 │   ├── agent/                      # 跨平台主机/数据库/日志采集 Agent
@@ -562,9 +562,9 @@ opsCenter/
 ## 许可证与联系
 
 - **许可证**：本项目基于 **MIT License** 开源。
-- **项目仓库**：[https://github.com/axingzys/opsCenter](https://github.com/axingzys/opsCenter)
+- **项目仓库**：[https://github.com/axingzys/AiOps](https://github.com/axingzys/AiOps)
 - **演示视频**：[Bilibili — OpsCenter AI 研判实战](https://www.bilibili.com/video/BV1PKCkzHErE/)
-- **问题反馈**：[GitHub Issues](https://github.com/axingzys/opsCenter/issues)
+- **问题反馈**：[GitHub Issues](https://github.com/axingzys/AiOps/issues)
 
 ---
 
